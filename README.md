@@ -62,10 +62,11 @@ The CLI and background coordinator are native Rust. The search panel and setting
 export PATH="$HOME/.cargo/bin:$PATH"
 scripts/build-llama.sh
 cargo build --release --locked
-bin/check                         # tests, clippy, scripts, the installer test and the panel checks
+bin/check                         # tests, clippy, scripts, the installer and link-check tests and the panel checks
 bin/check-plugin                  # the panel alone: manifest, qmllint, and its views driven offscreen
 bin/check-plugin --look /tmp/look # pictures of each view; add --theme catppuccin-latte or --language ar
 bin/build-packages "$(uname -m)"  # the native Arch package into dist/<arch>; no Docker
+bin/check-links FILE...           # what the package build refuses: a library or symbol version older rings lack
 ```
 
 `bin/release <version>` publishes a release: write `packaging/release-notes.md` for it first. It bumps the version, runs `bin/check`, tags, builds both architectures in CI, signs the packages and repository locally, and publishes them with `install.sh`; CI then installs the published release in a fresh Arch root.

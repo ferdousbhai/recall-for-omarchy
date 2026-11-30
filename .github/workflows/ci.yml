@@ -47,9 +47,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh omarchy/bundle.sh \
-            bin/arch-run bin/build-packages bin/check bin/check-plugin bin/collect-packages bin/release \
-            bin/validate-models bin/verify-release tests/plugin/fake-client
+            bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
+            bin/validate-models bin/verify-release tests/check_links_test.sh tests/plugin/fake-client
           tests/install_test.sh
+          tests/check_links_test.sh
   plugin:
     runs-on: ubuntu-24.04
     # The panel is QML for the Omarchy shell, which runs on Arch's Qt 6 and Quickshell, so it is checked on Arch.

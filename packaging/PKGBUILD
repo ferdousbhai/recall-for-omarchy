@@ -82,4 +82,7 @@ package() {
   install -Dm644 THIRD_PARTY_NOTICES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 omarchy/README.md "$pkgdir/usr/share/doc/$pkgname/USAGE.md"
+  # That the tests ran here says nothing of a machine with older libraries: every binary and library in the package
+  # links only what bin/check-links allows, and no symbol version newer than the stable ring has.
+  find "$pkgdir" -type f -exec bin/check-links {} +
 }

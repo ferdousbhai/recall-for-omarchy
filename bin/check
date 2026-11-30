@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Every check a change must pass, run on this machine: the Rust build, tests and clippy, `bash -n` on the scripts,
-# install.sh's shared add_signed_repo hash and install.sh itself against stubbed pacman (tests/install_test.sh), then
-# the search panel's QML against the Omarchy shell (bin/check-plugin: manifest, qmllint and the panel driven offscreen).
+# install.sh's shared add_signed_repo hash and install.sh itself against stubbed pacman (tests/install_test.sh), the
+# package's link check against libraries made for it (tests/check_links_test.sh; the check itself, bin/check-links,
+# runs on the package in packaging/PKGBUILD, since this machine's build is not the one that ships), then the search
+# panel's QML against the Omarchy shell (bin/check-plugin: manifest, qmllint and the panel driven offscreen).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -21,8 +23,9 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 
 bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh omarchy/bundle.sh \
-  bin/arch-run bin/build-packages bin/check bin/check-plugin bin/collect-packages bin/release bin/validate-models \
-  bin/verify-release tests/install_test.sh tests/plugin/fake-client
+  bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
+  bin/validate-models bin/verify-release tests/check_links_test.sh tests/install_test.sh tests/plugin/fake-client
+tests/check_links_test.sh
 failed=0
 wait "$installer" || failed=1
 cat "$logs/installer"

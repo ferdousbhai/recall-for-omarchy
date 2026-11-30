@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Refuse a binary or library that would not load wherever the package is installed. A package is built once, against
+# the newest libraries, and installed on machines whose libraries are older (Omarchy's stable ring): a library whose
+# file name differs between the two, or a symbol version newer than the older machine has, loads where it was built
+# and nowhere else. packaging/PKGBUILD runs this on every file it packaged; tests/check_links_test.sh proves the
+# refusals.
+#
+#   bin/check-links <file>...   files that are not ELF (scripts, QML, pictures) are passed over
+set -euo pipefail
+
+# A library may be linked only if it is named here or shipped beside the file that links it (llama.cpp's own, found
+# through the $ORIGIN runpath). Naming one here is a decision: its file name must be the same on every ring. These are
+# glibc, GCC's runtime and the Vulkan loader, and nothing else is linked today. A CUDA backend (libggml-cuda.so, built
+# by scripts/build-llama.sh only where nvcc is) links CUDA's libraries, whose names carry a version that moves, so a
+# package holding one is refused; the package build has no nvcc.
+allowed=' libc.so.6 libm.so.6 libgcc_s.so.1 libstdc++.so.6 libvulkan.so.1 '
+# The newest symbol versions a file may need: what the stable ring has on the architecture where it is older (glibc
+# 2.43 on aarch64), and for libstdc++ what the build needs today, which GCC 13 and later have. Raising one is a
+# decision, to be checked against the stable ring first. The build needs exactly this glibc today (sqrtf in llama.cpp).
+ceilings='GLIBC 2.43
+GLIBCXX 3.4.32'
+
+(( $# )) || { echo 'Usage: bin/check-links <file>...' >&2; exit 1; }
+command -v readelf >/dev/null || { echo 'bin/check-links needs readelf (binutils).' >&2; exit 1; }
+
+failed=0
+for file in "$@"; do
+  [[ $(head -c 4 -- "$file" | od -An -c | tr -d ' ') == 177ELF ]] || continue
+  dynamic=$(readelf -dW -- "$file")
+  versions=$(readelf -VW -- "$file")
+  while IFS= read -r library; do
+    [[ $library == ld-linux-* || $allowed == *" $library "* ]] && continue
+    if [[ ! -e $(dirname -- "$file")/$library ]]; then
+      echo "$file links $library, which bin/check-links does not allow and the package does not ship beside it" >&2
+      failed=1
+    elif ! grep -Eq '\((RUNPATH|RPATH)\).*\[(.*:)?\$ORIGIN(:.*)?\]' <<< "$dynamic"; then
+      echo "$file links $library, shipped beside it, without the \$ORIGIN runpath that finds it there" >&2
+      failed=1
+    fi
+  done < <(sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' <<< "$dynamic")
+  while read -r name ceiling; do
+    needs=$(sed -n "s/.*Name: ${name}_\([0-9.]*\).*/\1/p" <<< "$versions" | sort -Vu | tail -n 1)
+    if [[ -n $needs && $(printf '%s\n%s\n' "$needs" "$ceiling" | sort -V | tail -n 1) != "$ceiling" ]]; then
+      echo "$file needs ${name}_$needs, above the ${name}_$ceiling this package may need" >&2
+      failed=1
+    fi
+  done <<< "$ceilings"
+done
+exit "$failed"
