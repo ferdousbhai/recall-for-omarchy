@@ -4,33 +4,265 @@
 # package's link check against libraries made for it (tests/check_links_test.sh; the check itself, bin/check-links,
 # runs on the package in packaging/PKGBUILD, since this machine's build is not the one that ships), then the search
 # panel's QML against the Omarchy shell (bin/check-plugin: manifest, qmllint and the panel driven offscreen).
+#
+#   bin/check                          everything; bin/release runs this, so no release ships without it
+#   bin/check --changed [BASE]         only the groups of checks that the files differing between BASE and this folder
+#                                      (committed or not) can affect; BASE defaults to where this branch left origin's
+#                                      default branch
+#   bin/check --changed --list [BASE]  say what would run and why, and run nothing
+#
+# The groups are in `rules` below. It says first what it decided, and whenever it cannot tell what changed (no such
+# BASE, a path no rule covers, git failing) it runs everything. CHECK_ALL=1 runs everything too.
+# .github/workflows/ci.yml asks --list which steps of its jobs a push to main needs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# The installer and panel checks use neither cargo nor each other's files, so they run beside the Rust steps and say
-# what they found after them.
-logs=$(mktemp -d)
-trap 'wait; rm -rf "${logs:?}"' EXIT
-tests/install_test.sh >"$logs/installer" 2>&1 &
-installer=$!
-bin/check-plugin >"$logs/plugin" 2>&1 &
-plugin=$!
+# The groups, as ci.yml's jobs have them: rust is the build, the tests and clippy; plugin is bin/check-plugin;
+# installer is tests/install_test.sh; links is tests/check_links_test.sh. `bash -n` on the scripts and the test of
+# these rules (tests/check_changed_test.sh) are cheap and run whatever changed.
+groups=(rust plugin installer links)
 
-scripts/build-llama.sh
-cargo build --locked --all-targets
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+# What a change can affect. Each line is a path pattern (`*` crosses `/` too) and the groups a change to such a path
+# runs. A path runs the groups of every line it matches; `everything` is all of them; `none` is a path that only the
+# checks that always run can say anything about; and a path no line matches runs everything, so a new folder is
+# checked in full until it is given a line here. tests/check_changed_test.sh holds each line to what it says.
+rules='
+# What everything is built from or decided by: the manifest (packaging/PKGBUILD takes the version from it) and the
+# lock file, this script with its rules and their test, CI, the llama.cpp that is built and linked, and what the
+# tests share.
+Cargo.toml                            everything
+Cargo.lock                            everything
+bin/check                             everything
+tests/check_changed_test.sh           everything
+.github/workflows/*                   everything
+scripts/build-llama.sh                everything
+scripts/llama.cpp-no-logits.patch     everything
+tests/common/*                        everything
+tests/reference/*                     everything
+
+src/*                                 rust
+tests/*.rs                            rust
+examples/*                            rust
+build.rs                              rust
+csrc/*                                rust
+# The engine is not only src/. The skill is compiled into the CLI (include_str! in src/desktop/mod.rs), and
+# tests/desktop.rs holds `recall skill` and `recall setup` to it.
+omarchy/skills/*                      rust
+# tests/plugin_catalog.rs reads the panel QML against its catalogs, the launcher entry is made from those catalogs
+# (a test in src/desktop/install.rs reads them), and tests/desktop.rs has `recall setup` install the panel.
+omarchy/plugin/*                      rust plugin
+# `recall setup` copies the icon, from the copy of omarchy/ that tests/desktop.rs installs.
+omarchy/assets/*                      rust
+
+# The panel is driven against tests/plugin/fake-client, not the real CLI, so src/ does not reach it.
+tests/plugin/*                        plugin
+bin/check-plugin                      plugin
+
+# install.sh holds add_signed_repo, whose hash is pinned in tests/add_signed_repo.sha256.
+install.sh                            installer
+tests/install_test.sh                 installer
+tests/add_signed_repo.sha256          installer
+
+bin/check-links                       links
+tests/check_links_test.sh             links
+
+# Scripts that only releases and package builds run: `bash -n`, which always runs, is all that is checked of them here.
+bin/arch-run                          none
+bin/build-packages                    none
+bin/collect-packages                  none
+bin/release                           none
+bin/validate-models                   none
+bin/verify-release                    none
+packaging/PKGBUILD                    none
+packaging/recall-for-omarchy.install  none
+omarchy/bundle.sh                     none
+# Prose, pictures and what is run by hand: no check reads them. (The package ships README.md, omarchy/README.md,
+# LICENSE and THIRD_PARTY_NOTICES.md as they are.)
+README.md                             none
+LICENSE                               none
+THIRD_PARTY_NOTICES.md                none
+docs/*                                none
+omarchy/README.md                     none
+omarchy/VALIDATION.md                 none
+omarchy/benchmark.py                  none
+omarchy/m1-max-benchmark.json         none
+omarchy/smoke.py                      none
+packaging/release-notes.md            none
+evals/*                               none
+scripts/testbed/*                     none
+.github/FUNDING.yml                   none
+# Skills for the agents that work on this repository: nothing here builds, ships or tests them. (The skill Recall
+# installs is omarchy/skills, above.)
+.agents/*                             none
+.claude/*                             none
+'
+
+usage() { echo 'Usage: bin/check [--changed [--list] [BASE]]' >&2; exit 1; }
+changed=0 list=0 base=""
+while (( $# )); do
+  case $1 in
+    --changed) changed=1 ;;
+    --list) list=1 ;;
+    -) base=- ;; # the changed paths come on standard input, one a line: what tests/check_changed_test.sh uses
+    -*) usage ;;
+    *) [[ -z $base ]] || usage; base=$1 ;;
+  esac
+  shift
+done
+(( changed )) || [[ -z $base ]] || usage
+
+# Prints the changed paths, each ended by a NUL; fails, saying why, when it cannot tell.
+changed_paths() {
+  local ref head given=$base
+  if [[ $base == - ]]; then
+    tr '\n' '\0' > "$work/paths"
+    [[ -s $work/paths ]] || { echo "no changed path was given" >&2; return 1; }
+    cat "$work/paths"
+    return
+  fi
+  if [[ -z $base ]]; then
+    ref=$(git symbolic-ref -q refs/remotes/origin/HEAD) || ref=""
+    for candidate in "$ref" refs/remotes/origin/main refs/remotes/origin/master; do
+      [[ -n $candidate ]] && git rev-parse -q --verify "$candidate^{commit}" >/dev/null && { ref=$candidate; break; }
+      ref=""
+    done
+    [[ -n $ref ]] || { echo "origin's default branch is not known here" >&2; return 1; }
+    base=$(git merge-base HEAD "$ref") || { echo "this branch shares no history with $ref" >&2; return 1; }
+  fi
+  base=$(git rev-parse -q --verify "$base^{commit}") || { echo "$given is not a commit in this clone" >&2; return 1; }
+  head=$(git rev-parse -q --verify 'HEAD^{commit}') || { echo "there is no HEAD" >&2; return 1; }
+  git merge-base --is-ancestor "$base" "$head" || { echo "${base:0:7} is not an ancestor of HEAD" >&2; return 1; }
+  git diff --no-renames --name-only -z "$base" -- > "$work/paths" || { echo "git diff failed" >&2; return 1; }
+  git ls-files -z --others --exclude-standard >> "$work/paths" || { echo "git ls-files failed" >&2; return 1; }
+  [[ -s $work/paths || $base == "$head" ]] || { echo "no file differs from ${base:0:7}, which is not HEAD" >&2; return 1; }
+  cat "$work/paths"
+}
+
+# Sets everything to the reason all groups run, or else why[group] for each group that runs.
+declare -A why=() more=()
+everything=""
+decide() {
+  local path pattern names name covered reason
+  (( changed )) || { everything="no --changed"; return; }
+  [[ ${CHECK_ALL:-} != 1 ]] || { everything="CHECK_ALL=1"; return; }
+  changed_paths > "$work/changed" 2> "$work/reason" || {
+    reason=$(< "$work/reason")
+    everything=${reason:-the changed files could not be listed}
+    return
+  }
+  while IFS= read -r -d '' path; do
+    covered=0
+    while read -r pattern names; do
+      [[ -n $pattern && $pattern != '#'* ]] || continue
+      # shellcheck disable=SC2053  # the pattern is meant to match as one
+      [[ $path == $pattern ]] || continue
+      covered=1
+      for name in $names; do
+        case $name in
+          none) ;;
+          everything) everything="$path changed"; return ;;
+          *) if [[ -z ${why[$name]:-} ]]; then why[$name]=$path; else more[$name]=$(( ${more[$name]:-0} + 1 )); fi ;;
+        esac
+      done
+    done <<< "$rules"
+    (( covered )) || { everything="no rule covers $path"; return; }
+  done < "$work/changed"
+}
+
+work=$(mktemp -d)
+trap 'wait; rm -rf "${work:?}"' EXIT
+# A selector that stops half way has decided nothing.
+set +e
+( set -e; decide; declare -p everything why more > "$work/decision" )
+decided=$?
+set -e
+if [[ $decided == 0 && -s $work/decision ]]; then
+  # shellcheck disable=SC1091
+  source "$work/decision"
+else
+  everything="the selector failed"
+fi
+
+skipped=()
+if [[ -n $everything ]]; then
+  echo "everything: $everything"
+  for group in "${groups[@]}"; do
+    why[$group]=everything
+    echo "run  $group: everything"
+  done
+else
+  for group in "${groups[@]}"; do
+    if [[ -n ${why[$group]:-} ]]; then
+      echo "run  $group: ${why[$group]} changed${more[$group]:+, and ${more[$group]} more}"
+    else
+      skipped+=("$group")
+      echo "skip $group: no change to$(awk -v group="$group" '
+        $1 !~ /^#/ { for (i = 2; i <= NF; i++) if ($i == group) printf "%s %s", (n++ ? "," : ""), $1 }' <<< "$rules")"
+    fi
+  done
+  echo "run  always: bash -n on the scripts, tests/check_changed_test.sh"
+fi
+if (( list )); then
+  # For ci.yml: each group as a step output, and the decision in the job's summary, so a job that passed over its
+  # steps does not read as one that ran them.
+  if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    for group in "${groups[@]}"; do
+      if [[ -n ${why[$group]:-} ]]; then echo "$group=run"; else echo "$group=skip"; fi
+    done >> "$GITHUB_OUTPUT"
+  fi
+  if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    if (( ${#skipped[@]} )); then
+      echo "Not run, because this push changed nothing they check: ${skipped[*]}."
+    else
+      echo "Everything ran: ${everything:-every group has a changed file}."
+    fi >> "$GITHUB_STEP_SUMMARY"
+  fi
+  exit 0
+fi
+wanted() { [[ -n ${why[$1]:-} ]]; }
+
+# The installer and panel checks and the test of the rules use neither cargo nor each other's files, so they run
+# beside the Rust steps and say what they found after them.
+installer="" plugin=""
+tests/check_changed_test.sh >"$work/rules" 2>&1 &
+selector=$!
+if wanted installer; then
+  tests/install_test.sh >"$work/installer" 2>&1 &
+  installer=$!
+fi
+if wanted plugin; then
+  bin/check-plugin >"$work/plugin" 2>&1 &
+  plugin=$!
+fi
+
+if wanted rust; then
+  scripts/build-llama.sh
+  cargo build --locked --all-targets
+  cargo test --locked
+  cargo clippy --locked --all-targets -- -D warnings
+fi
 
 bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh omarchy/bundle.sh \
   bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
-  bin/validate-models bin/verify-release tests/check_links_test.sh tests/install_test.sh tests/plugin/fake-client
-tests/check_links_test.sh
+  bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh tests/install_test.sh \
+  tests/plugin/fake-client
+! wanted links || tests/check_links_test.sh
 failed=0
-wait "$installer" || failed=1
-cat "$logs/installer"
-wait "$plugin" || failed=1
-cat "$logs/plugin"
+wait "$selector" || failed=1
+cat "$work/rules"
+if [[ -n $installer ]]; then
+  wait "$installer" || failed=1
+  cat "$work/installer"
+fi
+if [[ -n $plugin ]]; then
+  wait "$plugin" || failed=1
+  cat "$work/plugin"
+fi
 (( failed == 0 )) || exit 1
 
-printf '\nAll checks passed.\n'
+if (( ${#skipped[@]} )); then
+  printf '\nThe checks this change can affect passed. Not run: %s.\n' "${skipped[*]}"
+else
+  printf '\nAll checks passed.\n'
+fi
