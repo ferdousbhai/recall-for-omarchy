@@ -115,8 +115,9 @@ is 'the summary' 'Not run, because this push changed nothing they check: rust pl
 GITHUB_OUTPUT=$work/output-all GITHUB_STEP_SUMMARY=$work/summary-all bin/check --changed --list - <<< Cargo.lock > /dev/null
 is 'the step outputs, everything' 'rust=run plugin=run installer=run links=run' "$(tr '\n' ' ' < "$work/output-all" | sed 's/ $//')"
 is 'the summary, everything' 'Everything ran: Cargo.lock changed.' "$(cat "$work/summary-all")"
-is 'the step outputs with no base given' 'rust=run plugin=run installer=run links=run' \
-  "$(cd "$work" && GITHUB_OUTPUT=$work/output-none "$root/bin/check" --changed --list '' > /dev/null; tr '\n' ' ' < "$work/output-none" | sed 's/ $//')"
+# What ci.yml passes when the event names no commit before: not a commit, so everything, wherever this runs.
+is 'the step outputs with a base that is no commit' 'rust=run plugin=run installer=run links=run' \
+  "$(cd "$work" && GITHUB_OUTPUT=$work/output-none "$root/bin/check" --changed --list no-commit-before > /dev/null; tr '\n' ' ' < "$work/output-none" | sed 's/ $//')"
 
 # The same through git, in a scratch repository whose bin/check is this one.
 repo=$work/repo

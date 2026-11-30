@@ -26,12 +26,12 @@ jobs:
       CXX: clang++
     steps:
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
-      # it is not, bin/check says everything.
+      # it is not, or the event names none, bin/check says everything.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - id: changed
-        run: bin/check --changed --list "${{ github.event.before }}"
+        run: bin/check --changed --list "${{ github.event.before || 'no-commit-before' }}"
       - uses: dtolnay/rust-toolchain@master
         if: steps.changed.outputs.rust != 'skip'
         with:
@@ -66,12 +66,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
-      # it is not, bin/check says everything.
+      # it is not, or the event names none, bin/check says everything.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - id: changed
-        run: bin/check --changed --list "${{ github.event.before }}"
+        run: bin/check --changed --list "${{ github.event.before || 'no-commit-before' }}"
       # Cheap, and run whatever changed: the scripts parse, and bin/check's rules do what they say.
       - run: |
           bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh omarchy/bundle.sh \
@@ -94,12 +94,12 @@ jobs:
       # Git first, for the checkout to have the history bin/check compares; the rest only when the panel is checked.
       - run: pacman -Syu --noconfirm --needed git
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
-      # it is not, bin/check says everything.
+      # it is not, or the event names none, bin/check says everything.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - id: changed
-        run: bin/check --changed --list "${{ github.event.before }}"
+        run: bin/check --changed --list "${{ github.event.before || 'no-commit-before' }}"
       # A font, because the container has none and the panel's layout is measured in text.
       - if: steps.changed.outputs.plugin != 'skip'
         run: pacman -S --noconfirm --needed jq qt6-declarative quickshell ttf-dejavu
