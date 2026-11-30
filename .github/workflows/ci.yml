@@ -98,8 +98,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The checkout is another user's than the container's root, and git refuses to read one without being told it
+      # is safe: bin/check then could not tell what changed, and the panel was checked on every push.
       - id: changed
-        run: bin/check --changed --list "${{ github.event.before || 'no-commit-before' }}"
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bin/check --changed --list "${{ github.event.before || 'no-commit-before' }}"
       # A font, because the container has none and the panel's layout is measured in text.
       - if: steps.changed.outputs.plugin != 'skip'
         run: pacman -S --noconfirm --needed jq qt6-declarative quickshell ttf-dejavu
