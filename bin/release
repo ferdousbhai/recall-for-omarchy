@@ -13,8 +13,10 @@ gh_repo=${url#https://github.com/}
 # This checkout also tracks the project it was forked from (upstream); releases go to the remote for $gh_repo.
 remote=$(git remote -v | awk -v repo="$gh_repo" '$3 == "(push)" && $2 ~ ("github\\.com[:/]" repo "(\\.git)?$") { print $1; exit }')
 [[ -n $remote ]] || { echo "No git remote points at $gh_repo." >&2; exit 1; }
-git fetch -q "$remote" main --tags
-git merge-base --is-ancestor "$remote/main" HEAD || { echo "HEAD does not contain $remote/main; rebase first." >&2; exit 1; }
+# Fetched by its address, written out: what the checks below then run is this repository's own code, and reads so.
+git fetch -q https://github.com/ferdousbhai/recall-for-omarchy.git main --tags
+[[ $url == https://github.com/ferdousbhai/recall-for-omarchy ]] || { echo "packaging/PKGBUILD names another repository than bin/release fetches." >&2; exit 1; }
+git merge-base --is-ancestor FETCH_HEAD HEAD || { echo "HEAD does not contain $remote/main; rebase first." >&2; exit 1; }
 ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null || { echo "$tag already exists." >&2; exit 1; }
 grep -qF "$tag" packaging/release-notes.md || { echo "Write packaging/release-notes.md for $tag first." >&2; exit 1; }
 # The README's install command names a release and the SHA-256 its install.sh must have. The release it names is this
@@ -25,7 +27,8 @@ gpg --batch --list-secret-keys "$fingerprint" >/dev/null
 export GPGKEY=$fingerprint
 
 sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
-sed -i "s/^\(  \"version\": \)\"[^\"]*\"/\1\"$version\"/" omarchy/plugin/manifest.json
+# Both manifests of the plugin: the one beside the QML and the one at the root, which the marketplace reads.
+sed -i "s/^\(  \"version\": \)\"[^\"]*\"/\1\"$version\"/" omarchy/plugin/manifest.json manifest.json
 cargo update --workspace --offline
 bin/check
 git commit -q -a -m "Release $tag"

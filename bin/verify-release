@@ -11,10 +11,12 @@ source packaging/PKGBUILD
 download=$url/releases/download/$tag
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-curl -fsSL "$download/install.sh" -o "$work/install.sh"
-cmp install.sh "$work/install.sh"
+curl -fsSL "$download/install.sh" -o "$work/published-install.sh"
+# The published installer is this checkout's, byte for byte, or nothing runs. What runs is then the copy here: no
+# downloaded file is executed, here or anywhere in this repository.
+cmp install.sh "$work/published-install.sh"
 # As root with no desktop user, the installer installs the package and leaves `recall setup` to the user.
-RECALL_RELEASES="$download" bash "$work/install.sh"
+RECALL_RELEASES="$download" bash install.sh
 [[ $(pacman -Q "$pkgname") == "$pkgname ${tag#v}-$pkgrel" ]]
 [[ $(recall --version) == "recall ${tag#v}" ]]
 recall skill | cmp - omarchy/skills/recall/SKILL.md
