@@ -37,8 +37,11 @@ if [[ ! -d "$SOURCE" ]]; then
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/ggml-org/llama.cpp "$SOURCE"
 elif [[ "$(git -C "$SOURCE" describe --tags --exact-match 2>/dev/null)" != "$TAG" ]]; then
   git -C "$SOURCE" fetch --quiet --depth 1 origin tag "$TAG"
-  git -C "$SOURCE" checkout --quiet --force "$TAG"   # --force also drops the old patch
 fi
+# What is built is this commit, the one TAG named when it was chosen, and nothing else: a tag can be moved, a commit
+# cannot. Where the tag no longer names it, this fails and nothing is built. Change it together with TAG.
+# (--force also drops the old patch.)
+git -C "$SOURCE" -c advice.detachedHead=false checkout --quiet --force --detach 4d756bc72bf00a4aacf410ae15a2d315f3db400d
 # Without the patch, every input token costs 1 MiB of logits that an embedding model never produces (262k vocabulary).
 if git -C "$SOURCE" apply --check "$PATCH" 2>/dev/null; then
   git -C "$SOURCE" apply "$PATCH"

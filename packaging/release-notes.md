@@ -1,9 +1,14 @@
-Recall for Omarchy v0.7.2 follows Omarchy's language, rounding and palette.
+Recall for Omarchy v0.7.3 can be added from Omarchy's plugin marketplace, and its install command checks the installer first.
 
-- The panel is shown in Omarchy's language, changing live, with plurals and right-to-left layout. Its corners take the shell's rounding and its colours the whole theme palette.
-- The command lines exit 0 or 1, with errors on stderr; the kind of failure is a string in the JSON error.
-- Indexing resumes on an event, not a timer, and a write in flight finishes before the service stops.
-- The installer writes pacman's configuration in one step and pins one signing key.
-- The package refuses, as it is built, any program that would not load on an older Omarchy ring.
+- The panel and its bar button can be added by themselves with `omarchy plugin add https://github.com/ferdousbhai/recall-for-omarchy.git` (Omarchy 4.5 or later). `recall setup` and the service leave a panel added that way alone; `omarchy plugin update ferdous.recall` updates it. The bar button opens the panel even before `recall setup` has run.
+- The install command downloads this release's `install.sh` and runs it only if its SHA-256 is the one in the README, so nothing unchecked runs as root:
+
+  ```
+  curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.2/install.sh
+  echo "dc0de2c3fe21d3ebdc2e38be77c77d0c4991b16fbdc042228d5a987ae7137781  install.sh" | sha256sum -c && sudo bash install.sh
+  ```
+
+  The installer has not changed since v0.7.2, so the command still names that file; it installs the newest packages.
+- llama.cpp is built from one exact commit, where it was built from a tag that could be moved.
 
 Based on pdstn12/Recall (MIT), inspired by ARahim3/DigUp.
