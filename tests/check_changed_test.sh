@@ -54,6 +54,7 @@ paths plugin tests/plugin/fake-client
 paths plugin bin/check-plugin
 paths installer install.sh
 paths installer tests/install_test.sh
+paths '' tests/install_command_test.sh
 paths links bin/check-links
 paths links tests/check_links_test.sh
 for path in bin/arch-run bin/build-packages bin/collect-packages bin/release bin/validate-models bin/verify-release \

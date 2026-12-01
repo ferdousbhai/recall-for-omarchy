@@ -17,6 +17,9 @@ git fetch -q "$remote" main --tags
 git merge-base --is-ancestor "$remote/main" HEAD || { echo "HEAD does not contain $remote/main; rebase first." >&2; exit 1; }
 ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null || { echo "$tag already exists." >&2; exit 1; }
 grep -qF "$tag" packaging/release-notes.md || { echo "Write packaging/release-notes.md for $tag first." >&2; exit 1; }
+# The README's install command names a release and the SHA-256 its install.sh must have. The release it names is this
+# one, or an earlier one that published this same file; the pages pipe nothing into a shell.
+tests/install_command_test.sh "$version" || { echo "Not releasing $tag: fix the install command first." >&2; exit 1; }
 fingerprint=$(sed -n 's/^SIGNING_KEY_FINGERPRINT=//p' install.sh)
 gpg --batch --list-secret-keys "$fingerprint" >/dev/null
 export GPGKEY=$fingerprint

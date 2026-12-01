@@ -72,13 +72,15 @@ jobs:
           fetch-depth: 0
       - id: changed
         run: bin/check --changed --list "${{ github.event.before || 'no-commit-before' }}"
-      # Cheap, and run whatever changed: the scripts parse, and bin/check's rules do what they say.
+      # Cheap, and run whatever changed: the scripts parse, bin/check's rules do what they say, and the install
+      # command in the README checks this tree's install.sh.
       - run: |
           bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh omarchy/bundle.sh \
             bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
             bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh \
-            tests/install_test.sh tests/plugin/fake-client
+            tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client
           tests/check_changed_test.sh
+          tests/install_command_test.sh
       - if: steps.changed.outputs.installer != 'skip'
         run: tests/install_test.sh
       - if: steps.changed.outputs.links != 'skip'

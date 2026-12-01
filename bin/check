@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Every check a change must pass, run on this machine: the Rust build, tests and clippy, `bash -n` on the scripts,
 # install.sh's shared add_signed_repo hash and install.sh itself against stubbed pacman (tests/install_test.sh), the
+# install command in the README and the other pages against install.sh (tests/install_command_test.sh), the
 # package's link check against libraries made for it (tests/check_links_test.sh; the check itself, bin/check-links,
 # runs on the package in packaging/PKGBUILD, since this machine's build is not the one that ships), then the search
 # panel's QML against the Omarchy shell (bin/check-plugin: manifest, qmllint and the panel driven offscreen).
@@ -19,8 +20,9 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
 # The groups, as ci.yml's jobs have them: rust is the build, the tests and clippy; plugin is bin/check-plugin;
-# installer is tests/install_test.sh; links is tests/check_links_test.sh. `bash -n` on the scripts and the test of
-# these rules (tests/check_changed_test.sh) are cheap and run whatever changed.
+# installer is tests/install_test.sh; links is tests/check_links_test.sh. `bash -n` on the scripts, the test of
+# these rules (tests/check_changed_test.sh) and the test of the install command in the pages
+# (tests/install_command_test.sh) are cheap and run whatever changed.
 groups=(rust plugin installer links)
 
 # What a change can affect. Each line is a path pattern (`*` crosses `/` too) and the groups a change to such a path
@@ -77,8 +79,10 @@ bin/verify-release                    none
 packaging/PKGBUILD                    none
 packaging/recall-for-omarchy.install  none
 omarchy/bundle.sh                     none
-# Prose, pictures and what is run by hand: no check reads them. (The package ships README.md, omarchy/README.md,
-# LICENSE and THIRD_PARTY_NOTICES.md as they are.)
+# It runs whatever changed, and reads install.sh and the prose below.
+tests/install_command_test.sh         none
+# Prose, pictures and what is run by hand: no check but tests/install_command_test.sh, which always runs, reads them.
+# (The package ships README.md, omarchy/README.md, LICENSE and THIRD_PARTY_NOTICES.md as they are.)
 README.md                             none
 LICENSE                               none
 THIRD_PARTY_NOTICES.md                none
@@ -201,7 +205,7 @@ else
         $1 !~ /^#/ { for (i = 2; i <= NF; i++) if ($i == group) printf "%s %s", (n++ ? "," : ""), $1 }' <<< "$rules")"
     fi
   done
-  echo "run  always: bash -n on the scripts, tests/check_changed_test.sh"
+  echo "run  always: bash -n on the scripts, tests/check_changed_test.sh, tests/install_command_test.sh"
 fi
 if (( list )); then
   # For ci.yml: each group as a step output, and the decision in the job's summary, so a job that passed over its
@@ -245,8 +249,9 @@ fi
 
 bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh omarchy/bundle.sh \
   bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
-  bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh tests/install_test.sh \
-  tests/plugin/fake-client
+  bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh \
+  tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client
+tests/install_command_test.sh
 ! wanted links || tests/check_links_test.sh
 failed=0
 wait "$selector" || failed=1

@@ -9,12 +9,15 @@ Describe a photo, find a document passage, jump to a recording interval, or sear
 ## Install
 
 ```bash
-curl -fsSL https://ferdousbhai.com/recall/install.sh | sudo bash
+curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.2/install.sh
+echo "dc0de2c3fe21d3ebdc2e38be77c77d0c4991b16fbdc042228d5a987ae7137781  install.sh" | sha256sum -c && sudo bash install.sh
 ```
 
-Supports Omarchy (and other Arch Linux) on x86_64 and aarch64. The installer adds Recall's signed pacman repository (the package-signing key is checked against the fingerprint pinned in `install.sh`), installs the `recall-for-omarchy` package with its runtime dependencies, and then runs `recall setup` as you, in your desktop session: the background service, the search panel, the agent skill, and a marked Super+Ctrl+Shift+F block in `~/.config/hypr/bindings.lua` (backed up first, and restored if Hyprland reports config errors; `| sudo RECALL_NO_KEYBINDING=1 bash` skips it). Updates arrive with the rest of the system through `omarchy update`. Re-running the installer is safe.
+The second line runs the installer only if it is the file this page was written for (its SHA-256), so nothing unchecked runs as root.
 
-Installed with an earlier version of this installer? Run the command above once: it replaces the copy in `~/.local/share/recall-for-omarchy` with the package and keeps your settings, index and models.
+Supports Omarchy (and other Arch Linux) on x86_64 and aarch64. The installer adds Recall's signed pacman repository (the package-signing key is checked against the fingerprint pinned in `install.sh`), installs the `recall-for-omarchy` package with its runtime dependencies, and then runs `recall setup` as you, in your desktop session: the background service, the search panel, the agent skill, and a marked Super+Ctrl+Shift+F block in `~/.config/hypr/bindings.lua` (backed up first, and restored if Hyprland reports config errors; `sudo RECALL_NO_KEYBINDING=1 bash install.sh` skips it). Updates arrive with the rest of the system through `omarchy update`. Re-running the installer is safe.
+
+Installed with an earlier version of this installer? Run the commands above once: it replaces the copy in `~/.local/share/recall-for-omarchy` with the package and keeps your settings, index and models.
 
 Upgrading from 0.6 or earlier moves models from `~/.local/share/recall/Models` into the Hugging Face cache, verified and without downloading them again; search keeps working meanwhile. A `models_directory` you set yourself stays where it is. `recall config set models_directory null` returns to the default.
 
@@ -62,7 +65,7 @@ The CLI and background coordinator are native Rust. The search panel and setting
 export PATH="$HOME/.cargo/bin:$PATH"
 scripts/build-llama.sh
 cargo build --release --locked
-bin/check                         # tests, clippy, scripts, the installer and link-check tests and the panel checks
+bin/check                         # tests, clippy, scripts, the installer, install-command and link-check tests and the panel checks
 bin/check --changed [BASE]        # only what the files changed since BASE (default: origin's main) can affect
 bin/check --changed --list        # what that would run and why, running nothing
 bin/check-plugin                  # the panel alone: manifest, qmllint, and its views driven offscreen
@@ -73,7 +76,7 @@ bin/check-links FILE...           # what the package build refuses: a library or
 
 `--changed` says first what it runs and what it skips; its rules are a table in `bin/check`, and whatever it cannot place runs everything. CI uses it for a push to main, and runs everything on other branches, on pull requests and each night.
 
-`bin/release <version>` publishes a release: write `packaging/release-notes.md` for it first. It bumps the version, runs `bin/check`, tags, builds both architectures in CI, signs the packages and repository locally, and publishes them with `install.sh`; CI then installs the published release in a fresh Arch root.
+`bin/release <version>` publishes a release: write `packaging/release-notes.md` for it first. It bumps the version, runs `bin/check`, tags, builds both architectures in CI, signs the packages and repository locally, and publishes them with `install.sh`; CI then installs the published release in a fresh Arch root. If `install.sh` changed since the last release, first point the install command above at the new version and the file's new SHA-256 (`sha256sum install.sh`); `tests/install_command_test.sh` holds the command to the file, and `bin/release` refuses a release whose README names an `install.sh` that is not its own.
 
 ## Credits and license
 
