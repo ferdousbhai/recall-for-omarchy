@@ -14,20 +14,24 @@
 #                                                     (a clone of this repository, or an installed copy of the panel)
 #   bin/check-plugin --look DIR [--theme NAME|DIR] [--language CODE] [--plugin DIR]
 #                                                     pictures of the panel's views, for looking at layout
+#   bin/check-plugin --preview FILE [--theme NAME|DIR] [--language CODE] [--plugin DIR]
+#                                                     one picture of the panel with results, at twice the size: how
+#                                                     preview.png at the root, the marketplace's picture, is made
 #
 # Needs an Omarchy shell (OMARCHY_PATH, default /usr/share/omarchy; a checkout of omacom/omarchy works), quickshell,
 # qmllint (qt6-declarative) and jq. What the catalog must list is checked by `cargo test --test plugin_catalog`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-folder="" look="" theme="" language=en
+folder="" look="" preview="" theme="" language=en
 while (( $# )); do
   case $1 in
     --look) look=$2; shift 2 ;;
+    --preview) preview=$2; shift 2 ;;
     --theme) theme=$2; shift 2 ;;
     --language) language=$2; shift 2 ;;
     --plugin) folder=$(realpath "$2"); shift 2 ;;
-    *) echo "Usage: bin/check-plugin [--plugin DIR] [--look DIR [--theme NAME|DIR] [--language CODE]]" >&2; exit 1 ;;
+    *) echo "Usage: bin/check-plugin [--plugin DIR] [--look DIR | --preview FILE [--theme NAME|DIR] [--language CODE]]" >&2; exit 1 ;;
   esac
 done
 
@@ -82,7 +86,7 @@ scene() {
   env HOME="$home" XDG_STATE_HOME="$home/.local/state" XDG_CONFIG_HOME="$home/.config" OMARCHY_PATH="$omarchy" \
     OMARCHY_LANGUAGE_FILE="$work/language" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= \
     QT_STYLE_OVERRIDE= RECALL_PLUGIN="$plugin" RECALL_CLIENT="$client" RECALL_SCENE="$name" RECALL_SHOT="$shot" \
-    RECALL_FAKE_MODE="${RECALL_FAKE_MODE:-ok}" \
+    RECALL_FAKE_MODE="${RECALL_FAKE_MODE:-ok}" RECALL_SHOT_SCALE="${RECALL_SHOT_SCALE:-1}" \
     timeout 90 quickshell -p "$work/config" --no-color >"$log" 2>&1 </dev/null || true
   # Anything the plugin's own files warn about counts, even when the scene's assertions pass.
   local problems
@@ -114,6 +118,11 @@ gather() {
   names=() pids=()
 }
 
+if [[ -n $preview ]]; then
+  mkdir -p "$(dirname "$preview")"
+  RECALL_SHOT_SCALE=2 scene look-search "$(realpath "$preview")"
+  exit
+fi
 if [[ -n $look ]]; then
   mkdir -p "$look"
   look=$(realpath "$look")

@@ -2,20 +2,24 @@ import QtQuick
 import QtTest
 import Quickshell
 import qs.Commons
+// By name too: unqualified, `Color` is QtQuick's own type and not the shell's palette.
+import qs.Commons as Commons
 
 // Loads the plugin's real PanelCard and Backend in an ordinary window, with tests/plugin/fake-client standing in for
 // `recall client`, and drives one scene with real key events: bin/check-plugin runs every scene offscreen and fails
 // on a wrong result or on any warning the plugin's QML logs. The panel's own layer-shell window (SearchPanel.qml)
 // can't be created offscreen, which is why what it shows lives in PanelCard.
 //
-// Environment: RECALL_PLUGIN (the plugin folder), RECALL_CLIENT (the client to start), RECALL_SCENE, and
-// RECALL_SHOT (optional: where to save a picture of the scene's last state).
+// Environment: RECALL_PLUGIN (the plugin folder), RECALL_CLIENT (the client to start), RECALL_SCENE,
+// RECALL_SHOT (optional: where to save a picture of the scene's last state) and RECALL_SHOT_SCALE (optional: how many
+// pixels of that picture each of the panel's takes; 1 unless given).
 ShellRoot {
   id: root
   readonly property string plugin: Quickshell.env("RECALL_PLUGIN")
   readonly property string client: Quickshell.env("RECALL_CLIENT")
   readonly property string scene: Quickshell.env("RECALL_SCENE")
   readonly property string shot: Quickshell.env("RECALL_SHOT") || ""
+  readonly property real shotScale: Number(Quickshell.env("RECALL_SHOT_SCALE")) || 1
   property var backend: null
   property var card: null
   property int closes: 0
@@ -79,11 +83,13 @@ ShellRoot {
       console.log("HARNESS_OK " + root.scene)
       return Qt.quit()
     }
-    host.grabToImage(function(result) {
+    // The stage and not the window: the window is the size the platform gives it, which offscreen is smaller than the
+    // panel wherever the theme's spacing scale is above 1.
+    stage.grabToImage(function(result) {
       result.saveToFile(root.shot)
       console.log("HARNESS_OK " + root.scene)
       Qt.quit()
-    })
+    }, Qt.size(Math.round(stage.width * root.shotScale), Math.round(stage.height * root.shotScale)))
   }
 
   readonly property var ready: ({until: function() { return root.backend.link === "ready" && root.backend.info !== null }, what: "the first status reply"})
@@ -260,11 +266,19 @@ ShellRoot {
     id: window
     implicitWidth: Style.space(960)
     implicitHeight: Style.space(720)
-    color: Color.background
+    color: Commons.Color.background
     Item {
       id: host
       anchors.fill: parent
       TestEvent { id: events }
+      // What the panel is shown on, and what a picture is of.
+      Rectangle {
+        id: stage
+        anchors.centerIn: parent
+        width: Style.space(960)
+        height: Style.space(720)
+        color: Commons.Color.background
+      }
     }
   }
   Timer { id: tick; interval: 50; onTriggered: root.next() }
@@ -283,10 +297,10 @@ ShellRoot {
         made[name] = component
       }
       root.backend = made.backend.createObject(host, {clientPath: root.client})
-      root.card = made.card.createObject(host, {backend: root.backend, active: true,
+      root.card = made.card.createObject(stage, {backend: root.backend, active: true,
         width: Style.space(880), height: Style.space(650)})
       if (!root.backend || !root.card) return root.fail("the panel could not be created")
-      root.card.anchors.centerIn = host
+      root.card.anchors.centerIn = stage
       root.backend.watching = true
       root.card.closeRequested.connect(function() { root.closes++ })
       host.Window.window.requestActivate()
