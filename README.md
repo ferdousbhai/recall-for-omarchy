@@ -39,6 +39,8 @@ omarchy plugin update ferdous.recall                                            
 omarchy plugin remove ferdous.recall                                                # remove it
 ```
 
+After an update the bar may keep running the previous version: the Omarchy shell (up to at least 4.6.0rc2) re-creates an updated plugin from code it loaded earlier ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)). If it looks or behaves unchanged, run `omarchy restart shell` once; turning the plugin off and on is not enough.
+
 It needs Omarchy 4.5 or later and one thing besides: Recall itself, the `recall-for-omarchy` package, installed and set up as in [Install](#install). The plugin is only the panel. It searches nothing by itself and downloads nothing; it talks to Recall's background service through `~/.local/bin/recall-client`, and until that is there it says that Recall isn’t set up and to run `recall setup`.
 
 Added this way, the plugin's folder (`~/.config/omarchy/plugins/ferdous.recall`) is a git checkout of this repository, and `omarchy plugin update` is what updates it: `recall setup` and package updates leave it as it is, and setup says so. If Recall was set up first, the panel is already installed and `omarchy plugin add` refuses, since the plugin is already installed; there is nothing to add. Removing the plugin removes the panel and the bar button only. Recall, its service, settings and index stay; [Remove integration](omarchy/README.md#remove-integration) has the rest.
