@@ -9,13 +9,13 @@ Describe a photo, find a document passage, jump to a recording interval, or sear
 ## Install
 
 ```bash
-curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.2/install.sh
-echo "dc0de2c3fe21d3ebdc2e38be77c77d0c4991b16fbdc042228d5a987ae7137781  install.sh" | sha256sum -c && sudo bash install.sh
+curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.4/install.sh
+echo "ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  install.sh" | sha256sum -c && sudo bash install.sh
 ```
 
 The second line runs the installer only if it is the file this page was written for (its SHA-256), so nothing unchecked runs as root.
 
-Supports Omarchy (and other Arch Linux) on x86_64 and aarch64. The installer adds Recall's signed pacman repository (the package-signing key is checked against the fingerprint pinned in `install.sh`), installs the `recall-for-omarchy` package with its runtime dependencies, and then runs `recall setup` as you, in your desktop session: the background service, the search panel, the agent skill, and a marked Super+Ctrl+Shift+F block in `~/.config/hypr/bindings.lua` (backed up first, and restored if Hyprland reports config errors; `sudo RECALL_NO_KEYBINDING=1 bash install.sh` skips it). Updates arrive with the rest of the system through `omarchy update`. Re-running the installer is safe.
+Supports Omarchy (and other Arch Linux) on x86_64 and aarch64. The installer adds Recall's signed pacman repository (the package-signing key is checked against the fingerprint pinned in `install.sh`), installs the `recall-for-omarchy` package with its runtime dependencies, installs the agent skill for you (`~/.agents/skills/recall`), and then runs `recall setup` as you, in your desktop session: the background service, the search panel, and a marked Super+Ctrl+Shift+F block in `~/.config/hypr/bindings.lua` (backed up first, and restored if Hyprland reports config errors; `sudo RECALL_NO_KEYBINDING=1 bash install.sh` skips it). Updates arrive with the rest of the system through `omarchy update`. Re-running the installer is safe, and brings a Recall that is already installed up to the newest version.
 
 Installed with an earlier version of this installer? Run the commands above once: it replaces the copy in `~/.local/share/recall-for-omarchy` with the package and keeps your settings, index and models.
 
@@ -30,6 +30,8 @@ OCR works through the system `tesseract` executable, without Python or a separat
 ## Omarchy plugin
 
 The search panel and its button in the bar are an Omarchy shell plugin, `ferdous.recall`. The installer above adds and enables it (`recall setup` does), so with Recall installed there is nothing more to do. The plugin can also be added by itself, from this repository or from the Omarchy plugin marketplace:
+
+![Recall's panel with three results for a described contract clause: a PDF page, a moment in a video and a function](preview.png)
 
 ```bash
 omarchy plugin add https://github.com/ferdousbhai/recall-for-omarchy.git --enable   # add the panel and its bar button
@@ -84,6 +86,7 @@ bin/check --changed [BASE]        # only what the files changed since BASE (defa
 bin/check --changed --list        # what that would run and why, running nothing
 bin/check-plugin                  # the panel alone: manifest, qmllint, and its views driven offscreen
 bin/check-plugin --look /tmp/look # pictures of each view; add --theme catppuccin-latte or --language ar
+bin/check-plugin --preview preview.png --theme tokyo-night   # the picture above, which the marketplace shows
 bin/build-packages "$(uname -m)"  # the native Arch package into dist/<arch>; no Docker
 bin/check-links FILE...           # what the package build refuses: a library or symbol version older rings lack
 ```

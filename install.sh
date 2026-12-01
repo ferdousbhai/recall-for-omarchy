@@ -2,16 +2,21 @@
 # Install Recall for Omarchy (or any Arch Linux) from its signed package
 # repository, keep it updating with the system, and set it up for you:
 #
-#   curl -fsSL https://ferdousbhai.com/recall/install.sh | sudo bash
+#   sudo bash install.sh
 #
-# Every step is idempotent, so re-running is safe. It trusts the
+# The README gives the two lines that download a release's copy of this file
+# and run it only if its SHA-256 is the one written there.
+#
+# Every step is idempotent, so re-running is safe, and brings a Recall that is
+# already installed up to the repository's version. It trusts the
 # package-signing key (checked against the fingerprint pinned below), adds
 # the [recall-for-omarchy] repository, installs an Omarchy hook that restores
 # it after `omarchy refresh pacman` rewrites /etc/pacman.conf, and installs
 # the package (with vulkan-asahi on Apple hardware). Then, as the desktop user
-# who ran sudo and in that user's own session, it runs `recall setup`: the
+# who ran sudo, it installs Recall's agent skill in their home, and in that
+# user's own session it runs `recall setup`: the
 # background service, the search panel, the Super+Ctrl+Shift+F block in
-# ~/.config/hypr/bindings.lua (backed up first; `| sudo RECALL_NO_KEYBINDING=1 bash`
+# ~/.config/hypr/bindings.lua (backed up first; `sudo RECALL_NO_KEYBINDING=1 bash install.sh`
 # skips it), the user launchers and the agent skill. That also takes over an
 # install made by earlier, tarball-based installers; settings, indexes and
 # models are kept (models in the standard Hugging Face cache). A first setup selects ~/Documents and ~/Pictures (when they
@@ -146,22 +151,44 @@ esac
 echo "Adding the [$REPO] repository"
 add_signed_repo "$REPO" "$RELEASES" "$SIGNING_KEY_FINGERPRINT"
 
+sudo=''
+(( EUID == 0 )) || sudo=sudo
 echo "Installing ${packages[*]}"
 if command -v omarchy-pkg-add >/dev/null; then
   # Omarchy's pacman hook aborts a direct `pacman -Syu` (system upgrades go
   # through `omarchy update`), so install the way Omarchy installs its own
   # apps; the next `omarchy update` brings everything current.
   omarchy-pkg-add "${packages[@]}"
+  # omarchy-pkg-add only adds what is missing. A Recall that was already
+  # installed is brought to this repository's version (nothing is done where
+  # it is current).
+  $sudo pacman -S --needed --noconfirm "${packages[@]}"
 else
   # Upgrade and install in one transaction. add_signed_repo has just synced
   # every repository's database, and installing from those without upgrading
   # is Arch's unsupported partial upgrade.
-  if (( EUID == 0 )); then
-    pacman -Syu --needed --noconfirm "${packages[@]}"
-  else
-    sudo pacman -Syu --needed --noconfirm "${packages[@]}"
-  fi
+  $sudo pacman -Syu --needed --noconfirm "${packages[@]}"
 fi
+
+# Recall's agent skill, for the desktop user and as them, in their home:
+# coding agents then know how to search with Recall. `recall setup` below
+# installs it too, but only once that user has a desktop session; this needs
+# none. Not having it stops nothing: it is said at the end.
+skill=none
+agent_skill() {
+  local user uid home as_user=()
+  user="${SUDO_USER:-${USER:-$(id -un)}}"
+  uid="$(id -u "$user" 2>/dev/null)" || uid=''
+  home="$(getent passwd "$user" | cut -d: -f6)" || home=''
+  [[ -n $uid && $uid != 0 && -n $home ]] || return 0
+  (( EUID != 0 )) || as_user=(runuser -u "$user" --)
+  if "${as_user[@]}" env HOME="$home" PATH="$PATH:/usr/bin" recall skill install >/dev/null 2>&1; then
+    skill="$home/.agents/skills/recall"
+  else
+    skill=refused
+  fi
+}
+agent_skill
 
 # `recall setup` writes only the desktop user's own files, so it runs as that
 # user (not root), through their systemd session: that session has the
@@ -195,6 +222,10 @@ cat <<EOT
 
 Done. Open search with Super+Ctrl+Shift+F; Settings chooses the folders to
 index. The embedding models (about 865 MB) download once there are folders.
-Agents: recall skill
-Updates arrive with the rest of the system through: omarchy update
 EOT
+case $skill in
+  none) echo 'Agent skill, as your desktop user: recall skill install' ;;
+  refused) echo 'The agent skill was not installed. To see why: recall skill install' ;;
+  *) echo "Coding agents have Recall's skill: $skill" ;;
+esac
+echo 'Updates arrive with the rest of the system through: omarchy update'
