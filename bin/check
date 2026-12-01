@@ -21,8 +21,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 # The groups, as ci.yml's jobs have them: rust is the build, the tests and clippy; plugin is bin/check-plugin;
 # installer is tests/install_test.sh; links is tests/check_links_test.sh. `bash -n` on the scripts, the test of
-# these rules (tests/check_changed_test.sh) and the test of the install command in the pages
-# (tests/install_command_test.sh) are cheap and run whatever changed.
+# these rules (tests/check_changed_test.sh), the test of the install command in the pages
+# (tests/install_command_test.sh) and that git holds no symbolic link are cheap and run whatever changed.
 groups=(rust plugin installer links)
 
 # What a change can affect. Each line is a path pattern (`*` crosses `/` too) and the groups a change to such a path
@@ -54,6 +54,9 @@ omarchy/skills/*                      rust
 # tests/plugin_catalog.rs reads the panel QML against its catalogs, the launcher entry is made from those catalogs
 # (a test in src/desktop/install.rs reads them), and tests/desktop.rs has `recall setup` install the panel.
 omarchy/plugin/*                      rust plugin
+# The manifest of that same plugin for `omarchy plugin add <this repository>` and the marketplace, where the clone is the
+# plugin folder: tests/plugin_catalog.rs holds it to omarchy/plugin/manifest.json, and bin/check-plugin validates it.
+manifest.json                         rust plugin
 # `recall setup` copies the icon, from the copy of omarchy/ that tests/desktop.rs installs.
 omarchy/assets/*                      rust
 
@@ -205,7 +208,7 @@ else
         $1 !~ /^#/ { for (i = 2; i <= NF; i++) if ($i == group) printf "%s %s", (n++ ? "," : ""), $1 }' <<< "$rules")"
     fi
   done
-  echo "run  always: bash -n on the scripts, tests/check_changed_test.sh, tests/install_command_test.sh"
+  echo "run  always: bash -n on the scripts, tests/check_changed_test.sh, tests/install_command_test.sh, no symbolic links"
 fi
 if (( list )); then
   # For ci.yml: each group as a step output, and the decision in the job's summary, so a job that passed over its
@@ -252,6 +255,11 @@ bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scrip
   bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh \
   tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client
 tests/install_command_test.sh
+# A clone of this repository is the plugin folder for `omarchy plugin add`, which refuses a folder with a symbolic
+# link anywhere in it. (bin/check-plugin runs the shell's validator on a clone's files; a link can be added under any
+# path, so this runs whatever changed.)
+links=$(git ls-files -s 2>/dev/null | awk '$1 == 120000 { sub(/^[^\t]*\t/, ""); print }') || links=""
+[[ -z $links ]] || { printf 'A symbolic link in the repository stops `omarchy plugin add`; make it a file or remove it:\n%s\n' "$links" >&2; exit 1; }
 ! wanted links || tests/check_links_test.sh
 failed=0
 wait "$selector" || failed=1

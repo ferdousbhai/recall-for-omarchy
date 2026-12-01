@@ -22,8 +22,10 @@ BarWidget {
     horizontalMargin: 8
     onPressed: function(mouseButton) {
       // The panel belongs to the shell's panel loader, not to this widget, so one panel serves every monitor's
-      // bar and the hotkey works with the widget removed.
-      if (root.host) root.host.run("recall-shell shell toggle ferdous.recall '{}'")
+      // bar and the hotkey works with the widget removed. recall-shell is the launcher `recall setup` writes for
+      // the shell it found running; where Recall is not set up (the plugin was added by itself), the shell's own
+      // command opens the panel, which says what is missing.
+      if (root.host) root.host.run("if command -v recall-shell >/dev/null 2>&1; then exec recall-shell shell toggle ferdous.recall '{}'; else exec omarchy-shell shell toggle ferdous.recall '{}'; fi")
     }
   }
 }

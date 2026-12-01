@@ -4,7 +4,14 @@
 # key events against tests/plugin/fake-client. No daemon, index, model or display is needed, and the running shell
 # and the installed copy of the plugin are never touched.
 #
+# The plugin has a second manifest, manifest.json at the root of the repository, for `omarchy plugin add <this
+# repository>` and the Omarchy plugin marketplace: there the whole clone is the plugin folder. So the shell's validator
+# is also run on what a clone holds (the files git has here, as they are now), which refuses a root manifest whose
+# entry points are not there and any symbolic link in the repository, as `omarchy plugin add` would.
+#
 #   bin/check-plugin                                  every check
+#   bin/check-plugin --plugin DIR                     the same on another copy: DIR is a folder with a manifest.json
+#                                                     (a clone of this repository, or an installed copy of the panel)
 #   bin/check-plugin --look DIR [--theme NAME|DIR] [--language CODE] [--plugin DIR]
 #                                                     pictures of the panel's views, for looking at layout
 #
@@ -13,15 +20,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-plugin=$PWD/omarchy/plugin
-look="" theme="" language=en
+folder="" look="" theme="" language=en
 while (( $# )); do
   case $1 in
     --look) look=$2; shift 2 ;;
     --theme) theme=$2; shift 2 ;;
     --language) language=$2; shift 2 ;;
-    --plugin) plugin=$(realpath "$2"); shift 2 ;;
-    *) echo "Usage: bin/check-plugin [--look DIR [--theme NAME|DIR] [--language CODE] [--plugin DIR]]" >&2; exit 1 ;;
+    --plugin) folder=$(realpath "$2"); shift 2 ;;
+    *) echo "Usage: bin/check-plugin [--plugin DIR] [--look DIR [--theme NAME|DIR] [--language CODE]]" >&2; exit 1 ;;
   esac
 done
 
@@ -34,6 +40,14 @@ qmllint=$(command -v qmllint6 || command -v qmllint || echo /usr/lib/qt6/bin/qml
 for tool in "$qmllint" quickshell jq; do
   command -v "$tool" >/dev/null || { echo "bin/check-plugin: $tool is missing (packages: qt6-declarative, quickshell, jq)." >&2; exit 1; }
 done
+
+# The folder with the manifest, and the folder with the QML: where the manifest says the panel is. For the manifest
+# beside the QML they are the same folder; for the one at the root of a clone the QML is in omarchy/plugin.
+manifest=${folder:-$PWD/omarchy/plugin}
+[[ -f $manifest/manifest.json ]] || { echo "bin/check-plugin: no manifest.json in $manifest." >&2; exit 1; }
+entry=$(jq -r '.entryPoints.panel // empty' "$manifest/manifest.json")
+[[ -n $entry && -f $manifest/$entry ]] || { echo "bin/check-plugin: $manifest/manifest.json names no panel that is there." >&2; exit 1; }
+plugin=$(dirname "$manifest/$entry")
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -115,11 +129,34 @@ if [[ -n $look ]]; then
 fi
 
 echo "Manifest"
-"$omarchy/bin/omarchy-plugin-validate" "$plugin" >/dev/null || { echo "FAIL the manifest"; exit 1; }
+"$omarchy/bin/omarchy-plugin-validate" "$manifest" >/dev/null || { echo "FAIL the manifest in $manifest"; exit 1; }
 for catalog in "$plugin"/i18n/*.json; do
   jq -e 'type == "object"' "$catalog" >/dev/null || { echo "FAIL $catalog is not a JSON object"; exit 1; }
 done
 echo "ok   omarchy plugin validate, catalogs parse"
+if [[ -z $folder ]]; then
+  # What `omarchy plugin add` validates is a clone, so the validator gets the files a clone would have, not this
+  # folder with its build output: every file git has or would add, as it is now. Where this is no git checkout
+  # (a source tarball), the root manifest and the panel stand in for the clone.
+  mkdir "$work/clone"
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    while IFS= read -r -d '' path; do
+      [[ -e $path || -L $path ]] || continue # deleted here, and not yet in git
+      mkdir -p "$work/clone/$(dirname "$path")"
+      cp -P "$path" "$work/clone/$path"
+    done < <(git ls-files -z --cached --others --exclude-standard)
+  else
+    mkdir -p "$work/clone/omarchy"
+    cp manifest.json "$work/clone/"
+    cp -r omarchy/plugin "$work/clone/omarchy/"
+  fi
+  "$omarchy/bin/omarchy-plugin-validate" "$work/clone" >"$work/clone.log" 2>&1 || {
+    sed "s|$work/clone/||g; s|$work/clone|this repository|g" "$work/clone.log"
+    echo "FAIL the root manifest: omarchy plugin add would refuse a clone of this repository"
+    exit 1
+  }
+  echo "ok   omarchy plugin validate on a clone's files (the root manifest.json)"
+fi
 
 echo "qmllint"
 # Two kinds of warning are the shell's typing, not mistakes here: the shell declares Style.font, Style.spacing and

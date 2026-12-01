@@ -119,3 +119,36 @@ fn no_caption_is_written_straight_into_the_qml() {
         }
     }
 }
+
+/// The plugin has two manifests. `omarchy/plugin/manifest.json` is beside the QML, for the copy `recall setup` makes
+/// and the package ships. `manifest.json` at the root of the repository is what `omarchy plugin add <this repository>`
+/// and the Omarchy plugin marketplace read: the clone is the plugin folder, so its entry points are paths into
+/// `omarchy/plugin`. They are one plugin, and `bin/release` gives both the version.
+#[test]
+fn the_root_manifest_is_the_panels_manifest_with_paths_into_its_folder() {
+    let read = |path: PathBuf| -> BTreeMap<String, Value> {
+        serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let mut beside = read(plugin().join("manifest.json"));
+    let mut root = read(Path::new(env!("CARGO_MANIFEST_DIR")).join("manifest.json"));
+    // The marketplace shows the license; the file it names is the one at the root.
+    assert_eq!(root.remove("license"), Some(Value::from("MIT")), "the root manifest names the license");
+    assert!(std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("LICENSE")).unwrap().starts_with("MIT License"));
+    let entries = |manifest: &mut BTreeMap<String, Value>| -> BTreeMap<String, String> {
+        let entries = manifest.remove("entryPoints").expect("entryPoints");
+        entries.as_object().unwrap().iter().map(|(kind, path)| (kind.clone(), path.as_str().unwrap().to_string())).collect()
+    };
+    let (beside_entries, root_entries) = (entries(&mut beside), entries(&mut root));
+    assert!(!beside_entries.is_empty());
+    let prefixed: BTreeMap<String, String> =
+        beside_entries.iter().map(|(kind, file)| (kind.clone(), format!("omarchy/plugin/{file}"))).collect();
+    assert_eq!(root_entries, prefixed, "the root manifest's entry points are the panel's, under omarchy/plugin/");
+    for file in beside_entries.values() {
+        assert!(plugin().join(file).is_file(), "{file} is an entry point, but not a file in omarchy/plugin");
+    }
+    assert_eq!(root, beside, "apart from `license` and the entry points' folder, the two manifests say the same");
+    // The id is what people's shell.json and the marketplace know the plugin by: it never changes.
+    assert_eq!(beside["id"], "ferdous.recall");
+    assert_eq!(beside["version"], env!("CARGO_PKG_VERSION"), "bin/release gives the manifests the version it releases");
+}

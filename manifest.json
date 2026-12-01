@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "ferdous.recall",
+  "name": "Recall",
+  "version": "0.7.2",
+  "author": "Ferdous Bhai",
+  "license": "MIT",
+  "description": "Local semantic search across documents, pictures, recordings and code",
+  "kinds": ["panel", "bar-widget"],
+  "keepLoaded": true,
+  "entryPoints": {"panel": "omarchy/plugin/SearchPanel.qml", "barWidget": "omarchy/plugin/Widget.qml"},
+  "barWidget": {"displayName": "Recall", "category": "Tools", "allowMultiple": false, "defaultSection": "right"}
+}

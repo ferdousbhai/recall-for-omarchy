@@ -469,11 +469,8 @@ fn spawn_copied(command: &mut Command) -> Child {
     }
 }
 
-#[test]
-fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
-    let mut fixture = Fixture::new();
-    let home = fixture.dir.path().to_path_buf();
-    // Desktop commands are stubs that record their arguments.
+/// Stubs for the desktop commands setup runs, which record their arguments: their folder, and the record.
+fn desktop_stubs(home: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let stubs = home.join("stubs");
     fs::create_dir_all(&stubs).unwrap();
     let log = home.join("commands.log");
@@ -482,6 +479,104 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
         fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n", log.display())).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    (stubs, log)
+}
+
+#[test]
+fn setup_and_the_service_leave_a_panel_added_with_omarchy_plugin_add_alone() {
+    let mut fixture = Fixture::new();
+    let home = fixture.dir.path().to_path_buf();
+    let (stubs, log) = desktop_stubs(&home);
+    let shell = home.join("omarchy-shell-root");
+    fs::create_dir_all(&shell).unwrap();
+    // What `omarchy plugin add https://github.com/ferdousbhai/recall-for-omarchy.git` leaves: a clone of the whole
+    // repository as the plugin folder, with the manifest at its root and the QML in omarchy/plugin.
+    let plugin = home.join("config/omarchy/plugins/ferdous.recall");
+    let files = [
+        (".git/HEAD", "ref: refs/heads/main\n"),
+        ("manifest.json", "{\"entryPoints\":{\"panel\":\"omarchy/plugin/SearchPanel.qml\"}}"),
+        ("omarchy/plugin/manifest.json", "the clone's manifest beside the QML"),
+        ("omarchy/plugin/SearchPanel.qml", "the clone's panel"),
+        ("omarchy/plugin/i18n/en.json", "{}"),
+        ("omarchy/plugin/i18n/xx.json", "{}"),
+    ];
+    for (name, text) in files {
+        fs::create_dir_all(plugin.join(name).parent().unwrap()).unwrap();
+        fs::write(plugin.join(name), text).unwrap();
+    }
+    /// Every file under a folder, with what it holds.
+    fn tree(folder: &std::path::Path, found: &mut std::collections::BTreeMap<std::path::PathBuf, String>) {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                tree(&path, found);
+            } else {
+                found.insert(path.clone(), fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let snapshot = || {
+        let mut found = std::collections::BTreeMap::new();
+        tree(&plugin, &mut found);
+        found
+    };
+    let before = snapshot();
+    assert_eq!(before.len(), files.len());
+
+    let installed = installation(&home.join("usr/lib/recall-for-omarchy"));
+    let path = format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap());
+    let environment = fixture.command();
+    let mut setup = Command::new(&installed);
+    setup
+        .envs(environment.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .env("PATH", &path)
+        .env("OMARCHY_PATH", &shell)
+        .env("RECALL_NO_KEYBINDING", "1")
+        .arg("setup")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = spawn_copied(&mut setup).wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(snapshot(), before, "setup copied into, or changed, the git checkout");
+    // Setup says whose the panel is, and how it is updated; the rest of the installation is as ever.
+    let said: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        said["panel"],
+        json!({"folder":plugin,"from":"omarchy plugin add","kept":true,"update":"omarchy plugin update ferdous.recall"})
+    );
+    assert_eq!(said["installed"], true);
+    let commands = fs::read_to_string(&log).unwrap();
+    assert!(commands.contains("omarchy plugin enable ferdous.recall"), "{commands}");
+    assert!(home.join(".local/bin/recall").is_file());
+
+    // The restarted service refreshes what setup copied (the skill), and still not the checkout. It sees to the
+    // panel before the skill, so a refreshed skill means the panel's turn has passed.
+    let skill = home.join(".agents/skills/recall/SKILL.md");
+    fs::write(&skill, "skill from the previous version").unwrap();
+    let mut daemon = Command::new(&installed);
+    daemon
+        .envs(environment.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .env("PATH", &path)
+        .env("OMARCHY_PATH", &shell)
+        .arg("daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    fixture.daemon = Some(spawn_copied(&mut daemon));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::read_to_string(&skill).unwrap() != include_str!("../omarchy/skills/recall/SKILL.md") {
+        assert!(Instant::now() < deadline, "the service did not refresh the skill");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(snapshot(), before, "the service copied into, or changed, the git checkout");
+    let commands = fs::read_to_string(&log).unwrap();
+    assert!(!commands[commands.rfind("omarchy plugin enable").unwrap()..].contains("rescanPlugins"), "nothing changed, so the shell is not asked to rescan: {commands}");
+}
+
+#[test]
+fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
+    let mut fixture = Fixture::new();
+    let home = fixture.dir.path().to_path_buf();
+    let (stubs, log) = desktop_stubs(&home);
     let shell = home.join("omarchy-shell-root");
     fs::create_dir_all(&shell).unwrap();
     // What a v0.4.3 tarball install left behind.

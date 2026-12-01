@@ -27,6 +27,20 @@ The package installs for every user; `recall setup` is per user. Another user on
 
 OCR works through the system `tesseract` executable, without Python or a separate environment. `recall ocr` reports installed recognition languages; additional Tesseract language packs are picked up when indexing workers restart. Images still support visual semantic search when OCR is unavailable.
 
+## Omarchy plugin
+
+The search panel and its button in the bar are an Omarchy shell plugin, `ferdous.recall`. The installer above adds and enables it (`recall setup` does), so with Recall installed there is nothing more to do. The plugin can also be added by itself, from this repository or from the Omarchy plugin marketplace:
+
+```bash
+omarchy plugin add https://github.com/ferdousbhai/recall-for-omarchy.git --enable   # add the panel and its bar button
+omarchy plugin update ferdous.recall                                                # update it
+omarchy plugin remove ferdous.recall                                                # remove it
+```
+
+It needs Omarchy 4.5 or later and one thing besides: Recall itself, the `recall-for-omarchy` package, installed and set up as in [Install](#install). The plugin is only the panel. It searches nothing by itself and downloads nothing; it talks to Recall's background service through `~/.local/bin/recall-client`, and until that is there it says that Recall isn’t set up and to run `recall setup`.
+
+Added this way, the plugin's folder (`~/.config/omarchy/plugins/ferdous.recall`) is a git checkout of this repository, and `omarchy plugin update` is what updates it: `recall setup` and package updates leave it as it is, and setup says so. If Recall was set up first, the panel is already installed and `omarchy plugin add` refuses, since the plugin is already installed; there is nothing to add. Removing the plugin removes the panel and the bar button only. Recall, its service, settings and index stay; [Remove integration](omarchy/README.md#remove-integration) has the rest.
+
 ## Desktop and agents
 
 **Super+Ctrl+Shift+F** opens search. Settings chooses folders; Pause stops background indexing. The panel is driven from the keyboard, and its footer shows the shortcuts for the view you are in:

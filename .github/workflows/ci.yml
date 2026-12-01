@@ -72,8 +72,9 @@ jobs:
           fetch-depth: 0
       - id: changed
         run: bin/check --changed --list "${{ github.event.before || 'no-commit-before' }}"
-      # Cheap, and run whatever changed: the scripts parse, bin/check's rules do what they say, and the install
-      # command in the README checks this tree's install.sh.
+      # Cheap, and run whatever changed: the scripts parse, bin/check's rules do what they say, the install
+      # command in the README checks this tree's install.sh, and git holds no symbolic link (`omarchy plugin add`
+      # refuses a repository with one).
       - run: |
           bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh omarchy/bundle.sh \
             bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
@@ -81,6 +82,7 @@ jobs:
             tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client
           tests/check_changed_test.sh
           tests/install_command_test.sh
+          test -z "$(git ls-files -s | awk '$1 == 120000')"
       - if: steps.changed.outputs.installer != 'skip'
         run: tests/install_test.sh
       - if: steps.changed.outputs.links != 'skip'

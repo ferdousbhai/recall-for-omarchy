@@ -62,7 +62,7 @@ for path in bin/arch-run bin/build-packages bin/collect-packages bin/release bin
   docs/shared-inference.md docs/logo.png omarchy/README.md omarchy/VALIDATION.md omarchy/benchmark.py \
   omarchy/m1-max-benchmark.json omarchy/smoke.py packaging/release-notes.md evals/code.json \
   scripts/testbed/make_code.py .github/FUNDING.yml .agents/skills/faster-ci/SKILL.md \
-  .agents/skills/faster-ci/scripts/ci-times .claude/skills/faster-ci .claude/settings.json; do
+  .agents/skills/faster-ci/scripts/ci-times .claude/settings.json; do
   paths '' "$path"
 done
 
@@ -72,6 +72,7 @@ paths rust omarchy/skills/recall/SKILL.md
 paths 'rust plugin' omarchy/plugin/SearchPanel.qml
 paths 'rust plugin' omarchy/plugin/i18n/en.json
 paths 'rust plugin' omarchy/plugin/manifest.json
+paths 'rust plugin' manifest.json
 paths rust omarchy/assets/recall.svg
 paths installer tests/add_signed_repo.sha256
 

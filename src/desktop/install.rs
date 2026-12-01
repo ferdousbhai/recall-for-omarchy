@@ -88,9 +88,19 @@ fn config_home() -> PathBuf {
 fn plugin_dir() -> PathBuf {
     config_home().join("omarchy/plugins/ferdous.recall")
 }
+/// The panel as `omarchy plugin add <this repository>` installs it (from the Omarchy plugin marketplace, say): the
+/// plugin folder is a git checkout of the whole repository, loaded through the manifest at its root, and
+/// `omarchy plugin update` moves it forward. Files copied into it would be loaded by nothing, and a manifest written
+/// over the root one would point at QML of another version and stop that update. So such a folder is left as it is.
+fn added_with_git(plugin: &Path) -> bool {
+    plugin.join(".git").exists()
+}
 /// Copy this installation's panel into the user's Omarchy plugins; true when a file changed.
-/// The plugin folder belongs to Recall, so files are replaced without backups.
+/// The plugin folder belongs to Recall, so files are replaced without backups; a git checkout does not, and is kept.
 fn install_plugin(shell: &Path) -> Result<bool> {
+    if added_with_git(&plugin_dir()) {
+        return Ok(false);
+    }
     let colors = fs::read_to_string(shell.join("shell/Commons/qmldir"))
         .unwrap_or_default()
         .contains("singleton ShellColor");
@@ -205,7 +215,7 @@ fn rescan_plugins(shell: &Path) -> Result<()> {
 }
 /// When the service starts, bring what `setup` copied for this user up to this version: the panel and the skill.
 /// A package update replaces the binaries but cannot write into home folders; the restarted service does that.
-/// Nothing is created that setup did not create first.
+/// Nothing is created that setup did not create first, and a panel added with `omarchy plugin add` is not touched.
 pub(super) fn refresh() -> Result<()> {
     if plugin_dir().join("manifest.json").is_file() {
         let shell = shell_root()?;
@@ -340,9 +350,14 @@ pub(super) fn desktop() -> Result<()> {
             let _ = fs::remove_dir(releases.parent().unwrap());
         }
     }
+    let panel = if added_with_git(&plugin_dir()) {
+        json!({"folder":plugin_dir(),"from":"omarchy plugin add","kept":true,"update":"omarchy plugin update ferdous.recall"})
+    } else {
+        json!({"folder":plugin_dir(),"from":"recall setup"})
+    };
     println!(
         "{}",
-        json!({"installed":true,"shortcut":"Super+Ctrl+Shift+F","settings":"recall settings"})
+        json!({"installed":true,"shortcut":"Super+Ctrl+Shift+F","settings":"recall settings","panel":panel})
     );
     Ok(())
 }
