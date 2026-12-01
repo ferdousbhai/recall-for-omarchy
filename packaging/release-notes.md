@@ -1,6 +1,9 @@
-Recall for Omarchy v0.7.1 marks the agent skill it installs as its own.
+Recall for Omarchy v0.7.2 follows Omarchy's language, rounding and palette.
 
-- The `recall` skill's folder now holds a `.managed-by-recall` file, written when the skill is installed and when it's refreshed. Tools that sync a person's own skills between computers, Omacloud among them, read it and leave the folder to Recall on each one.
-- The README has a sponsor link.
+- The panel is shown in Omarchy's language, changing live, with plurals and right-to-left layout. Its corners take the shell's rounding and its colours the whole theme palette.
+- The command lines exit 0 or 1, with errors on stderr; the kind of failure is a string in the JSON error.
+- Indexing resumes on an event, not a timer, and a write in flight finishes before the service stops.
+- The installer writes pacman's configuration in one step and pins one signing key.
+- The package refuses, as it is built, any program that would not load on an older Omarchy ring.
 
 Based on pdstn12/Recall (MIT), inspired by ARahim3/DigUp.
