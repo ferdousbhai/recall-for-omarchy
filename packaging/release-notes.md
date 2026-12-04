@@ -5,8 +5,9 @@ Recall for Omarchy v0.7.4 makes the installer bring an installed Recall up to da
 - The install command names this release's `install.sh` and its SHA-256:
 
   ```
-  curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.4/install.sh
-  echo "ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  install.sh" | sha256sum -c && sudo bash install.sh
+  sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
+    curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.4/install.sh &&
+    echo "ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  $f" | sha256sum -c && bash "$f"'
   ```
 
 - llama.cpp's source is fetched by its commit, never by a tag, and the checkout of that commit, the patch and the build are one chain: nothing is built unless each step before it succeeded. What is built is the same commit as before, so nothing embeds again.

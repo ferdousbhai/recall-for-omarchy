@@ -9,13 +9,14 @@ Describe a photo, find a document passage, jump to a recording interval, or sear
 ## Install
 
 ```bash
-curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.4/install.sh
-echo "ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  install.sh" | sha256sum -c && sudo bash install.sh
+sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.4/install.sh &&
+  echo "ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  $f" | sha256sum -c && bash "$f"'
 ```
 
-The second line runs the installer only if it is the file this page was written for (its SHA-256), so nothing unchecked runs as root.
+Root downloads the installer to a file of its own, checks it is the file this page was written for (its SHA-256), and runs that same file, so nothing unchecked runs as root, and nothing can change it in between.
 
-Supports Omarchy (and other Arch Linux) on x86_64 and aarch64. The installer adds Recall's signed pacman repository (the package-signing key is checked against the fingerprint pinned in `install.sh`), installs the `recall-for-omarchy` package with its runtime dependencies, installs the agent skill for you (`~/.agents/skills/recall`), and then runs `recall setup` as you, in your desktop session: the background service, the search panel, and a marked Super+Ctrl+Shift+F block in `~/.config/hypr/bindings.lua` (backed up first, and restored if Hyprland reports config errors; `sudo RECALL_NO_KEYBINDING=1 bash install.sh` skips it). Updates arrive with the rest of the system through `omarchy update`. Re-running the installer is safe, and brings a Recall that is already installed up to the newest version.
+Supports Omarchy (and other Arch Linux) on x86_64 and aarch64. The installer adds Recall's signed pacman repository (the package-signing key is checked against the fingerprint pinned in `install.sh`), installs the `recall-for-omarchy` package with its runtime dependencies, installs the agent skill for you (`~/.agents/skills/recall`), and then runs `recall setup` as you, in your desktop session: the background service, the search panel, and a marked Super+Ctrl+Shift+F block in `~/.config/hypr/bindings.lua` (backed up first, and restored if Hyprland reports config errors; `RECALL_NO_KEYBINDING=1` before `bash "$f"` skips it). Updates arrive with the rest of the system through `omarchy update`. Re-running the installer is safe, and brings a Recall that is already installed up to the newest version.
 
 Installed with an earlier version of this installer? Run the commands above once: it replaces the copy in `~/.local/share/recall-for-omarchy` with the package and keeps your settings, index and models.
 
