@@ -19,6 +19,7 @@ pub mod paths;
 pub mod pdf;
 pub mod rules;
 pub mod searcher;
+pub mod sources;
 pub mod store;
 pub mod text;
 pub mod tools;

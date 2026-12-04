@@ -380,10 +380,12 @@ impl State {
                     .as_str()
                     .is_some_and(|path| in_scope(Path::new(path), &config, code))
                 {
+                    // Neither the passage nor where it is. The path of one in scope stays, for the command to
+                    // say what it read (`say_sources`).
                     reply["text"] = Value::Null;
-                }
-                if let Some(object) = reply.as_object_mut() {
-                    object.remove("path");
+                    if let Some(object) = reply.as_object_mut() {
+                        object.remove("path");
+                    }
                 }
                 Ok(reply)
             }

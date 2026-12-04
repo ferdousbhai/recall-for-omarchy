@@ -431,6 +431,86 @@ fn empty_selections_and_exclusions_hide_retained_hits_and_passages() {
     assert!(fixture.rpc(json!({"op":"text","segment":segment}))["text"].is_null());
 }
 
+/// Where `GHOST_SOURCES` names a file, a search says the files it listed and `text` the file it read, a line each,
+/// and both print what they print without it.
+#[test]
+fn a_search_and_a_passage_say_their_files_to_a_harness_that_asked() {
+    use recall::{
+        crawler::Candidate,
+        model::{FileKind, Modality, SegmentKind},
+        store::{Store, MAIN_FILE},
+    };
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new();
+    let folder = fs::canonicalize(fixture.dir.path()).unwrap().join("documents");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("tickets.txt");
+    fs::write(&file, "two tickets for the ferry").unwrap();
+    // As the crawler would find it, so that the service's sync leaves it alone.
+    let found = fs::metadata(&file).unwrap();
+    let store = Store::open(&fixture.dir.path().join("index"), MAIN_FILE).unwrap();
+    let id = store
+        .insert(&Candidate {
+            path: file.to_string_lossy().into_owned(),
+            kind: FileKind::Doc,
+            size: found.len() as i64,
+            mtime: found.mtime() as f64 + found.mtime_nsec() as f64 / 1e9,
+            inode: found.ino(),
+            device: found.dev(),
+        })
+        .unwrap();
+    for (part, passage) in [(1.0, "two tickets for the ferry"), (2.0, "the ferry leaves at 9:10")] {
+        store
+            .add_segment(id, SegmentKind::Chunk, Modality::Text, Some(part), None, None, Some(passage), None)
+            .unwrap();
+    }
+    let segment: i64 = store
+        .db
+        .query_row("SELECT min(id) FROM segments WHERE file=? AND kind='chunk'", [id], |r| r.get(0))
+        .unwrap();
+    drop(store);
+    fixture.start();
+    assert_eq!(fixture.rpc(json!({"op":"configure","config":{"roots":[folder]}}))["ok"], true);
+    let said = fixture.dir.path().join("sources.jsonl");
+    let run = |args: &[&str], asked: bool| -> Value {
+        let mut command = fixture.command();
+        command.args(args).env_remove("GHOST_SOURCES");
+        if asked {
+            command.env("GHOST_SOURCES", &said);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let search = ["search", "ferry", "--keyword-only"];
+    let mut found = run(&search, false);
+    while found["hits"].as_array().is_none_or(|hits| hits.is_empty()) {
+        assert!(Instant::now() < deadline, "{found}\n{}", fixture.daemon_log());
+        std::thread::sleep(Duration::from_millis(50));
+        found = run(&search, false);
+    }
+    let passage = run(&["text", &segment.to_string()], false);
+    assert!(!said.exists());
+    assert_eq!(run(&search, true)["hits"], found["hits"]);
+    assert_eq!(run(&["text", &segment.to_string()], true), passage);
+    assert_eq!(passage["text"], "two tickets for the ferry");
+    assert!(passage.get("path").is_none(), "{passage}");
+    let lines: Vec<Value> =
+        fs::read_to_string(&said).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (line, how) in lines.iter().zip(["listed", "read"]) {
+        assert_eq!(
+            (line["app"].as_str(), line["id"].as_str(), line["how"].as_str(), line["title"].as_str()),
+            (Some("recall"), file.to_str(), Some(how), Some("tickets.txt")),
+            "{line}"
+        );
+        assert_eq!(line["from"], "~/documents");
+        assert!(line["at"].as_i64().is_some_and(|at| at > 0), "{line}");
+        assert!(line["text"].as_str().is_some_and(|text| text.contains("ferry")), "{line}");
+    }
+}
+
 /// Copies the CLI and engine into an installation laid out like the package (`<root>/target/release`, `<root>/omarchy`).
 fn installation(at: &std::path::Path) -> std::path::PathBuf {
     let release = at.join("target/release");

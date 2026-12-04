@@ -20,6 +20,7 @@ use recall::model::{code_query, prompts, FileKind, SegmentKind};
 use recall::model_files;
 use recall::paths;
 use recall::searcher::{self, SearchHit, Searcher};
+use recall::sources;
 use recall::store::{self, Store};
 use recall::text;
 
@@ -264,6 +265,11 @@ fn search(args: &Arguments) -> Result<()> {
     let hits = searcher.search(&query, vector.as_deref(), kinds.as_ref(), args.number("-n").unwrap_or(10),
                                args.z_gate(), args.word_weight(), false)?;
     let searched = started.elapsed() - encoded;
+    sources::say(sources::How::Listed, hits.iter().map(|hit| sources::Item {
+        path: hit.path.clone(),
+        modified: Some(hit.modified),
+        text: hit.excerpt.clone().filter(|excerpt| !excerpt.trim().is_empty()).unwrap_or_else(|| location(hit)),
+    }));
     if args.flag("--json") {
         let rows: Vec<serde_json::Value> = hits.iter().map(|hit| cli::hit_row(hit, false)).collect();
         println!("{}", serde_json::to_string_pretty(&rows)?);

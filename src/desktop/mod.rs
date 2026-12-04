@@ -3,7 +3,7 @@ mod install;
 mod shared;
 mod watcher;
 use anyhow::{bail, Context, Result};
-use recall::{model_files, paths};
+use recall::{model_files, paths, sources};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -496,11 +496,37 @@ pub fn run(args: Vec<String>) -> Result<i32> {
                     {
                         reply["warning"]=json!(format!("Semantic encoding failed; results may contain only keyword matches: {}",reply["encoder_error"]));
                     }
+                    say_sources(&payload, &mut reply);
                     output(reply)
                 }
                 Err(e) => Err(usage(e.to_string())),
             }
         }
+    }
+}
+/// Say what a search listed or `text` read to a harness that asked (`recall::sources`). The passage's `path` is in
+/// the service's reply for this alone: it is taken out, so the command prints what it always did.
+fn say_sources(payload: &Value, reply: &mut Value) {
+    let path = reply.as_object_mut().and_then(|reply| reply.remove("path"));
+    if reply.get("error").is_some() {
+        return;
+    }
+    let shown = |value: &Value| value.as_str().filter(|text| !text.trim().is_empty()).map(String::from);
+    if payload["op"] == "search" {
+        let hits = reply["hits"].as_array().into_iter().flatten();
+        sources::say(sources::How::Listed, hits.filter_map(|hit| Some(sources::Item {
+            path: hit["path"].as_str()?.to_string(),
+            modified: hit["modified"].as_f64(),
+            text: shown(&hit["excerpt"]).or_else(|| shown(&hit["location"])).unwrap_or_default(),
+        })));
+    } else if let (Some(path), Some(text)) = (path.as_ref().and_then(Value::as_str), shown(&reply["text"])) {
+        sources::say(sources::How::Read, std::iter::once_with(|| sources::Item {
+            path: path.to_string(),
+            modified: fs::metadata(path).and_then(|file| file.modified()).ok().and_then(|modified| {
+                modified.duration_since(std::time::UNIX_EPOCH).ok().map(|since| since.as_secs_f64())
+            }),
+            text,
+        }));
     }
 }
 pub(super) fn toggle(settings: bool) -> Result<()> {
