@@ -10,11 +10,11 @@ use recall::docs;
 use recall::embed::{Embedder, Embedding, WorkerError, WorkerInfo};
 use recall::estimator::{self, Costs};
 use recall::indexer::{Indexer, Step};
-use recall::model::{FileKind, IndexOptions, Modality, SegmentKind};
+use recall::model::{prompts, FileKind, IndexOptions, Modality, SegmentKind};
 use recall::searcher::Searcher;
 use recall::store::{Info, Store, MAIN_FILE};
 use recall::text;
-use recall::vectors::{VectorStorage, DIMENSION};
+use recall::vectors::{self, VectorStorage, DIMENSION};
 
 /// Vectors without a model: the same text always gets the same unit vector. Counts the texts it was asked to embed.
 struct FakeEmbedder {
@@ -215,6 +215,95 @@ fn a_changed_file_starts_over() {
     run(&mut indexer);
     finish(&mut indexer);
     assert_eq!(places(&indexer.store, &pdf), range(1, 90));
+}
+
+/// A document's chunks as stored, in order, each with its vector.
+fn stored_chunks(store: &Store, path: &str) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut statement = store
+        .db
+        .prepare(
+            "SELECT coalesce(fts.original, fts.body), s.vec FROM fts JOIN segments s ON s.id = fts.rowid \
+             JOIN files f ON f.id = s.file WHERE f.path = ? AND s.kind = 'chunk' ORDER BY s.loc",
+        )
+        .unwrap();
+    statement.query_map([path], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn kept_vectors(store: &Store) -> i64 {
+    store.db.query_row("SELECT COUNT(*) FROM kept", [], |row| row.get(0)).unwrap()
+}
+
+#[test]
+fn a_document_that_grew_embeds_only_its_new_end() {
+    let setup = Setup::new();
+    let text = prose(150_000, 1, None);
+    let file = setup.files().join("Chat.txt");
+    std::fs::write(&file, &text).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let before = docs::chunks(&text, 1800, 200, 10_000);
+    assert!(before.len() > 80); // read in steps, so what's set aside has to last through them
+    let mut indexer = setup.indexer(IndexOptions::default());
+    indexer.sync(&[setup.files()]).unwrap();
+    run(&mut indexer);
+    finish(&mut indexer);
+    assert_eq!(setup.texts.load(Ordering::SeqCst), before.len());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // New messages at the end, as a chat export gets them.
+    let longer = format!("{text}\n{}", prose(3_000, 2, Some((1_000, "axolotl"))));
+    std::fs::write(&file, &longer).unwrap();
+    let after = docs::chunks(&longer, 1800, 200, 10_000);
+    let new = after.iter().filter(|chunk| !before.contains(chunk)).count();
+    assert!((1..=4).contains(&new), "{new} new chunks");
+    assert_eq!(indexer.sync(&[setup.files()]).unwrap().changed, 1);
+    assert!(places(&indexer.store, &path).is_empty()); // nothing of the old text is searchable meanwhile
+    run(&mut indexer);
+    assert_eq!(state(&indexer.store, &path).0, "partial");
+    finish(&mut indexer);
+    assert_eq!(setup.texts.load(Ordering::SeqCst), before.len() + new);
+    // Every chunk is there with the vector the model gives it, embedded now or kept from before.
+    let expected: Vec<(String, Option<Vec<u8>>)> = after
+        .iter()
+        .map(|chunk| (chunk.clone(), Some(vectors::half(&fake_vector(&prompts::document(Some("Chat"), chunk))))))
+        .collect();
+    assert_eq!(stored_chunks(&indexer.store, &path), expected);
+    assert!(!found(&indexer.store, "axolotl").is_empty());
+    assert_eq!(state(&indexer.store, &path).0, "done");
+    assert_eq!(kept_vectors(&indexer.store), 0);
+}
+
+#[test]
+fn a_rewritten_document_is_embedded_again() {
+    let setup = Setup::new();
+    let file = setup.files().join("Notes.txt");
+    std::fs::write(&file, prose(20_000, 1, None)).unwrap();
+    let mut indexer = setup.indexer(IndexOptions::default());
+    indexer.sync(&[setup.files()]).unwrap();
+    run(&mut indexer);
+    let first = setup.texts.load(Ordering::SeqCst);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let text = prose(21_000, 7, None);
+    std::fs::write(&file, &text).unwrap();
+    indexer.sync(&[setup.files()]).unwrap();
+    run(&mut indexer);
+    let chunks = docs::chunks(&text, 1800, 200, 10_000);
+    assert_eq!(setup.texts.load(Ordering::SeqCst), first + chunks.len());
+    assert_eq!(kept_vectors(&indexer.store), 0);
+}
+
+#[test]
+fn another_model_keeps_no_vectors() {
+    let setup = Setup::new();
+    let file = setup.files().join("Notes.txt");
+    std::fs::write(&file, prose(20_000, 1, None)).unwrap();
+    let mut indexer = setup.indexer(IndexOptions::default());
+    indexer.sync(&[setup.files()]).unwrap();
+    run(&mut indexer);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&file, prose(20_500, 1, None)).unwrap();
+    indexer.sync(&[setup.files()]).unwrap();
+    assert!(kept_vectors(&indexer.store) > 0);
+    indexer.store.reset_all().unwrap(); // what a new model does to the index
+    assert_eq!(kept_vectors(&indexer.store), 0);
 }
 
 #[test]

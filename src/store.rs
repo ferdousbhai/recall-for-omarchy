@@ -4,13 +4,14 @@
 //! that describe them. At this scale (~20k vectors, ~30 MB) brute-force search over an in-memory copy takes a few
 //! milliseconds; no vector database needed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
 
 use crate::crawler::Candidate;
 use crate::folders;
@@ -89,6 +90,16 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let mut store = Self { directory: directory.to_path_buf(), file, db, scope: None };
         store.migrate()?;
+        // Not part of the schema version: an index made before this table gets it without starting over, and an
+        // earlier Recall opening the index leaves it alone.
+        store.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS kept(
+                file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                digest BLOB NOT NULL,     -- SHA-256 of the passage as it was embedded
+                vec BLOB NOT NULL,        -- its vector, as in segments
+                PRIMARY KEY(file, digest)
+            ) WITHOUT ROWID;",
+        )?;
         Ok(store)
     }
 
@@ -117,7 +128,8 @@ impl Store {
         if version < SCHEMA_VERSION {
             // Older layouts came before this engine: start over (the next sync reads everything again).
             tx.execute_batch(
-                "DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS segments; DROP TABLE IF EXISTS files; \
+                "DROP TABLE IF EXISTS kept; DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS segments; \
+                 DROP TABLE IF EXISTS files; \
                  DROP TABLE IF EXISTS meta;",
             )?;
             tx.execute_batch(&format!(
@@ -236,8 +248,10 @@ impl Store {
         Ok(id)
     }
 
-    /// The file changed on disk: drop what was extracted from it and queue it again.
+    /// The file changed on disk: drop what was extracted from it and queue it again. The vectors of its passages are
+    /// kept aside (see `kept`), so the ones it still has when it's read again aren't embedded twice.
     pub fn requeue_as(&self, id: i64, file: &Candidate) -> Result<()> {
+        self.keep_vectors(id)?;
         self.delete_segments(id, true)?;
         self.db.execute(
             "UPDATE files SET kind = ?, size = ?, mtime = ?, inode = ?, device = ?, state = 'pending', detail = NULL, \
@@ -245,6 +259,37 @@ impl Store {
             params![file.kind.as_str(), file.size, file.mtime, file.inode as i64, file.device as i64, id],
         )?;
         Ok(())
+    }
+
+    /// Sets aside the vectors of a file's chunks and code stretches, each under the digest of its text. A file that
+    /// changes again before it's read keeps what was set aside the first time.
+    fn keep_vectors(&self, id: i64) -> Result<()> {
+        let mut read = self.db.prepare_cached(
+            "SELECT coalesce(fts.original, fts.body), s.vec FROM segments s JOIN fts ON fts.rowid = s.id \
+             WHERE s.file = ? AND s.kind IN ('chunk', 'lines', 'cells') AND s.vec IS NOT NULL",
+        )?;
+        let mut write = self.db.prepare_cached("INSERT OR IGNORE INTO kept(file, digest, vec) VALUES(?, ?, ?)")?;
+        let rows = read.query_map([id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))?;
+        for row in rows {
+            let (text, vector) = row?;
+            write.execute(params![id, digest(&text).as_slice(), vector])?;
+        }
+        Ok(())
+    }
+
+    /// The vectors set aside when a file changed, by the digest of the text each was made from: a chat or a log that
+    /// grew has all its earlier chunks here, and only its new end goes to the model. They are this index's own
+    /// vectors (`reset_all` drops them with the rest), and they go once the file has been read (`finish`).
+    pub fn kept(&self, id: i64) -> Result<HashMap<[u8; 32], Vec<f32>>> {
+        let mut statement = self.db.prepare_cached("SELECT digest, vec FROM kept WHERE file = ?")?;
+        let rows = statement.query_map([id], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (key, blob) = row?;
+            let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) else { continue };
+            out.insert(key, vectors::from_half(&blob));
+        }
+        Ok(out)
     }
 
     /// Same inode, size and date at a new path: a move or rename. Only the path changes; nothing is re-embedded.
@@ -294,6 +339,7 @@ impl Store {
         self.transaction(|| {
             self.db.execute("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE kind != 'name')", [])?;
             self.db.execute("DELETE FROM segments WHERE kind != 'name'", [])?;
+            self.db.execute("DELETE FROM kept", [])?; // another model's vectors
             self.db.execute("UPDATE files SET state = 'pending', detail = NULL, info = NULL, indexed_at = NULL", [])?;
             self.set_meta("fingerprint", None)
         })
@@ -371,6 +417,10 @@ impl Store {
             "UPDATE files SET state = ?, detail = ?, info = ?, indexed_at = ? WHERE id = ?",
             params![state, detail, json, now(), id],
         )?;
+        // A long file is read in steps and needs what was set aside until its last one.
+        if state != "partial" {
+            self.db.execute("DELETE FROM kept WHERE file = ?", [id])?;
+        }
         Ok(())
     }
 
@@ -450,6 +500,11 @@ pub struct Counts {
     /// Long files still being read, and their pages and chunks left.
     pub unfinished: usize,
     pub left: usize,
+}
+
+/// What `kept` files a passage under: the SHA-256 of its text.
+pub fn digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
 }
 
 /// `info` as stored: a JSON object of strings.

@@ -13,6 +13,11 @@ pub fn half(vector: &[f32]) -> Vec<u8> {
     out
 }
 
+/// A stored vector (`half`'s bytes) as float32 again.
+pub fn from_half(bytes: &[u8]) -> Vec<f32> {
+    bytes.as_chunks::<2>().0.iter().map(|pair| f16::from_le_bytes(*pair).to_f32()).collect()
+}
+
 /// The float16 rows of a block turned into float32.
 pub fn floats(halves: &[f16], out: &mut [f32]) {
     halves.convert_to_f32_slice(out);

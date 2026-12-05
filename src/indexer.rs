@@ -21,7 +21,7 @@ use crate::media::{self, Piece};
 use crate::model::{prompts, FileKind, IndexOptions, Modality, SegmentKind};
 use crate::ocr;
 use crate::pdf;
-use crate::store::{FileRecord, Info, Store};
+use crate::store::{self, FileRecord, Info, Store};
 use crate::text::{self, excerpt};
 use crate::tools::ExtractError;
 
@@ -643,6 +643,30 @@ impl Indexer {
         Ok((if unread { "partial" } else { "done" }.into(), Some(note)))
     }
 
+    /// The vectors of `texts`, passages of `file` that are embedded under `title`. A passage the file already had
+    /// before it changed keeps the vector it had (`Store::kept`), and only the others go to the model: a chat or a
+    /// log that grew costs its new end, not all of it again. The model isn't started when nothing is new.
+    fn text_vectors(&mut self, file: &FileRecord, title: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let kept = self.store.kept(file.id)?;
+        let mut vectors: Vec<Option<Vec<f32>>> =
+            texts.iter().map(|text| kept.get(&store::digest(text)).cloned()).collect();
+        let new: Vec<usize> = (0..texts.len()).filter(|index| vectors[*index].is_none()).collect();
+        if !new.is_empty() {
+            let inputs: Vec<String> = new.iter().map(|index| prompts::document(Some(title), texts[*index])).collect();
+            let embedded = self.full_worker()?.embed_texts(&inputs)?;
+            if embedded.len() != inputs.len() {
+                return Err(WorkerError::Failed(format!("{} vectors for {} texts", embedded.len(), inputs.len())).into());
+            }
+            for (index, vector) in new.into_iter().zip(embedded) {
+                vectors[index] = Some(vector);
+            }
+        }
+        Ok(vectors.into_iter().flatten().collect())
+    }
+
     /// Chunks `read` of a document (all of a short one, a step of a long one), the way `pdf` reads pages.
     fn doc(&mut self, file: &FileRecord, chunks: &[String], read: Range<usize>, total: usize, characters: usize,
            later: bool) -> Result<Outcome> {
@@ -653,13 +677,8 @@ impl Indexer {
         let title = stem(&file.path);
         // Text that's mostly digits (a data dump saved as .txt) gets keyword search only.
         let worded: Vec<usize> = (0..chunks.len()).filter(|index| text::has_words(&chunks[*index])).collect();
-        let vectors = if worded.is_empty() {
-            Vec::new()
-        } else {
-            let inputs: Vec<String> =
-                worded.iter().map(|index| prompts::document(Some(&title), &chunks[*index])).collect();
-            self.full_worker()?.embed_texts(&inputs)?
-        };
+        let texts: Vec<&str> = worded.iter().map(|index| chunks[*index].as_str()).collect();
+        let vectors = self.text_vectors(file, &title, &texts)?;
         let vector: HashMap<usize, Vec<f32>> = worded.iter().copied().zip(vectors).collect();
         let end = total.min(self.options.max_chunks);
         let unread = read.end < end;
@@ -707,13 +726,8 @@ impl Indexer {
         }
         // Lines that are mostly numbers and symbols (a table of constants) get keyword search only.
         let worded: Vec<usize> = (0..code.pieces.len()).filter(|index| text::has_words(&code.pieces[*index].text)).collect();
-        let vectors = if worded.is_empty() {
-            Vec::new()
-        } else {
-            let inputs: Vec<String> =
-                worded.iter().map(|index| prompts::document(Some(&code.title), &code.pieces[*index].text)).collect();
-            self.full_worker()?.embed_texts(&inputs)?
-        };
+        let texts: Vec<&str> = worded.iter().map(|index| code.pieces[*index].text.as_str()).collect();
+        let vectors = self.text_vectors(file, &code.title, &texts)?;
         let vector: HashMap<usize, Vec<f32>> = worded.iter().copied().zip(vectors).collect();
         let kind = if code.cells.is_none() { SegmentKind::Lines } else { SegmentKind::Cells };
         let store = &self.store;
