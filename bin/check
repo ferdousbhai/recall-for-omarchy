@@ -93,9 +93,7 @@ docs/*                                none
 # The picture of the panel for the marketplace, made by bin/check-plugin --preview.
 preview.png                           none
 omarchy/README.md                     none
-omarchy/VALIDATION.md                 none
 omarchy/benchmark.py                  none
-omarchy/m1-max-benchmark.json         none
 omarchy/smoke.py                      none
 packaging/release-notes.md            none
 evals/*                               none

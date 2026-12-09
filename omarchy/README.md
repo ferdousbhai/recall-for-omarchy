@@ -41,7 +41,7 @@ Search/status/text output JSON. Exit status: 0 on success (including no matches)
 
 A command that shows files says so where `GHOST_SOURCES` names a file (`src/sources.rs`): `recall search` (and `recall-engine search`) adds a line for each file it listed, `recall text` one for the file it read, as Ghost's CONTRACTS.md has them under "Sources" (`app` `recall`, the path as `id`, the name as `title`, the folder as `from`, the modification time as `at`, the passage as `text`). Nothing is written where the variable is not set, a line that cannot be written changes nothing, and what the command prints is the same either way; a new command that shows indexed files says them too.
 
-The skill is embedded directly from `omarchy/skills/recall/SKILL.md` at Rust build time. Installation writes the canonical `~/.agents/skills/recall/SKILL.md` and adds Codex/Claude links without replacing custom directories. No generated Python copy or embedding script is needed.
+The skill is embedded directly from `omarchy/skills/recall/SKILL.md` at Rust build time. Installation writes the canonical `~/.agents/skills/recall/SKILL.md` and adds Codex/Claude links without replacing custom directories.
 
 ## Runtime
 
