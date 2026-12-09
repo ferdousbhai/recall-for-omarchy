@@ -226,7 +226,7 @@ impl Owner {
                         .to_le_bytes(),
                 );
             }
-            let digest = format!("{:x}", digest.finalize());
+            let digest: String = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
             let cached: Option<Vec<u8>> = self.database(config)?.query_row(
                 "SELECT vector FROM vectors WHERE collection=?1 AND id=?2 AND source=?3 AND digest=?4",
                 params![collection, id, source, digest], |r| r.get(0)).optional()?;

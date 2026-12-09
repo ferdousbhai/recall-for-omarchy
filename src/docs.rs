@@ -214,7 +214,7 @@ fn spreadsheet(path: &Path) -> Result<String> {
         let Some((member, _)) = attribute(tag, "r:id").and_then(|id| rels.get(&id).cloned()) else { continue };
         let Ok(input) = archive.member(&member) else { continue };
         let mut failure = None;
-        let rows = Elements::new(input, b"row").map_while(|xml| match xml {
+        let rows = Elements::new(input, "row").map_while(|xml| match xml {
             Ok(xml) => Some(xml),
             Err(error) => { failure = Some(error); None }
         }).filter_map(|row| {
@@ -294,7 +294,7 @@ fn shared_strings(archive: &mut Archive) -> Result<Vec<String>> {
     let Ok(input) = archive.member("xl/sharedStrings.xml") else { return Ok(Vec::new()) };
     let mut strings = Vec::new();
     let mut bytes = 0;
-    for xml in Elements::new(input, b"si") {
+    for xml in Elements::new(input, "si") {
         let text = run_text(&xml?);
         bytes += text.len();
         if bytes > 16 * 1024 * 1024 || strings.len() >= 250_000 {

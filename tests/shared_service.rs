@@ -159,7 +159,7 @@ fn one_worker_is_shared_and_app_records_never_cross_scopes() {
         db.query_row(
             "SELECT count(*) FROM vectors WHERE collection='notes'",
             [],
-            |r| r.get::<_, u64>(0)
+            |r| r.get::<_, i64>(0)
         )
         .unwrap(),
         0

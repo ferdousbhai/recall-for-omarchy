@@ -53,12 +53,12 @@ impl Archive {
 pub(super) struct Elements<R: Read> {
     reader: Reader<BufReader<std::io::Take<R>>>,
     buffer: Vec<u8>,
-    tag: &'static [u8],
+    tag: &'static str,
     done: bool,
 }
 
 impl<R: Read> Elements<R> {
-    pub(super) fn new(reader: R, tag: &'static [u8]) -> Self {
+    pub(super) fn new(reader: R, tag: &'static str) -> Self {
         Self { reader: Reader::from_reader(BufReader::new(reader.take(MAX_XML + 1))), buffer: Vec::new(), tag, done: false }
     }
 
@@ -127,27 +127,25 @@ pub(super) fn text(input: impl Read, paragraph: &str, tab: &str, br: &str, space
         }
         match event {
             Event::Start(tag) => {
-                if skipped > 0 || (notes && tag.name().as_ref() == b"a:fld") {
+                if skipped > 0 || (notes && tag.name().as_ref() == "a:fld") {
                     skipped += 1;
                 }
             }
             Event::End(_) if skipped > 0 => skipped -= 1,
-            Event::End(tag) if paragraph.split('|').any(|p| p.as_bytes() == tag.name().as_ref()) => out.push('\n'),
+            Event::End(tag) if paragraph.split('|').any(|p| p == tag.name().as_ref()) => out.push('\n'),
             Event::Empty(tag) if skipped == 0 => {
                 let name = tag.name();
-                if paragraph.split('|').any(|p| p.as_bytes() == name.as_ref()) || br.as_bytes() == name.as_ref() {
+                if paragraph.split('|').any(|p| p == name.as_ref()) || br == name.as_ref() {
                     out.push('\n');
-                } else if tab.as_bytes() == name.as_ref() {
+                } else if tab == name.as_ref() {
                     out.push('\t');
-                } else if space.is_some_and(|s| s.as_bytes() == name.as_ref()) {
+                } else if space == Some(name.as_ref()) {
                     out.push(' ');
                 }
             }
-            Event::Text(text) if skipped == 0 => out.push_str(&text.decode().map_err(unreadable)?),
-            Event::CData(text) if skipped == 0 => out.push_str(&text.decode().map_err(unreadable)?),
-            Event::GeneralRef(reference) if skipped == 0 => {
-                out.push_str(&super::unescape(&format!("&{};", reference.decode().map_err(unreadable)?)));
-            }
+            Event::Text(text) if skipped == 0 => out.push_str(&text),
+            Event::CData(text) if skipped == 0 => out.push_str(&text),
+            Event::GeneralRef(reference) if skipped == 0 => out.push_str(&super::unescape(&format!("&{};", &*reference))),
             Event::Eof => break,
             _ => {}
         }
@@ -189,7 +187,7 @@ mod tests {
         let xml = format!("<worksheet><sheetData>{}</sheetData></worksheet>", "<row><c><v>1234567890</v></c></row>".repeat(100_000));
         let bytes = Cell::new(0);
         let input = Counted { input: xml.as_bytes(), bytes: &bytes };
-        let rows = Elements::new(input, b"row").map(|row| {
+        let rows = Elements::new(input, "row").map(|row| {
             row.unwrap();
             vec![(0, "1234567890".to_string())]
         });
@@ -201,10 +199,10 @@ mod tests {
     #[test]
     fn an_oversized_or_unfinished_row_fails_once() {
         let xml = format!("<row><c><v>{}</v></c></row>", "x".repeat(MAX_ELEMENT));
-        let mut rows = Elements::new(xml.as_bytes(), b"row");
+        let mut rows = Elements::new(xml.as_bytes(), "row");
         assert!(rows.next().unwrap().unwrap_err().to_string().contains("1 MiB"));
         assert!(rows.next().is_none());
-        let mut rows = Elements::new("<row><c>unfinished".as_bytes(), b"row");
+        let mut rows = Elements::new("<row><c>unfinished".as_bytes(), "row");
         assert!(rows.next().unwrap().is_err());
         assert!(rows.next().is_none());
     }
@@ -222,7 +220,7 @@ mod tests {
         let odt = "<office:text><text:h>Lease</text:h><text:p>A<text:s/>b<text:line-break/>c</text:p></office:text>";
         assert_eq!(text(odt.as_bytes(), "text:p|text:h", "text:tab", "text:line-break", Some("text:s"), false).unwrap(),
                    super::super::xml_text(odt, "text:p|text:h", "text:tab", "text:line-break", Some("text:s")));
-        let empty: Vec<_> = Elements::new("<sst><si/><si><t>next</t></si></sst>".as_bytes(), b"si").collect();
+        let empty: Vec<_> = Elements::new("<sst><si/><si><t>next</t></si></sst>".as_bytes(), "si").collect();
         assert_eq!(empty.len(), 2);
         assert_eq!(empty[0].as_ref().unwrap(), "<si/>");
     }
