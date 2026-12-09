@@ -27,7 +27,7 @@ jobs:
     steps:
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
       # it is not, or the event names none, bin/check says everything.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: changed
@@ -48,7 +48,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng clang ffmpeg poppler-utils
       - if: steps.changed.outputs.rust != 'skip'
         run: command -v pdftotext pdftoppm tesseract ffmpeg
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: steps.changed.outputs.rust != 'skip'
         with:
           path: Vendor/llama
@@ -67,7 +67,7 @@ jobs:
     steps:
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
       # it is not, or the event names none, bin/check says everything.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: changed
@@ -99,7 +99,7 @@ jobs:
       - run: pacman -Syu --noconfirm --needed git
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
       # it is not, or the event names none, bin/check says everything.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       # The checkout is another user's than the container's root, and git refuses to read one without being told it
