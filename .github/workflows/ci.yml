@@ -76,7 +76,7 @@ jobs:
       # command in the README checks this tree's install.sh, and git holds no symbolic link (`omarchy plugin add`
       # refuses a repository with one).
       - run: |
-          bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh omarchy/bundle.sh \
+          bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh \
             bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
             bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh \
             tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client

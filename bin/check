@@ -81,7 +81,6 @@ bin/validate-models                   none
 bin/verify-release                    none
 packaging/PKGBUILD                    none
 packaging/recall-for-omarchy.install  none
-omarchy/bundle.sh                     none
 # It runs whatever changed, and reads install.sh and the prose below.
 tests/install_command_test.sh         none
 # Prose, pictures and what is run by hand: no check but tests/install_command_test.sh, which always runs, reads them.
@@ -250,7 +249,7 @@ if wanted rust; then
   cargo clippy --locked --all-targets -- -D warnings
 fi
 
-bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh omarchy/bundle.sh \
+bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh \
   bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
   bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh \
   tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client

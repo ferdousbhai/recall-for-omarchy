@@ -53,7 +53,7 @@ Indexing uses an available GPU with CPU fallback. Short interactive queries use 
 
 Model/index files retain their XDG paths under `recall`. Service diagnostics: `journalctl --user -u recall-for-omarchy`; worker logs are in the configured index directory. `recall-engine` is for development and diagnostics, not agent searches against a live index.
 
-## Verification and bundles
+## Verification
 
 ```sh
 cargo test --release --locked
@@ -62,14 +62,13 @@ bin/check-plugin   # the panel: manifest, qmllint, and its views driven offscree
 cargo run --release --example vector_bench
 RECALL_DEVICE=cpu python3 omarchy/smoke.py
 RECALL_DEVICE=vulkan python3 omarchy/smoke.py
-omarchy/bundle.sh
 ```
 
 The panel (`omarchy/plugin`) is QML for the Omarchy shell: `SearchPanel.qml` is the layer-shell window the shell loads, `Backend.qml` the connection to `recall client`, `PanelCard.qml` and `SettingsForm.qml` what is shown, and `i18n/<code>.json` its strings (`en.json` lists them all; `cargo test --test plugin_catalog` keeps it in step with the QML). Tests that need a tool say so when they skip, and fail instead when `CI` is set; `tests/reference_vectors.rs` needs the model files and fails without them only under `RECALL_REQUIRE_MODELS=1`.
 
-Bundles contain both native executables, relocatable inference libraries, QML, the skill, and smoke-test fixtures. Shared-library aliases remain symlinks. Models and personal indexes are excluded. Python and GTK are not required for CLI or desktop operation. OCR uses the installed Tesseract languages (English first), with a 30-second limit per image and bounded output. Failed images do not disable subsequent OCR. Additional language packs require restarting indexing workers.
+Python and GTK are not required for CLI or desktop operation. OCR uses the installed Tesseract languages (English first), with a 30-second limit per image and bounded output. Failed images do not disable subsequent OCR. Additional language packs require restarting indexing workers.
 
-`recall setup` detects the running shell's configuration path. No files under /usr/share/omarchy are modified. The panel has two manifests for the one plugin: `omarchy/plugin/manifest.json`, for the copy setup makes in `~/.config/omarchy/plugins/ferdous.recall`, and `manifest.json` at the root of the repository, for `omarchy plugin add <this repository>` and the Omarchy plugin marketplace, where the clone is the plugin folder (`cargo test --test plugin_catalog` holds the two together, and `bin/check-plugin` runs the shell's validator on what a clone holds, which may have no symbolic link in it). A plugin folder that is a git checkout is never copied into: setup and the service leave it to `omarchy plugin update`. Releases ship native Arch packages built by `bin/build-packages`; `omarchy/bundle.sh` still makes a relocatable tarball for testing elsewhere.
+`recall setup` detects the running shell's configuration path. No files under /usr/share/omarchy are modified. The panel has two manifests for the one plugin: `omarchy/plugin/manifest.json`, for the copy setup makes in `~/.config/omarchy/plugins/ferdous.recall`, and `manifest.json` at the root of the repository, for `omarchy plugin add <this repository>` and the Omarchy plugin marketplace, where the clone is the plugin folder (`cargo test --test plugin_catalog` holds the two together, and `bin/check-plugin` runs the shell's validator on what a clone holds, which may have no symbolic link in it). A plugin folder that is a git checkout is never copied into: setup and the service leave it to `omarchy plugin update`. Releases ship native Arch packages built by `bin/build-packages`.
 
 ## Remove integration
 
