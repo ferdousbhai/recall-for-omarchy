@@ -97,18 +97,15 @@ fn added_with_git(plugin: &Path) -> bool {
 }
 /// Copy this installation's panel into the user's Omarchy plugins; true when a file changed.
 /// The plugin folder belongs to Recall, so files are replaced without backups; a git checkout does not, and is kept.
-fn install_plugin(shell: &Path) -> Result<bool> {
+fn install_plugin() -> Result<bool> {
     if added_with_git(&plugin_dir()) {
         return Ok(false);
     }
-    let colors = fs::read_to_string(shell.join("shell/Commons/qmldir"))
-        .unwrap_or_default()
-        .contains("singleton ShellColor");
-    copy_plugin(&root()?.join("omarchy/plugin"), &plugin_dir(), colors)
+    copy_plugin(&root()?.join("omarchy/plugin"), &plugin_dir())
 }
 /// The QML beside the manifest, and the translation catalogs in `i18n/` that the panel reads at run time. A catalog
 /// that is no longer shipped is removed, or the panel would keep showing a language's outdated strings.
-fn copy_plugin(source: &Path, plugin: &Path, colors: bool) -> Result<bool> {
+fn copy_plugin(source: &Path, plugin: &Path) -> Result<bool> {
     let mut changed = false;
     for folder in ["", "i18n"] {
         let from = source.join(folder);
@@ -125,12 +122,9 @@ fn copy_plugin(source: &Path, plugin: &Path, colors: bool) -> Result<bool> {
             }
             shipped.push(entry.file_name());
             let dest = to.join(entry.file_name());
-            let mut text = fs::read_to_string(entry.path())?;
-            if colors && dest.extension().is_some_and(|e| e == "qml") {
-                text = text.replace("Color.menu", "ShellColor.menu");
-            }
-            if fs::read(&dest).ok().as_deref() != Some(text.as_bytes()) {
-                atomic_write(&dest, text.as_bytes())?;
+            let bytes = fs::read(entry.path())?;
+            if fs::read(&dest).ok().as_deref() != Some(bytes.as_slice()) {
+                atomic_write(&dest, &bytes)?;
                 changed = true;
             }
         }
@@ -217,11 +211,8 @@ fn rescan_plugins(shell: &Path) -> Result<()> {
 /// A package update replaces the binaries but cannot write into home folders; the restarted service does that.
 /// Nothing is created that setup did not create first, and a panel added with `omarchy plugin add` is not touched.
 pub(super) fn refresh() -> Result<()> {
-    if plugin_dir().join("manifest.json").is_file() {
-        let shell = shell_root()?;
-        if install_plugin(&shell)? {
-            rescan_plugins(&shell)?;
-        }
+    if plugin_dir().join("manifest.json").is_file() && install_plugin()? {
+        rescan_plugins(&shell_root()?)?;
     }
     // The launcher entry carries the translations this version ships.
     if desktop_file().is_file() {
@@ -283,7 +274,7 @@ pub(super) fn desktop() -> Result<()> {
     if !config_path().exists() {
         save_config(&defaults())?;
     }
-    install_plugin(&shell)?;
+    install_plugin()?;
     let service = config.join("systemd/user/recall-for-omarchy.service");
     if !generated_unit(&service) {
         backup(&service)?;
@@ -400,11 +391,10 @@ mod tests {
         fs::write(source.path().join("i18n/en.json"), "{\"a\":\"Color.menu\"}").unwrap();
         fs::create_dir(plugin.path().join("i18n")).unwrap();
         fs::write(plugin.path().join("i18n/xx.json"), "{}").unwrap();
-        assert!(copy_plugin(source.path(), plugin.path(), true).unwrap());
-        assert_eq!(fs::read_to_string(plugin.path().join("Panel.qml")).unwrap(), "color: Commons.ShellColor.menu.text");
-        // Only QML is adapted to an older shell's colour singleton; a catalog is copied as it is.
+        assert!(copy_plugin(source.path(), plugin.path()).unwrap());
+        assert_eq!(fs::read_to_string(plugin.path().join("Panel.qml")).unwrap(), "color: Commons.Color.menu.text");
         assert_eq!(fs::read_to_string(plugin.path().join("i18n/en.json")).unwrap(), "{\"a\":\"Color.menu\"}");
         assert!(!plugin.path().join("i18n/xx.json").exists());
-        assert!(!copy_plugin(source.path(), plugin.path(), true).unwrap(), "a second copy changes nothing");
+        assert!(!copy_plugin(source.path(), plugin.path()).unwrap(), "a second copy changes nothing");
     }
 }
