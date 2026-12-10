@@ -161,7 +161,7 @@ impl Indexer {
         // in it per indexer: the helper runs two (the main index and the code index), and each clears its own away.
         let scratch = std::env::temp_dir()
             .join(format!("Recall-{}", std::process::id()))
-            .join(uuid::Uuid::new_v4().to_string());
+            .join(crate::paths::unique_name());
         std::fs::create_dir_all(&scratch)?;
         Ok(Self {
             store,
@@ -362,7 +362,7 @@ impl Indexer {
             let started = Instant::now();
             let prepared = match ahead.take() {
                 Some(handle) => handle.join().expect("prepare thread"),
-                None => self.prepare(job.clone()).join().expect("prepare thread"),
+                None => self.prepare_now(job.clone()),
             };
             if index + 1 < jobs.len() {
                 ahead = Some(self.prepare(jobs[index + 1].clone()));
@@ -432,29 +432,37 @@ impl Indexer {
 
     // MARK: Prepare (another thread: files only, no database, no model)
 
+    fn prepare_catching(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
+        // A panic while reading one malformed file must not take down the indexing worker (and then
+        // retry the same file forever): record the batch as failed instead.
+        let batch = job.files.clone();
+        let step = job.step.clone();
+        let scratch = folder.clone();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(job, options, folder)))
+            .unwrap_or_else(|_| Prepared {
+                outcomes: (0..batch.len())
+                    .map(|slot| (slot, ("failed".into(), Some("reader crashed on this file".into()))))
+                    .collect(),
+                batch,
+                step,
+                folder: scratch,
+                payload: Payload::Nothing,
+            })
+    }
+
+    fn prepare_now(&mut self, job: Job) -> Prepared {
+        self.jobs_prepared += 1;
+        let folder = self.scratch.join(format!("batch-{}", self.jobs_prepared));
+        Self::prepare_catching(job, &self.options, folder)
+    }
+
     fn prepare(&mut self, job: Job) -> JoinHandle<Prepared> {
         self.jobs_prepared += 1;
         let options = self.options.clone();
         let folder = self.scratch.join(format!("batch-{}", self.jobs_prepared));
         std::thread::Builder::new()
             .name("recall-prepare".into())
-            .spawn(move || {
-                // A panic while reading one malformed file must not take down the indexing worker (and then
-                // retry the same file forever): record the batch as failed instead.
-                let batch = job.files.clone();
-                let step = job.step.clone();
-                let scratch = folder.clone();
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(job, &options, folder)))
-                    .unwrap_or_else(|_| Prepared {
-                        outcomes: (0..batch.len())
-                            .map(|slot| (slot, ("failed".into(), Some("reader crashed on this file".into()))))
-                            .collect(),
-                        batch,
-                        step,
-                        folder: scratch,
-                        payload: Payload::Nothing,
-                    })
-            })
+            .spawn(move || Self::prepare_catching(job, &options, folder))
             .expect("thread")
     }
 

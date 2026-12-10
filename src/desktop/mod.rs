@@ -114,7 +114,7 @@ pub(super) fn save_config(value: &Value) -> Result<()> {
 }
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().context("Missing parent directory")?)?;
-    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let temp = path.with_extension(format!("{}.tmp", paths::unique_name()));
     let result = (|| {
         let mut file = OpenOptions::new()
             .write(true)
@@ -140,11 +140,10 @@ pub(super) fn folders(config: &Value, key: &str) -> Vec<String> {
         .map(String::from)
         .collect()
 }
+pub(super) const SEARCH_KINDS: [&str; 6] = ["image", "screenshot", "pdf", "doc", "audio", "video"];
+
 pub(super) fn socket_path() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })))
-        .join("recall-for-omarchy.sock")
+    recall::shared::socket_path()
 }
 pub(super) fn root() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
@@ -260,9 +259,7 @@ fn payload(args: &[String]) -> Result<Value> {
                             if arg == "--limit" {
                                 limit = next.parse::<u64>().context("Invalid limit")?;
                             } else {
-                                if !["image", "screenshot", "pdf", "doc", "audio", "video"]
-                                    .contains(&next.as_str())
-                                {
+                                if !SEARCH_KINDS.contains(&next.as_str()) {
                                     bail!("Invalid search kind");
                                 }
                                 kinds.push(next.clone());
@@ -278,11 +275,12 @@ fn payload(args: &[String]) -> Result<Value> {
             if query.is_empty() || query.chars().count() > 4096 {
                 bail!("Query must contain 1–4096 characters");
             }
-            code |= query.starts_with("code:");
+            let has_code_prefix = recall::model::code_query::text(&query).is_some();
+            code |= has_code_prefix;
             if !(1..=100).contains(&limit) || (code && !kinds.is_empty()) {
                 bail!("Invalid limit or --code/--kind combination");
             }
-            if code && !query.starts_with("code:") {
+            if code && !has_code_prefix {
                 query = format!("code: {query}");
             }
             value = json!({"op":"search", "query":query, "limit":limit, "meaning":meaning});
@@ -335,6 +333,7 @@ pub fn run(args: Vec<String>) -> Result<i32> {
                             break;
                         }
                         println!("{}", json!({"error":e.to_string(),"kind":"usage"}));
+                        std::io::stdout().flush()?;
                         continue;
                     }
                 };
@@ -591,6 +590,9 @@ pub(super) fn in_scope(path: &Path, config: &Value, code: bool) -> bool {
     let Ok(path) = path.canonicalize() else {
         return false;
     };
+    in_scope_canonical(&path, config, code)
+}
+fn in_scope_canonical(path: &Path, config: &Value, code: bool) -> bool {
     if !path.is_file() {
         return false;
     }
@@ -633,7 +635,7 @@ pub(super) fn in_scope(path: &Path, config: &Value, code: bool) -> bool {
 pub(super) fn open_hit(hit: &Value, config: &Value, reveal: bool) -> Result<()> {
     let path = Path::new(hit["path"].as_str().context("Missing hit path")?).canonicalize()?;
     let code = hit["code"].as_bool().unwrap_or(false);
-    if !in_scope(&path, config, code) {
+    if !in_scope_canonical(&path, config, code) {
         bail!("File is outside indexed folders or no longer exists");
     }
     let p = path.to_string_lossy().to_string();
@@ -747,6 +749,11 @@ mod tests {
             json!({"op":"search","query":"code: retry","limit":3,"meaning":true})
         );
         assert!(payload(&args(&["search", "code: retry", "--kind", "doc"])).is_err());
+        assert!(payload(&args(&["search", "CODE: retry", "--kind", "doc"])).is_err());
+        assert_eq!(
+            payload(&args(&["search", "CODE: retry", "--code"])).unwrap()["query"],
+            "CODE: retry"
+        );
         assert!(payload(&args(&["search", "retry", "--limit", "0"])).is_err());
         assert!(payload(&args(&["search", "retry", "--kind", "invalid"])).is_err());
         assert!(payload(&args(&["text", "0"])).is_err());

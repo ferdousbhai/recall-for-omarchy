@@ -1,11 +1,10 @@
 //! Run with: cargo run --release --example vector_bench
-use recall::vectors::{VectorStorage, DIMENSION};
-use half::f16;
+use recall::vectors::{f32_to_f16, VectorStorage, DIMENSION};
 use std::time::Instant;
 fn main() {
     for rows in [10_000, 100_000, 1_000_000] {
         let mut storage = VectorStorage::new(rows);
-        storage.halves.resize(rows * DIMENSION, f16::from_f32(1.0 / (DIMENSION as f32).sqrt()));
+        storage.halves.resize(rows * DIMENSION, f32_to_f16(1.0 / (DIMENSION as f32).sqrt()));
         let query = vec![1.0 / (DIMENSION as f32).sqrt(); DIMENSION];
         storage.score(&query);
         let start = Instant::now();

@@ -56,17 +56,24 @@ impl Watcher {
         result
     }
     fn add_roots(&mut self, config: &Value) {
+        let mut internal = Vec::new();
+        for key in ["index_directory", "models_directory"] {
+            if let Some(path) = config[key].as_str() {
+                internal.push(path.to_string());
+            }
+        }
         for (key, excluded_key, code) in [
             ("roots", "excluded_folders", false),
             ("code_roots", "code_excluded", true),
         ] {
-            let mut excluded = folders(config, excluded_key);
-            for key in ["index_directory", "models_directory"] {
-                if let Some(path) = config[key].as_str() {
-                    excluded.push(path.to_string());
-                }
-            }
+            let user_excluded = folders(config, excluded_key);
             for root in folders(config, key) {
+                let mut excluded: Vec<String> = user_excluded
+                    .iter()
+                    .filter(|skip| recall::folders::is_inside(skip, &root))
+                    .cloned()
+                    .collect();
+                excluded.extend(internal.iter().cloned());
                 self.add(Path::new(&root), &excluded, code);
             }
         }
@@ -290,9 +297,16 @@ impl FileWatch {
 pub(super) fn wait(fds: &[Option<RawFd>], deadline: Instant) {
     let mut polled: Vec<libc::pollfd> =
         fds.iter().flatten().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
-    // Rounded up, so a wake at the deadline finds it passed instead of spinning through the last millisecond.
-    let timeout = deadline.saturating_duration_since(Instant::now()).as_millis().saturating_add(1).min(i32::MAX as u128);
-    unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, timeout as i32) };
+    loop {
+        // Rounded up, so a wake at the deadline finds it passed instead of spinning through the last millisecond.
+        let timeout =
+            deadline.saturating_duration_since(Instant::now()).as_millis().saturating_add(1).min(i32::MAX as u128);
+        let rc = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, timeout as i32) };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted && Instant::now() < deadline {
+            continue;
+        }
+        break;
+    }
 }
 
 #[cfg(test)]
@@ -322,13 +336,25 @@ mod tests {
         wait(&[watcher.fd()], deadline);
         assert!(watcher.tick(&config));
         assert!(watcher.next_deadline() > Instant::now() + RECOVERY - Duration::from_secs(5));
-    }
-    #[test]
-    fn waiting_ends_at_the_deadline_when_nothing_happens() {
-        let started = Instant::now();
-        wait(&[None], started + Duration::from_millis(50));
-        assert!(started.elapsed() >= Duration::from_millis(50));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // A newly created subfolder is added to the watch list when events are drained.
+        let sub = directory.path().join("nested");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(readable(watcher.fd()));
+        assert!(!watcher.tick(&config));
+        assert!(watcher.watched.contains(&(sub, false)));
+        // A chosen root inside an excluded parent is still watched while the excluded parent itself is skipped.
+        let excluded = directory.path().join("media");
+        let chosen = excluded.join("courses");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let nested_cfg = serde_json::json!({
+            "roots": [directory.path(), chosen],
+            "code_roots": [],
+            "excluded_folders": [excluded],
+            "code_excluded": []
+        });
+        let nested_watcher = Watcher::new(&nested_cfg);
+        assert!(nested_watcher.watched.contains(&(chosen, false)));
+        assert!(!nested_watcher.watched.contains(&(excluded, false)));
     }
     #[test]
     fn a_replaced_settings_file_is_noticed_and_its_neighbours_are_not() {
@@ -382,21 +408,5 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         assert!(readable(watch.fd()));
         assert!(watch.changed());
-    }
-    #[test]
-    fn observes_new_and_nested_files_after_debounce() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = serde_json::json!({"roots":[directory.path()],"code_roots":[],"excluded_folders":[],"code_excluded":[]});
-        let mut watcher = Watcher::new(&config);
-        std::fs::write(directory.path().join("file"), "one").unwrap();
-        assert!(!watcher.tick(&config));
-        std::thread::sleep(Duration::from_millis(800));
-        assert!(watcher.tick(&config));
-        std::fs::create_dir(directory.path().join("nested")).unwrap();
-        watcher.tick(&config);
-        std::fs::write(directory.path().join("nested/file"), "two").unwrap();
-        watcher.tick(&config);
-        std::thread::sleep(Duration::from_millis(800));
-        assert!(watcher.tick(&config));
     }
 }

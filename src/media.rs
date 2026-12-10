@@ -118,7 +118,7 @@ impl Windows {
         if rms(slice) <= 0.003 {
             return Ok(()); // ≈ −50 dBFS: silence isn't worth a vector
         }
-        let out = self.folder.join(format!("{}.wav", uuid::Uuid::new_v4()));
+        let out = self.folder.join(format!("{}.wav", crate::paths::unique_name()));
         write_wav(slice, &out)?;
         self.pieces.push(Piece {
             path: out.to_string_lossy().into_owned(),
@@ -177,8 +177,8 @@ pub fn audio_windows(path: &Path, window: f64, hop: f64, folder: &Path) -> Resul
         .spawn()
         .map_err(|error| ExtractError::Unreadable(error.to_string()))?;
     let mut windows = Windows {
-        window: (window * SAMPLE_RATE) as usize,
-        hop: (hop * SAMPLE_RATE) as usize,
+        window: ((window * SAMPLE_RATE) as usize).max(1),
+        hop: ((hop * SAMPLE_RATE) as usize).max(1),
         minimum: (2.0 * SAMPLE_RATE) as usize,
         folder: folder.to_path_buf(),
         buffer: Vec::new(),
@@ -187,6 +187,7 @@ pub fn audio_windows(path: &Path, window: f64, hop: f64, folder: &Path) -> Resul
     };
     let mut output = child.stdout.take().expect("piped");
     let mut chunk = vec![0u8; 1 << 16];
+    let mut samples = Vec::with_capacity((1 << 15) + 1);
     let mut odd: Option<u8> = None; // half a sample left from the last read
     let failed = |error: std::io::Error| ExtractError::Unreadable(error.to_string());
     loop {
@@ -194,15 +195,20 @@ pub fn audio_windows(path: &Path, window: f64, hop: f64, folder: &Path) -> Resul
         if read == 0 {
             break;
         }
-        let mut bytes = Vec::with_capacity(read + 1);
-        bytes.extend(odd.take());
-        bytes.extend_from_slice(&chunk[..read]);
-        if bytes.len() % 2 == 1 {
-            odd = bytes.pop();
+        samples.clear();
+        let mut slice = &chunk[..read];
+        if let Some(first) = odd.take() {
+            samples.push(i16::from_le_bytes([first, slice[0]]));
+            slice = &slice[1..];
         }
-        let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
+        let (pairs, rem) = slice.as_chunks::<2>();
+        samples.extend(pairs.iter().map(|pair| i16::from_le_bytes(*pair)));
+        if let Some(&last) = rem.first() {
+            odd = Some(last);
+        }
         if let Err(error) = windows.append(&samples) {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(failed(error));
         }
     }
@@ -245,7 +251,7 @@ pub fn keyframes(path: &Path, interval: f64, max_pixel: u32, max_frames: usize, 
     }
     let step = interval.max(duration / max_frames as f64);
     let start = 0.5f64.min(duration / 2.0);
-    let prefix = uuid::Uuid::new_v4().to_string();
+    let prefix = crate::paths::unique_name();
     let pattern = folder.join(format!("{prefix}-%06d.jpg"));
     let graph = format!(
         "[0:v]fps=fps={},split=2[big][small];[big]{}[frames];[small]scale=8:8:flags=area,format=rgb24[hashes]",

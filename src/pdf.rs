@@ -78,7 +78,7 @@ impl PdfFile {
 
     /// Page `index` as a PNG in `folder`, fitted into a square of `pixels`.
     pub fn render(&self, index: usize, pixels: u32, folder: &Path) -> Option<PathBuf> {
-        let base = folder.join(uuid::Uuid::new_v4().to_string());
+        let base = folder.join(crate::paths::unique_name());
         let page = (index + 1).to_string();
         let made = tools::run(
             "pdftoppm",
@@ -168,7 +168,7 @@ pub fn pages(path: &Path, range: impl FnOnce(usize) -> Range<usize>, min_text: u
                 read = true;
             }
         }
-        let out = folder.join(format!("{}.png", uuid::Uuid::new_v4()));
+        let out = folder.join(format!("{}.png", crate::paths::unique_name()));
         image::write(&image, &out, true)?;
         pages.push(Page {
             number: index + 1,

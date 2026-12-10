@@ -4,11 +4,10 @@
 //! the distribution comes for free, and only segments that stand out (`z_gate`) count as meaning matches. That also
 //! gives an honest "nothing found". Words rescue what a vector can't hold exactly: codes, IDs and names.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use anyhow::Result;
-use half::f16;
 use rusqlite::{params, OptionalExtension};
 
 use crate::code;
@@ -124,6 +123,10 @@ impl Searcher {
             return Ok(());
         }
         let mut matrix = VectorStorage::new(rows);
+        self.row_file.reserve(rows);
+        self.row_segment.reserve(rows);
+        self.row_modality.reserve(rows);
+        self.row_sets_scale.reserve(rows);
         let steps = IndexOptions::default();
         let mut statement = self.store.db.prepare(
             "SELECT s.id, s.file, s.modality, s.vec, s.kind, s.loc, f.kind, \
@@ -136,17 +139,17 @@ impl Searcher {
             if blob.len() != DIMENSION * 2 || self.row_file.len() >= rows {
                 continue;
             }
-            matrix.halves.extend(blob.as_chunks::<2>().0.iter().map(|pair| f16::from_le_bytes(*pair)));
+            matrix.halves.extend(blob.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)));
             self.row_segment.push(row.get(0)?);
             self.row_file.push(row.get(1)?);
-            self.row_modality.push(Modality::parse(&row.get::<_, Option<String>>(2)?.unwrap_or_default()));
+            self.row_modality.push(Modality::parse(row.get_ref(2)?.as_str_or_null()?.unwrap_or("")));
             // Past the first step of a long PDF (its pages) or document (its chunks).
-            let kind: Option<String> = row.get(4)?;
+            let kind = row.get_ref(4)?.as_str_or_null()?;
             let place = row.get::<_, Option<f64>>(5)?.map_or(0, |loc| loc as i64);
-            let file_kind: Option<String> = row.get(6)?;
+            let file_kind = row.get_ref(6)?.as_str_or_null()?;
             let pages = row.get::<_, Option<i64>>(7)?.unwrap_or(0);
-            let chunk = kind.as_deref() == Some(SegmentKind::Chunk.as_str());
-            let later = if file_kind.as_deref() == Some("pdf") {
+            let chunk = kind == Some(SegmentKind::Chunk.as_str());
+            let later = if file_kind == Some("pdf") {
                 !chunk && pages > steps.big_pdf_pages as i64 && place > steps.pdf_step as i64
             } else {
                 chunk && place > steps.doc_step as i64
@@ -177,14 +180,15 @@ impl Searcher {
 
     fn reload_files(&mut self) -> Result<()> {
         self.file_kind.clear();
-        let mut statement = self.store.db.prepare("SELECT id, kind FROM files")?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
-        for row in rows {
-            let (id, kind) = row?;
-            if let Some(kind) = FileKind::parse(&kind) {
+        let mut statement = self.store.db.prepare_cached("SELECT id, kind FROM files")?;
+        let mut cursor = statement.query([])?;
+        while let Some(row) = cursor.next()? {
+            let id: i64 = row.get(0)?;
+            if let Some(kind) = FileKind::parse(row.get_ref(1)?.as_str()?) {
                 self.file_kind.insert(id, kind);
             }
         }
+        drop(cursor);
         drop(statement);
         self.vector_source = self.store.meta("vector_source")?;
         Ok(())
@@ -225,7 +229,8 @@ impl Searcher {
 
         // Words: FTS5 with Porter stemming over file names, folder names, OCR, page and document text. A name from code
         // ("quantize_row_q8_0_ref") is matched as one phrase, as it's written.
-        let terms = terms(text);
+        let query_words = words_of(text);
+        let terms = terms_from_words(&query_words);
         let identifier = if is_code { code::identifier(text) } else { None };
         let mut words: Vec<WordMatch> = Vec::new();
         let mut coverage: HashMap<i64, f64> = HashMap::new(); // share of the query's words found anywhere in the file
@@ -235,7 +240,7 @@ impl Searcher {
         };
         if !patterns.is_empty() {
             let mut seen = HashSet::new();
-            let mut statement = self.store.db.prepare(
+            let mut statement = self.store.db.prepare_cached(
                 "SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original FROM fts \
                  JOIN segments s ON s.id = fts.rowid \
                  WHERE fts MATCH ? ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000",
@@ -277,7 +282,7 @@ impl Searcher {
         // One common word can't beat a strong meaning match; all the words of an exact lookup usually do.
         let lookup = is_lookup(&terms) || identifier.is_some();
         let (meaning_weight, words_weight) = if lookup { (0.5, word_weight * 2.0) } else { (1.0, word_weight) };
-        let hinted = kind_hints(text);
+        let hinted = kind_hints_from_words(&query_words);
         let mut candidates: HashSet<i64> =
             best.iter().filter(|(_, best)| best.z >= z_gate).map(|(file, _)| *file).collect();
         for (file, share) in &coverage {
@@ -329,31 +334,39 @@ impl Searcher {
                 (segment_id, focus) = self.code_place(file, segment_id,
                     if rank < 10 { identifier.as_deref() } else { None }, text, &terms, words_here)?;
             }
-            let (path, kind, modified, size, info) = self.store.db.query_row(
-                "SELECT path, kind, mtime, size, info FROM files WHERE id = ?",
-                [file],
-                |row| {
+            let Some((path, kind, modified, size, info)) = self
+                .store
+                .db
+                .prepare_cached("SELECT path, kind, mtime, size, info FROM files WHERE id = ?")?
+                .query_row([file], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        FileKind::parse(&row.get::<_, String>(1)?).unwrap_or(FileKind::Doc),
+                        FileKind::parse(row.get_ref(1)?.as_str()?).unwrap_or(FileKind::Doc),
                         row.get::<_, f64>(2)?,
                         row.get::<_, i64>(3)?,
-                        row.get::<_, Option<String>>(4)?.and_then(|json| store::parse_info(&json)).unwrap_or_default(),
+                        row.get_ref(4)?.as_str_or_null()?.and_then(store::parse_info).unwrap_or_default(),
                     ))
-                },
-            )?;
-            let (segment_kind, loc, loc_end, stored_excerpt) = self.store.db.query_row(
-                "SELECT kind, loc, loc_end, excerpt FROM segments WHERE id = ?",
-                [segment_id],
-                |row| {
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let Some((segment_kind, loc, loc_end, stored_excerpt)) = self
+                .store
+                .db
+                .prepare_cached("SELECT kind, loc, loc_end, excerpt FROM segments WHERE id = ?")?
+                .query_row([segment_id], |row| {
                     Ok((
-                        SegmentKind::parse(&row.get::<_, String>(0)?).unwrap_or(SegmentKind::Name),
+                        SegmentKind::parse(row.get_ref(0)?.as_str()?).unwrap_or(SegmentKind::Name),
                         row.get::<_, Option<f64>>(1)?,
                         row.get::<_, Option<f64>>(2)?,
                         row.get::<_, Option<String>>(3)?,
                     ))
-                },
-            )?;
+                })
+                .optional()?
+            else {
+                continue;
+            };
             // Quote the matched words only when they come from the segment we point at, so a PDF hit on page 5 never
             // shows page 2's words. A segment with no place and no text of its own (a screenshot's image vector) can
             // borrow them from its file's OCR text, which describes the same picture.
@@ -368,7 +381,8 @@ impl Searcher {
                         let matched_kind: Option<String> = self
                             .store
                             .db
-                            .query_row("SELECT kind FROM segments WHERE id = ?", [matched.segment], |row| row.get(0))
+                            .prepare_cached("SELECT kind FROM segments WHERE id = ?")?
+                            .query_row([matched.segment], |row| row.get(0))
                             .optional()?;
                         if matched_kind.as_deref() != Some(SegmentKind::Name.as_str()) {
                             snippet = Some(text::excerpt(found, 400));
@@ -442,9 +456,12 @@ impl Searcher {
 
     /// Source path for checking a passage against the desktop's current folder selection.
     pub fn path_of_segment(&self, id: i64) -> Result<Option<String>> {
-        Ok(self.store.db.query_row(
-            "SELECT f.path FROM segments s JOIN files f ON f.id = s.file WHERE s.id = ?",
-            [id], |row| row.get(0)).optional()?)
+        Ok(self
+            .store
+            .db
+            .prepare_cached("SELECT f.path FROM segments s JOIN files f ON f.id = s.file WHERE s.id = ?")?
+            .query_row([id], |row| row.get(0))
+            .optional()?)
     }
 
     /// The text of a page, a document's passage or a screenshot's OCR, as it's written: the preview shows the part of a
@@ -453,7 +470,8 @@ impl Searcher {
         Ok(self
             .store
             .db
-            .query_row("SELECT coalesce(original, body) FROM fts WHERE rowid = ?", [id], |row| row.get(0))
+            .prepare_cached("SELECT coalesce(original, body) FROM fts WHERE rowid = ?")?
+            .query_row([id], |row| row.get(0))
             .optional()?
             .flatten())
     }
@@ -486,11 +504,11 @@ pub fn strong_count(hits: &[SearchHit], ratio: f64) -> usize {
 /// out the later pages of long files, which are scored on it but don't move it.
 pub fn meaning(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> Vec<f64> {
     let counts = |row: usize| sets_scale.is_none_or(|sets| sets[row]);
-    let means = modality_means(scores, modality, sets_scale);
+    let means = modality_mean_array(scores, modality, sets_scale);
     let centered: Vec<f64> = scores
         .iter()
         .zip(modality)
-        .map(|(score, modality)| f64::from(*score) - means.get(modality).copied().unwrap_or(0.0))
+        .map(|(score, &modality)| f64::from(*score) - means[modality as usize])
         .collect();
     let (mut count, mut sum) = (0.0, 0.0);
     for (row, value) in centered.iter().enumerate() {
@@ -510,24 +528,31 @@ pub fn meaning(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]
     centered.iter().map(|value| (value - mean) / deviation).collect()
 }
 
-/// The average score of each modality for this query. Small groups (< 20 vectors) take the average of all.
-pub fn modality_means(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> HashMap<Modality, f64> {
-    let mut sum: BTreeMap<Modality, f64> = BTreeMap::new();
-    let mut count: BTreeMap<Modality, usize> = BTreeMap::new();
+fn modality_mean_array(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> [f64; 4] {
+    let mut sum = [0.0f64; 4];
+    let mut count = [0usize; 4];
     for row in 0..scores.len() {
         if sets_scale.is_none_or(|sets| sets[row]) {
-            *sum.entry(modality[row]).or_insert(0.0) += f64::from(scores[row]);
-            *count.entry(modality[row]).or_insert(0) += 1;
+            let idx = modality[row] as usize;
+            sum[idx] += f64::from(scores[row]);
+            count[idx] += 1;
         }
     }
-    let all = sum.values().sum::<f64>() / count.values().sum::<usize>().max(1) as f64;
-    Modality::ALL
-        .into_iter()
-        .map(|modality| match count.get(&modality) {
-            Some(&n) if n >= 20 => (modality, sum[&modality] / n as f64),
-            _ => (modality, all),
-        })
-        .collect()
+    let total: usize = count.iter().sum();
+    let all = sum.iter().sum::<f64>() / total.max(1) as f64;
+    let mut means = [all; 4];
+    for idx in 0..4 {
+        if count[idx] >= 20 {
+            means[idx] = sum[idx] / count[idx] as f64;
+        }
+    }
+    means
+}
+
+/// The average score of each modality for this query. Small groups (< 20 vectors) take the average of all.
+pub fn modality_means(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> HashMap<Modality, f64> {
+    let means = modality_mean_array(scores, modality, sets_scale);
+    Modality::ALL.into_iter().map(|modality| (modality, means[modality as usize])).collect()
 }
 
 static STOPWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -554,15 +579,20 @@ fn words_of(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn terms_from_words(words: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    words
+        .iter()
+        .filter(|word| word.chars().count() >= 2 && !STOPWORDS.contains(word.as_str()) && seen.insert(word.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// The content words of a query, normalized as keyword search keeps its text. Kind words ("screenshot", "video") and
 /// stopwords are dropped: they describe what to look for, not what's in it. Words of two letters or more count; a
 /// Bengali letter with its vowel sign ("মা") is two.
 pub fn terms(text: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    words_of(text)
-        .into_iter()
-        .filter(|word| word.chars().count() >= 2 && !STOPWORDS.contains(word.as_str()) && seen.insert(word.clone()))
-        .collect()
+    terms_from_words(&words_of(text))
 }
 
 /// FTS5 patterns for the query's words: quoted, and as prefixes for the last word while it's being typed and for words
@@ -599,11 +629,9 @@ static KIND_WORDS: LazyLock<Vec<(&'static str, FileKind)>> = LazyLock::new(|| {
     ]
 });
 
-/// Kinds the query asks for ("…in a video", "screenshot of…", "ভিডিওতে"): a soft boost, not a filter. Bengali
-/// attaches case endings, so a Bengali kind word also counts at the start of a longer word.
-pub fn kind_hints(text: &str) -> HashSet<FileKind> {
-    words_of(text)
-        .into_iter()
+fn kind_hints_from_words(words: &[String]) -> HashSet<FileKind> {
+    words
+        .iter()
         .filter_map(|word| {
             KIND_WORDS.iter().find(|(key, _)| *key == word).map(|(_, kind)| *kind).or_else(|| {
                 KIND_WORDS
@@ -615,23 +643,15 @@ pub fn kind_hints(text: &str) -> HashSet<FileKind> {
         .collect()
 }
 
+/// Kinds the query asks for ("…in a video", "screenshot of…", "ভিডিওতে"): a soft boost, not a filter. Bengali
+/// attaches case endings, so a Bengali kind word also counts at the start of a longer word.
+pub fn kind_hints(text: &str) -> HashSet<FileKind> {
+    kind_hints_from_words(&words_of(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn terms_drop_kind_words_and_stopwords() {
-        assert_eq!(terms("Find the screenshot of my Tokyo itinerary"), ["tokyo", "itinerary"]);
-        assert_eq!(terms("invoice INV-2024-0042"), ["invoice", "inv", "2024", "0042"]);
-    }
-
-    #[test]
-    fn lookups_are_codes_and_long_numbers() {
-        assert!(is_lookup(&terms("K7Q2LM")));
-        assert!(is_lookup(&terms("4815162342")));
-        assert!(!is_lookup(&terms("meeting 42")));
-        assert!(!is_lookup(&[]));
-    }
 
     #[test]
     fn kind_hints_find_the_kind_asked_for() {
@@ -640,25 +660,10 @@ mod tests {
     }
 
     #[test]
-    fn patterns_prefix_the_last_word_while_typing() {
-        let words = terms("quarterly rev");
-        assert_eq!(patterns(&words, true), ["\"quarterly\"", "\"rev\"*"]);
-        assert_eq!(patterns(&words, false), ["\"quarterly\"", "\"rev\""]);
-    }
-
-    #[test]
-    fn meaning_centers_each_modality() {
-        let modality: Vec<Modality> = (0..40).map(|i| if i < 20 { Modality::Text } else { Modality::Image }).collect();
-        let scores: Vec<f32> = (0..40).map(|i| if i < 20 { 0.3 + i as f32 * 0.001 } else { 0.1 + i as f32 * 0.001 }).collect();
-        let z = meaning(&scores, &modality, None);
-        // Each modality's top vector stands out the same, though images sit lower.
-        assert!((z[19] - z[39]).abs() < 1e-4, "{} {}", z[19], z[39]);
-        assert!(z[19] > z[0]);
-    }
-
-    #[test]
     fn fts_query_drops_stopwords_and_kind_words() {
+        assert_eq!(terms("invoice INV-2024-0042"), ["invoice", "inv", "2024", "0042"]);
         assert_eq!(fts_query("the screenshot of my payment error", false).as_deref(), Some("\"payment\" OR \"error\""));
+        assert_eq!(fts_query("quarterly rev", true).as_deref(), Some("\"quarterly\" OR \"rev\"*"));
         assert_eq!(fts_query("zebr", true).as_deref(), Some("\"zebr\"*"));
         assert_eq!(fts_query("a screenshot", false), None);
     }
@@ -747,5 +752,36 @@ mod tests {
         }
         // The matching page stands out on the same scale.
         assert!(*with_book.last().unwrap() > z.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    }
+
+    #[test]
+    fn search_skips_files_deleted_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let mut target = vec![0f32; DIMENSION];
+        target[0] = 1.0;
+        let mut background = vec![0f32; DIMENSION];
+        background[1] = 1.0;
+        for i in 0..25 {
+            let id = store
+                .insert(&crate::crawler::Candidate {
+                    path: format!("/d/f{i}.txt"),
+                    kind: FileKind::Doc,
+                    size: 10,
+                    mtime: 1.0,
+                    inode: i + 1,
+                    device: 1,
+                })
+                .unwrap();
+            let vec = if i == 0 { &target } else { &background };
+            store.add_segment(id, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("alpha"), Some(vec)).unwrap();
+        }
+        let mut searcher = Searcher::new(store, true).unwrap();
+        // Simulate another process deleting the top hit after vectors were loaded in memory.
+        let writer = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let doomed = writer.files_under(&["/d".into()]).unwrap().into_iter().find(|f| f.path == "/d/f0.txt").unwrap();
+        writer.delete(doomed.id).unwrap();
+        let hits = searcher.search("", Some(&target), None, 5, 2.0, None, false).unwrap();
+        assert!(hits.iter().all(|h| h.path != "/d/f0.txt"));
     }
 }

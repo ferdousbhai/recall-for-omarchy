@@ -243,7 +243,8 @@ impl GitRepos {
     fn ignores(&mut self, path: &str) -> bool {
         let Some(repo) = self.repo(folders::parent(path)) else { return false };
         let Some(Some(kept)) = self.files.get(&repo) else { return false };
-        !kept.contains(&path[repo.len() + 1..])
+        let prefix = if repo.ends_with('/') { repo.len() } else { repo.len() + 1 };
+        path.get(prefix..).is_none_or(|rel| !kept.contains(rel))
     }
 }
 

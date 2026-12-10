@@ -20,13 +20,27 @@ impl Rpc {
     fn send(&mut self, value: &Value) -> Result<Value> {
         writeln!(self.input, "{value}")?;
         self.input.flush()?;
-        let mut ready = libc::pollfd {
-            fd: self.output.get_ref().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if self.output.buffer().is_empty() && unsafe { libc::poll(&mut ready, 1, 110_000) } <= 0 {
-            bail!("Search worker timed out");
+        if self.output.buffer().is_empty() {
+            let deadline = Instant::now() + Duration::from_secs(110);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("Search worker timed out");
+                }
+                let mut ready = libc::pollfd {
+                    fd: self.output.get_ref().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut ready, 1, remaining.as_millis().clamp(1, i32::MAX as u128) as i32) };
+                if rc > 0 {
+                    break;
+                }
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                bail!("Search worker timed out");
+            }
         }
         read_json(&mut self.output, 10 * LIMIT)
     }
@@ -305,14 +319,12 @@ impl State {
                 if !(1..=100).contains(&limit) {
                     bail!("Invalid limit");
                 }
+                let code = recall::model::code_query::text(query).is_some();
                 if let Some(kinds) = value.get("kinds") {
-                    if query.starts_with("code:")
+                    if code
                         || !kinds.as_array().is_some_and(|a| {
                             a.iter().all(|k| {
-                                k.as_str().is_some_and(|s| {
-                                    ["image", "screenshot", "pdf", "doc", "audio", "video"]
-                                        .contains(&s)
-                                })
+                                k.as_str().is_some_and(|s| SEARCH_KINDS.contains(&s))
                             })
                         })
                     {
@@ -320,7 +332,6 @@ impl State {
                     }
                 }
                 let config = self.config.lock().unwrap().clone();
-                let code = query.starts_with("code:");
                 if folders(&config, if code { "code_roots" } else { "roots" }).is_empty() {
                     return Ok(json!({"hits":[],"strong":0,"meaning":false,"code":code}));
                 }
@@ -333,6 +344,13 @@ impl State {
                             .as_str()
                             .is_some_and(|path| in_scope(Path::new(path), &config, code))
                     });
+                    let strong = match hits.first().and_then(|hit| hit["score"].as_f64()) {
+                        Some(top) if top > 0.0 => hits
+                            .iter()
+                            .take_while(|hit| hit["score"].as_f64().unwrap_or(0.0) >= top * 0.5)
+                            .count(),
+                        _ => hits.len(),
+                    };
                     for hit in hits {
                         let path = Path::new(hit["path"].as_str().unwrap_or(""));
                         let name = path
@@ -362,6 +380,7 @@ impl State {
                         hit["location"] = location.into();
                         hit["code"] = code.into();
                     }
+                    reply["strong"] = strong.into();
                 }
                 Ok(reply)
             }
@@ -734,10 +753,11 @@ fn download_missing(state: &State, config: &Value, folder: &Path) {
             let mut s = state.status.lock().unwrap();
             s["download"] = json!("retrying");
             s["line"] = json!(format!("Model download: {e}"));
+            drop(s);
+            // A pause between attempts, so a failing download is not retried in a tight loop; nothing should cut it short.
+            thread::sleep(Duration::from_secs(30));
         }
     }
-    // A pause between attempts, so a failing download is not retried in a tight loop; nothing should cut it short.
-    thread::sleep(Duration::from_secs(30));
 }
 pub(super) fn run() -> Result<i32> {
     // Acquire an exclusive lock before touching the socket; a second daemon cannot replace a live one.

@@ -1,7 +1,7 @@
 //! Which folders are searched: the folders chosen, minus the folders skipped inside them. A skip applies inside the
 //! chosen folders that contain it, and a chosen folder is searched whole even inside a skipped one.
 
-use std::ffi::{CStr, CString};
+use std::path::Path;
 
 /// Whether `path` (a folder or a file) is searched.
 pub fn is_searched(path: &str, folders: &[String], skipped: &[String]) -> bool {
@@ -30,17 +30,8 @@ pub fn parent(path: &str) -> &str {
 
 /// The path as a walk of the folder reports it (symlinks resolved).
 pub fn real_path(path: &str) -> String {
-    let Ok(text) = CString::new(path) else { return path.to_string() };
-    // SAFETY: realpath gets a NUL-terminated path and returns a malloc'ed one (freed here), or null.
-    unsafe {
-        let real = libc::realpath(text.as_ptr(), std::ptr::null_mut());
-        if real.is_null() {
-            return path.to_string();
-        }
-        let out = CStr::from_ptr(real).to_string_lossy().into_owned();
-        libc::free(real.cast());
-        out
-    }
+    std::fs::canonicalize(Path::new(path))
+        .map_or_else(|_| path.to_string(), |real| real.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

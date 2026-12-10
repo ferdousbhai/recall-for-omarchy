@@ -8,7 +8,6 @@ use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::vectors::DIMENSION;
@@ -181,9 +180,8 @@ impl EmbeddingWorker {
             return Err(WorkerError::Failed("reply out of order".into()));
         }
         let data = match (reply.ok, &reply.vectors) {
-            (Some(true), Some(encoded)) => base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|_| WorkerError::Failed("bad vectors".into()))?,
+            (Some(true), Some(encoded)) => decode_base64(encoded)
+                .ok_or_else(|| WorkerError::Failed("bad vectors".into()))?,
             _ => return Err(WorkerError::Failed(reply.error.unwrap_or_else(|| "no vectors".into()))),
         };
         let dim = reply.dim.unwrap_or(DIMENSION);
@@ -207,10 +205,21 @@ impl EmbeddingWorker {
         let mut line = Vec::new();
         loop {
             if self.output.buffer().is_empty() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let mut fd = libc::pollfd { fd: self.output.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                let ready = unsafe { libc::poll(&mut fd, 1, remaining.as_millis().min(i32::MAX as u128) as i32) };
-                if ready <= 0 { return Err(WorkerError::Failed("worker reply timed out".into())); }
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(WorkerError::Failed("worker reply timed out".into()));
+                    }
+                    let mut fd = libc::pollfd { fd: self.output.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    let ready = unsafe { libc::poll(&mut fd, 1, remaining.as_millis().clamp(1, i32::MAX as u128) as i32) };
+                    if ready > 0 {
+                        break;
+                    }
+                    if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(WorkerError::Failed("worker reply timed out".into()));
+                }
             }
             let buffer = self.output.fill_buf().map_err(|error| WorkerError::Failed(error.to_string()))?;
             if buffer.is_empty() {
@@ -284,5 +293,98 @@ impl Embedder for EmbeddingWorker {
 impl Drop for EmbeddingWorker {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Standard RFC 4648 base64 encoding with `=` padding, for worker vector transport.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Standard RFC 4648 base64 decoding with `=` padding.
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    if chunks.is_empty() {
+        return Some(Vec::new());
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    let last = chunks.len() - 1;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if index != last || chunk[3] != b'=' || (b & 0x0F) != 0 {
+                return None;
+            }
+            out.push(((a << 2) | (b >> 4)) as u8);
+        } else if chunk[3] == b'=' {
+            if index != last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            let triple = (a << 18) | (b << 12) | (c << 6) | d;
+            out.push((triple >> 16) as u8);
+            out.push((triple >> 8) as u8);
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trips_and_rejects_invalid_input() {
+        for (plain, encoded) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(encode_base64(plain), encoded);
+            assert_eq!(decode_base64(encoded).as_deref(), Some(plain));
+        }
+        let sample: Vec<u8> = (0..=255).collect();
+        assert_eq!(decode_base64(&encode_base64(&sample)).as_deref(), Some(sample.as_slice()));
+        for bad in ["Zg=", "Zg==Zg==", "Zg=A", "!!!!", "Zh=="] {
+            assert_eq!(decode_base64(bad), None, "{bad}");
+        }
     }
 }

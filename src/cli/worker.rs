@@ -4,10 +4,9 @@
 
 use std::io::BufRead;
 
-use base64::Engine as _;
 use serde_json::{json, Value};
 
-use recall::embed::{Embedder, Embedding};
+use recall::embed::{encode_base64, Embedder, Embedding};
 use recall::llama::{LlamaEmbedder, LlamaModels};
 
 use super::{emit, Arguments};
@@ -69,7 +68,7 @@ pub fn serve(args: &Arguments) -> i32 {
                     embeddings.iter().map(|embedding| embedding.error.clone().map_or(Value::Null, Value::from)).collect();
                 emit(json!({
                     "id": id, "ok": true, "dim": info.dim, "count": inputs.len(),
-                    "vectors": base64::engine::general_purpose::STANDARD.encode(&bytes), "errors": errors,
+                    "vectors": encode_base64(&bytes), "errors": errors,
                 }));
             }
             Err(error) => {

@@ -11,6 +11,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,20 +118,23 @@ void recall_backend_cpu(void) {
 // transformers' Gemma 4 image processor: scale to fill `budget` soft tokens (each 3 x 3 patches of 16 px) keeping the
 // aspect ratio, each side rounded down to a multiple of 48 px. Returns 0 when the image is too thin.
 int recall_target_size(int height, int width, int budget, int * out_height, int * out_width) {
+    if (height <= 0 || width <= 0 || budget <= 0) return 0;
     const int patch = 16, pooling = 3;
-    int max_patches = budget * pooling * pooling;
-    double factor = sqrt((double) (max_patches * patch * patch) / (double) (height * width));
+    int64_t max_patches = (int64_t) budget * pooling * pooling;
+    double factor = sqrt(((double) max_patches * patch * patch) / ((double) height * (double) width));
     int side = pooling * patch;
     int target_height = (int) floor(factor * height / side) * side;
     int target_width = (int) floor(factor * width / side) * side;
     if (target_height == 0 && target_width == 0) return 0;
-    int max_side = (max_patches / (pooling * pooling)) * side;
+    int64_t max_side = (max_patches / (pooling * pooling)) * side;
     if (target_height == 0) {
+        int64_t scaled = (int64_t) (width / height) * side;
         target_height = side;
-        target_width = width / height * side < max_side ? width / height * side : max_side;
+        target_width = (int) (scaled < max_side ? scaled : max_side);
     } else if (target_width == 0) {
+        int64_t scaled = (int64_t) (height / width) * side;
         target_width = side;
-        target_height = height / width * side < max_side ? height / width * side : max_side;
+        target_height = (int) (scaled < max_side ? scaled : max_side);
     }
     *out_height = target_height;
     *out_width = target_width;
@@ -148,13 +152,18 @@ static double bicubic(double value) {
 
 // For each output pixel: the first contributing input pixel, how many contribute, and their weights.
 static int coefficients(int in_size, int out_size, int ** bounds_out, int32_t ** weights_out) {
+    if (in_size <= 0 || out_size <= 0) return 0;
     double scale = (double) in_size / (double) out_size;
     double filter_scale = scale > 1 ? scale : 1;
     double support = 2 * filter_scale;
     int size = (int) ceil(support) * 2 + 1;
     int * bounds = calloc((size_t) out_size * 2, sizeof(int));
-    int32_t * weights = calloc((size_t) out_size * size, sizeof(int32_t));
+    int32_t * weights = calloc((size_t) out_size * (size_t) size, sizeof(int32_t));
     double * row = calloc((size_t) size, sizeof(double));
+    if (!bounds || !weights || !row) {
+        free(bounds); free(weights); free(row);
+        return 0;
+    }
     for (int out = 0; out < out_size; out++) {
         double center = (out + 0.5) * scale;
         int first = (int) (center - support + 0.5);
@@ -169,10 +178,11 @@ static int coefficients(int in_size, int out_size, int ** bounds_out, int32_t **
         }
         for (int x = 0; x < size; x++) {
             double weight = x < count && total != 0 ? row[x] / total : row[x];
-            weights[out * size + x] = (int32_t) (weight * (double) (1 << PRECISION) + (weight < 0 ? -0.5 : 0.5));
+            weights[(size_t) out * (size_t) size + (size_t) x] =
+                (int32_t) (weight * (double) (1 << PRECISION) + (weight < 0 ? -0.5 : 0.5));
         }
-        bounds[out * 2] = first;
-        bounds[out * 2 + 1] = count;
+        bounds[(size_t) out * 2] = first;
+        bounds[(size_t) out * 2 + 1] = count;
     }
     free(row);
     *bounds_out = bounds;
@@ -186,18 +196,19 @@ static unsigned char clip(int32_t value) {
 }
 
 static void horizontal(const unsigned char * src, int in_width, int rows, int out_width, unsigned char * out) {
-    int * bounds; int32_t * weights;
+    int * bounds = NULL; int32_t * weights = NULL;
     int size = coefficients(in_width, out_width, &bounds, &weights);
+    if (size <= 0) return;
     for (int y = 0; y < rows; y++) {
         for (int x = 0; x < out_width; x++) {
-            const unsigned char * p = src + ((size_t) y * in_width + bounds[x * 2]) * 3;
+            const unsigned char * p = src + ((size_t) y * (size_t) in_width + (size_t) bounds[(size_t) x * 2]) * 3;
             uint32_t r = 1u << (PRECISION - 1), g = r, b = r;
-            for (int k = 0; k < bounds[x * 2 + 1]; k++) {
-                uint32_t w = (uint32_t) weights[x * size + k];
+            for (int k = 0; k < bounds[(size_t) x * 2 + 1]; k++) {
+                uint32_t w = (uint32_t) weights[(size_t) x * (size_t) size + (size_t) k];
                 r += (uint32_t) p[0] * w; g += (uint32_t) p[1] * w; b += (uint32_t) p[2] * w;
                 p += 3;
             }
-            size_t o = ((size_t) y * out_width + x) * 3;
+            size_t o = ((size_t) y * (size_t) out_width + (size_t) x) * 3;
             out[o] = clip((int32_t) r); out[o + 1] = clip((int32_t) g); out[o + 2] = clip((int32_t) b);
         }
     }
@@ -205,15 +216,17 @@ static void horizontal(const unsigned char * src, int in_width, int rows, int ou
 }
 
 static void vertical(const unsigned char * src, int in_height, int row_width, int out_height, unsigned char * out) {
-    int * bounds; int32_t * weights;
+    int * bounds = NULL; int32_t * weights = NULL;
     int size = coefficients(in_height, out_height, &bounds, &weights);
+    if (size <= 0) return;
     size_t stride = (size_t) row_width * 3;
     uint32_t * sums = malloc(stride * sizeof(uint32_t));
+    if (!sums) { free(bounds); free(weights); return; }
     for (int y = 0; y < out_height; y++) {
         for (size_t i = 0; i < stride; i++) sums[i] = 1u << (PRECISION - 1);
-        for (int k = 0; k < bounds[y * 2 + 1]; k++) {
-            const unsigned char * row = src + (size_t) (bounds[y * 2] + k) * stride;
-            uint32_t w = (uint32_t) weights[y * size + k];
+        for (int k = 0; k < bounds[(size_t) y * 2 + 1]; k++) {
+            const unsigned char * row = src + (size_t) (bounds[(size_t) y * 2] + k) * stride;
+            uint32_t w = (uint32_t) weights[(size_t) y * (size_t) size + (size_t) k];
             for (size_t i = 0; i < stride; i++) sums[i] += (uint32_t) row[i] * w;
         }
         for (size_t i = 0; i < stride; i++) out[(size_t) y * stride + i] = clip((int32_t) sums[i]);
@@ -225,8 +238,10 @@ static void vertical(const unsigned char * src, int in_height, int row_width, in
 // the reference gets from PIL's Image.resize. `out` holds to_width * to_height * 3 bytes.
 void recall_resize_bicubic(const unsigned char * src, int width, int height, int to_width, int to_height,
                            unsigned char * out) {
+    if (width <= 0 || height <= 0 || to_width <= 0 || to_height <= 0) return;
     if (to_width != width && to_height != height) {
-        unsigned char * pass = malloc((size_t) to_width * height * 3);
+        unsigned char * pass = malloc((size_t) to_width * (size_t) height * 3);
+        if (!pass) return;
         horizontal(src, width, height, to_width, pass);
         vertical(pass, height, to_width, to_height, out);
         free(pass);
@@ -235,7 +250,7 @@ void recall_resize_bicubic(const unsigned char * src, int width, int height, int
     } else if (to_height != height) {
         vertical(src, height, width, to_height, out);
     } else {
-        memcpy(out, src, (size_t) width * height * 3);
+        memcpy(out, src, (size_t) width * (size_t) height * 3);
     }
 }
 
@@ -253,7 +268,6 @@ typedef struct recall_embedder {
     int sequences;           // in `batch`
     int tokens;              // in `batch`
     llama_pos position;
-    int failed_here;         // an input couldn't be placed: the batch is reset before the next one
 } recall_embedder;
 
 static void set_error(char * error, size_t size, const char * format, ...) {
@@ -278,6 +292,7 @@ void recall_close(recall_embedder * e) {
 recall_embedder * recall_open(const char * text_path, const char * media_path, int max_tokens,
                               char * error, size_t error_size) {
     recall_embedder * e = calloc(1, sizeof(recall_embedder));
+    if (!e) { set_error(error, error_size, "out of memory"); return NULL; }
     struct llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = chosen_device ? 999 : 0;
     model_params.devices = device_list;   // just the chosen one: CUDA and Vulkan can both see the same card
@@ -351,13 +366,17 @@ static int run(recall_embedder * e, float * out, char * error, size_t error_size
 
 // <bos> text <eos>, cut to max_tokens the way transformers cuts (keeping both special tokens). Returns the count.
 static int tokenize(recall_embedder * e, const char * text, llama_token ** tokens_out) {
-    int32_t length = (int32_t) strlen(text);
+    size_t raw_len = strlen(text);
+    int32_t length = raw_len > (size_t) INT32_MAX - 8 ? INT32_MAX - 8 : (int32_t) raw_len;
     int32_t capacity = length + 8;
     llama_token * tokens = malloc(sizeof(llama_token) * (size_t) capacity);
+    if (!tokens) { *tokens_out = NULL; return 0; }
     int32_t count = llama_tokenize(e->vocab, text, length, tokens, capacity, true, true);
     if (count < 0) {
         capacity = -count;
-        tokens = realloc(tokens, sizeof(llama_token) * (size_t) capacity);
+        llama_token * resized = realloc(tokens, sizeof(llama_token) * (size_t) capacity);
+        if (!resized) { free(tokens); *tokens_out = NULL; return 0; }
+        tokens = resized;
         count = llama_tokenize(e->vocab, text, length, tokens, capacity, true, true);
     }
     if (count < 0) count = 0;
@@ -424,7 +443,8 @@ static mtmd_bitmap * load(recall_embedder * e, const char * path, int image, int
             return NULL;
         }
         if (target_height == height && target_width == width) return bitmap;
-        unsigned char * pixels = malloc((size_t) target_width * target_height * 3);
+        unsigned char * pixels = malloc((size_t) target_width * (size_t) target_height * 3);
+        if (!pixels) { mtmd_bitmap_free(bitmap); set_error(error, size, "out of memory resizing %s", path); return NULL; }
         recall_resize_bicubic(mtmd_bitmap_get_data(bitmap), width, height, target_width, target_height, pixels);
         mtmd_bitmap_free(bitmap);
         mtmd_bitmap * resized = mtmd_bitmap_init((uint32_t) target_width, (uint32_t) target_height, pixels);

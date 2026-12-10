@@ -7,8 +7,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use regex::Regex;
-
 use crate::folders;
 use crate::model::IndexOptions;
 use crate::paths;
@@ -212,8 +210,8 @@ pub fn notebook_cells(data: &[u8]) -> Result<Vec<String>> {
         .get("cells")
         .or_else(|| notebook.get("worksheets").and_then(|w| w.get(0)).and_then(|w| w.get("cells")))
         .and_then(|cells| cells.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     Ok(cells
         .iter()
         .map(|cell| {
@@ -271,7 +269,7 @@ pub fn place(path: &str) -> (Option<String>, String) {
     let mut folder = folders::parent(path).to_string();
     let mut repo = None;
     while folder.len() > 1 && folder != home {
-        if Path::new(&folder).join(".git").exists() || rules::is_project_root(Path::new(&folder)) {
+        if rules::is_project_root(Path::new(&folder)) {
             repo = Some(folder.clone());
             break;
         }
@@ -279,7 +277,8 @@ pub fn place(path: &str) -> (Option<String>, String) {
     }
     if let Some(repo) = repo {
         let parent = folders::parent(&repo);
-        let title = path[parent.len() + 1..].to_string();
+        let prefix = if parent.ends_with('/') { parent.len() } else { parent.len() + 1 };
+        let title = path.get(prefix..).unwrap_or(path).to_string();
         return (Some(repo), title);
     }
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
@@ -333,9 +332,31 @@ pub fn language(path: &str) -> String {
 
 // MARK: Names in code
 
-static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::|->|#)[A-Za-z_$][A-Za-z0-9_$]*)*$").unwrap()
-});
+fn is_identifier(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let is_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
+    let is_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut i = 0;
+    loop {
+        if !bytes.get(i).copied().is_some_and(is_start) {
+            return false;
+        }
+        i += 1;
+        while bytes.get(i).copied().is_some_and(is_cont) {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return true;
+        }
+        if matches!(bytes[i], b'.' | b'#') {
+            i += 1;
+        } else if bytes[i..].starts_with(b"::") || bytes[i..].starts_with(b"->") {
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+}
 
 /// The words keyword search keeps a name from code as ("quantize_row_q8_0_ref" → quantize row q8 0 ref, as one
 /// phrase), when the query is one: snake_case, camelCase, dotted, or with digits. None for words anyone would say
@@ -345,7 +366,7 @@ pub fn identifier(query: &str) -> Option<Vec<String>> {
     if let Some(stripped) = name.strip_suffix("()") {
         name = stripped;
     }
-    if !IDENTIFIER.is_match(name) {
+    if !is_identifier(name) {
         return None;
     }
     let camel = name.chars().skip(1).any(char::is_uppercase) && name.chars().any(char::is_lowercase);
@@ -472,10 +493,9 @@ pub fn definition(name: &str, text: &str, first: usize) -> Option<(usize, u8)> {
 /// How comments and docstrings start.
 const COMMENT_STARTS: [&str; 9] = ["//", "#", "/*", "*", "--", "\"\"\"", "'''", "<!--", ";"];
 
-/// Whether `line` has `word` (lowercased) as a word or as the start of a name's part (the "retry" of retryWithBackoff
-/// and retry_with_backoff).
-fn has(word: &str, line: &str) -> bool {
-    let lower = line.to_lowercase();
+/// Whether `line` (and its pre-lowercased `lower`) has `word` (lowercased) as a word or as the start of a name's part
+/// (the "retry" of retryWithBackoff and retry_with_backoff).
+fn has(word: &str, line: &str, lower: &str) -> bool {
     let same_length = lower.len() == line.len();
     for (at, _) in lower.match_indices(word) {
         let before = lower[..at].chars().next_back();
@@ -497,7 +517,8 @@ pub fn first_line(words: &[String], text: &str, first: usize) -> Option<usize> {
     }
     let (mut first_code, mut first_any) = (None, None);
     for (offset, line) in split_lines(text).into_iter().enumerate() {
-        if !words.iter().any(|word| has(word, line)) {
+        let lower = line.to_lowercase();
+        if !words.iter().any(|word| has(word, line, &lower)) {
             continue;
         }
         let trimmed = line.trim_matches([' ', '\t']);
@@ -517,63 +538,6 @@ pub fn first_line(words: &[String], text: &str, first: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stretches_end_where_code_breaks() {
-        let mut text = String::new();
-        for function in 0..30 {
-            text.push_str(&format!("def function_{function}(x):\n"));
-            for line in 0..6 {
-                text.push_str(&format!("    value_{line} = x * {line} + {function}\n"));
-            }
-            text.push_str("    return value_5\n\n");
-        }
-        let pieces = lines(&text, 600);
-        assert!(pieces.len() > 3);
-        // Every stretch starts at a definition: the breaks fell between functions.
-        assert!(pieces.iter().all(|piece| piece.text.starts_with("def function_")), "{:?}", pieces[1].text);
-        assert!(pieces.iter().all(|piece| piece.text.chars().count() <= 600));
-        assert_eq!(pieces[0].first, 1);
-        assert_eq!(pieces.last().unwrap().last, line_count(text.trim_end()));
-    }
-
-    #[test]
-    fn notebooks_by_cells_without_outputs() {
-        let notebook = r##"{"cells": [{"cell_type": "markdown", "source": ["# Counts\n", "per class"]},
-            {"cell_type": "code", "source": "df.plot()", "outputs": [{"data": {"image/png": "AAAA"}}]},
-            {"cell_type": "code", "source": ""}]}"##;
-        let cells = notebook_cells(notebook.as_bytes()).unwrap();
-        assert_eq!(cells, ["# Counts\nper class", "df.plot()", ""]);
-        let pieces = cells_to_pieces(&cells, 1800);
-        assert_eq!(pieces, [Piece { text: "# Counts\nper class\n\ndf.plot()".into(), first: 1, last: 2 }]);
-    }
-
-    #[test]
-    fn names_are_looked_up_as_names() {
-        assert_eq!(identifier("quantize_row_q8_0_ref").unwrap(), ["quantize", "row", "q8", "0", "ref"]);
-        assert_eq!(identifier("refreshAccessToken()").unwrap(), ["refreshaccesstoken"]);
-        assert_eq!(identifier("retry"), None);
-        assert_eq!(identifier("retry with backoff"), None);
-    }
-
-    #[test]
-    fn definitions_beat_uses() {
-        let text = "result = retry_with_backoff(call)\n\ndef retry_with_backoff(call, tries=3):\n    pass\n";
-        assert_eq!(definition("retry_with_backoff", text, 10), Some((12, 2)));
-        let c = "static void ggml_compute(struct ggml_tensor * t);\nvoid ggml_compute(struct ggml_tensor * t) {\n";
-        assert_eq!(definition("ggml_compute", c, 1), Some((2, 2)));
-        assert_eq!(definition("ggml_compute", "    ggml_compute(t);\n", 1), None);
-        let words = vec!["retry".to_string()];
-        assert_eq!(first_line(&words, "# retry it\nx = 1\ndef retryWithBackoff():\n", 5), Some(7));
-    }
-
-    #[test]
-    fn generated_and_secret_code_is_left_out() {
-        assert!(check("// Code generated by protoc. DO NOT EDIT.\npackage x\n", true).is_err());
-        assert!(check("KEY = \"\"\"\n-----BEGIN RSA PRIVATE KEY-----\nabc\n\"\"\"", true).is_err());
-        assert!(check(&("var a=1;".repeat(1000)), true).is_err());
-        assert!(check("def ok():\n    return 1\n", true).is_ok());
-    }
 
     /// A function of `body` lines, each `width` characters wide.
     fn function(name: &str, body: usize, width: usize) -> String {

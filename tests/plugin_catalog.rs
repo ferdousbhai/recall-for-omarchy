@@ -1,7 +1,6 @@
 //! The panel's translation catalogs (omarchy/plugin/i18n) against the QML that reads them: `en.json` lists exactly the
 //! strings the panel translates, so a string added without a catalog entry, or left behind after its last use, fails
 //! here; and every other catalog only translates what `en.json` has, with the same placeholders.
-use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -37,29 +36,61 @@ fn catalog(name: &str) -> BTreeMap<String, Value> {
 
 /// The `%1`, `%2` holes of a string, or of every form of a plural entry.
 fn placeholders(value: &Value) -> BTreeSet<String> {
-    let hole = Regex::new(r"%\d").unwrap();
     let texts: Vec<&str> = match value {
         Value::Object(forms) => forms.values().filter_map(Value::as_str).collect(),
         other => other.as_str().into_iter().collect(),
     };
-    texts.iter().flat_map(|text| hole.find_iter(text).map(|m| m.as_str().to_string())).collect()
+    let mut found = BTreeSet::new();
+    for text in texts {
+        let bytes = text.as_bytes();
+        for i in 0..bytes.len().saturating_sub(1) {
+            if bytes[i] == b'%' && bytes[i + 1].is_ascii_digit() {
+                found.insert(text[i..i + 2].to_string());
+            }
+        }
+    }
+    found
 }
 
 /// Every key the QML asks for, with whether it is asked for as a plural (`tn`).
 fn used() -> BTreeMap<String, bool> {
-    let call = Regex::new(r#"strings\.(tn?)\(\s*"([^"]+)""#).unwrap();
-    let any_call = Regex::new(r"strings\.tn?\(").unwrap();
     let mut keys = BTreeMap::new();
     for (name, text) in qml() {
-        // A key built at run time could not be checked against the catalog, so every call names its key outright.
-        assert_eq!(call.find_iter(&text).count(), any_call.find_iter(&text).count(), "{name}: a strings.t() call without a literal key");
-        for found in call.captures_iter(&text) {
-            let plural = &found[1] == "tn";
-            let earlier = keys.insert(found[2].to_string(), plural);
-            assert!(earlier.is_none_or(|was| was == plural), "{name}: {} is read both as a plural and as a plain string", &found[2]);
+        let mut rest = text.as_str();
+        while let Some(pos) = rest.find("strings.") {
+            let after = &rest[pos + "strings.".len()..];
+            let (plural, after_call) = if let Some(s) = after.strip_prefix("tn(") {
+                (true, s)
+            } else if let Some(s) = after.strip_prefix("t(") {
+                (false, s)
+            } else {
+                rest = after;
+                continue;
+            };
+            // A key built at run time could not be checked against the catalog, so every call names its key outright.
+            let quoted = after_call.trim_start();
+            let key = quoted
+                .strip_prefix('"')
+                .and_then(|s| s.split_once('"').map(|(key, _)| key))
+                .unwrap_or_else(|| panic!("{name}: a strings.t() call without a literal key"));
+            let earlier = keys.insert(key.to_string(), plural);
+            assert!(earlier.is_none_or(|was| was == plural), "{name}: {key} is read both as a plural and as a plain string");
+            rest = after_call;
         }
     }
     keys
+}
+
+fn is_language_catalog(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".json") else { return false };
+    let mut parts = stem.split('-');
+    let Some(lang) = parts.next() else { return false };
+    let valid_lang = (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_lowercase());
+    match (parts.next(), parts.next()) {
+        (None, None) => valid_lang,
+        (Some(region), None) => valid_lang && region.len() == 2 && region.bytes().all(|b| b.is_ascii_uppercase()),
+        _ => false,
+    }
 }
 
 #[test]
@@ -87,11 +118,10 @@ fn english_lists_exactly_the_strings_the_panel_uses() {
 #[test]
 fn other_catalogs_translate_only_what_english_has() {
     let english = catalog("en.json");
-    let code = Regex::new(r"^[a-z]{2,3}(-[A-Z]{2})?\.json$").unwrap();
     for entry in std::fs::read_dir(plugin().join("i18n")).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         // Catalogs are named by Omarchy language code (da.json, pt-BR.json); anything else is never read.
-        assert!(code.is_match(&name), "{name} is not an Omarchy language code");
+        assert!(is_language_catalog(&name), "{name} is not an Omarchy language code");
         if name == "en.json" {
             continue;
         }
@@ -110,12 +140,27 @@ fn other_catalogs_translate_only_what_english_has() {
 fn no_caption_is_written_straight_into_the_qml() {
     // What a person reads comes from the catalog. A quoted caption with a word in it is either on the short list of
     // things that are the same in every language, or it was forgotten.
-    let caption = Regex::new(r#"\b(text|placeholderText|hint|label|tooltipText|message)\s*:\s*"([^"]*)""#).unwrap();
-    let word = Regex::new(r"[A-Za-z]{2,}").unwrap();
+    const PROPERTIES: [&str; 6] = ["text", "placeholderText", "hint", "label", "tooltipText", "message"];
+    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     for (name, text) in qml() {
-        for found in caption.captures_iter(&text) {
-            let literal = &found[2];
-            assert!(!word.is_match(literal) || UNTRANSLATED.contains(&literal), "{name}: \"{literal}\" is not translatable; read it with strings.t()");
+        for (colon, _) in text.match_indices(':') {
+            let before = text[..colon].trim_end();
+            let matched = PROPERTIES.iter().any(|prop| {
+                before.strip_suffix(prop).is_some_and(|prefix| {
+                    prefix.as_bytes().last().is_none_or(|&b| !is_word_byte(b))
+                })
+            });
+            if !matched {
+                continue;
+            }
+            let after = text[colon + 1..].trim_start();
+            let Some(after_quote) = after.strip_prefix('"') else { continue };
+            let Some((literal, _)) = after_quote.split_once('"') else { continue };
+            let has_word = literal.as_bytes().windows(2).any(|w| w[0].is_ascii_alphabetic() && w[1].is_ascii_alphabetic());
+            assert!(
+                !has_word || UNTRANSLATED.contains(&literal),
+                "{name}: \"{literal}\" is not translatable; read it with strings.t()"
+            );
         }
     }
 }

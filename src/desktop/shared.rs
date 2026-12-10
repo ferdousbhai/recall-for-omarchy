@@ -5,6 +5,7 @@ use recall::model::prompts;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::sync::mpsc;
 use std::thread;
 
@@ -92,7 +93,12 @@ impl Owner {
         if self.cache.as_ref().is_none_or(|(old, _)| old != &path) {
             let db = Connection::open(&path)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-            db.execute_batch("CREATE TABLE IF NOT EXISTS vectors (collection TEXT NOT NULL, id TEXT NOT NULL, source TEXT NOT NULL, digest TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(collection,id));")?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            db.execute_batch(
+                "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
+                 CREATE TABLE IF NOT EXISTS vectors (collection TEXT NOT NULL, id TEXT NOT NULL, \
+                 source TEXT NOT NULL, digest TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(collection,id));",
+            )?;
             self.cache = Some((path, db));
         }
         Ok(&self.cache.as_ref().unwrap().1)
@@ -138,14 +144,22 @@ impl Owner {
                     if ids.len() > 256 {
                         bail!("Too many record IDs");
                     }
-                    for id in ids {
-                        db.execute(
+                    let validated: Vec<&str> = ids
+                        .iter()
+                        .map(|id| id.as_str().context("Invalid record ID"))
+                        .collect::<Result<_>>()?;
+                    transact(db, || {
+                        let mut stmt = db.prepare_cached(
                             "DELETE FROM vectors WHERE collection=?1 AND id=?2",
-                            params![collection, id.as_str().context("Invalid record ID")?],
                         )?;
-                    }
+                        for id in validated {
+                            stmt.execute(params![collection, id])?;
+                        }
+                        Ok(())
+                    })?;
                 } else {
-                    db.execute("DELETE FROM vectors WHERE collection=?1", [collection])?;
+                    db.prepare_cached("DELETE FROM vectors WHERE collection=?1")?
+                        .execute([collection])?;
                 }
                 Ok(json!({"api":1,"ok":true}))
             }
@@ -195,77 +209,143 @@ impl Owner {
             return Ok(json!({"api":1,"meaning":true,"hits":[]}));
         }
         let source = recall::llama::model_info().vector_source();
-        let key = (source.clone(), query.to_owned());
-        let query_vector = if let Some(vector) = self.queries.get(&key) {
-            vector.clone()
-        } else {
-            let vector = self
-                .worker(config, false)?
-                .embed_texts(&[prompts::query(query)])?
-                .remove(0);
-            if self.queries.len() >= 64 {
-                self.queries.clear();
-            }
-            self.queries.insert(key, vector.clone());
-            vector
-        };
-        let mut hits = Vec::new();
-        for record in records {
-            let id = record["id"].as_str().unwrap();
-            let kind = record["kind"].as_str().unwrap_or("text");
-            let mut digest = Sha256::new();
-            digest.update(serde_json::to_vec(record)?);
-            if kind != "text" {
-                let metadata = fs::metadata(record["path"].as_str().unwrap())?;
-                digest.update(metadata.len().to_le_bytes());
-                digest.update(
-                    metadata
-                        .modified()?
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_nanos()
-                        .to_le_bytes(),
-                );
-            }
-            let digest: String = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-            let cached: Option<Vec<u8>> = self.database(config)?.query_row(
+
+        // Compute content digests and look up cached vectors in one pass before calling the worker.
+        let mut digests = Vec::with_capacity(records.len());
+        let mut vectors: Vec<Option<Vec<f32>>> = Vec::with_capacity(records.len());
+        let mut miss_text = Vec::new();
+        let mut miss_image = Vec::new();
+        let mut miss_audio = Vec::new();
+        {
+            let db = self.database(config)?;
+            let mut select = db.prepare_cached(
                 "SELECT vector FROM vectors WHERE collection=?1 AND id=?2 AND source=?3 AND digest=?4",
-                params![collection, id, source, digest], |r| r.get(0)).optional()?;
-            let vector = match cached {
-                Some(bytes) => bytes
-                    .as_chunks::<4>().0.iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect::<Vec<_>>(),
-                None => {
-                    let worker = self.worker(config, kind != "text")?;
-                    let vector = if kind == "text" {
-                        worker
-                            .embed_texts(&[prompts::document(
-                                record["title"].as_str(),
-                                record["text"].as_str().unwrap_or(""),
-                            )])?
-                            .remove(0)
-                    } else {
-                        let paths = [record["path"].as_str().unwrap().to_owned()];
-                        let embedding = if kind == "image" {
-                            worker.embed_images(&paths, 280)?
-                        } else {
-                            worker.embed_audio(&paths)?
-                        }
-                        .remove(0);
-                        embedding.vector.context(
-                            embedding
-                                .error
-                                .unwrap_or_else(|| "Media could not be embedded".into()),
-                        )?
-                    };
-                    let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    self.database(config)?.execute(
-                        "INSERT OR REPLACE INTO vectors VALUES (?1,?2,?3,?4,?5)",
-                        params![collection, id, source, digest, bytes],
-                    )?;
-                    vector
+            )?;
+            for (index, record) in records.iter().enumerate() {
+                let id = record["id"].as_str().unwrap();
+                let kind = record["kind"].as_str().unwrap_or("text");
+                let mut digest = Sha256::new();
+                digest.update(serde_json::to_vec(record)?);
+                if kind != "text" {
+                    let metadata = fs::metadata(record["path"].as_str().unwrap())?;
+                    digest.update(metadata.len().to_le_bytes());
+                    digest.update(metadata.mtime().to_le_bytes());
+                    digest.update(metadata.mtime_nsec().to_le_bytes());
                 }
+                let digest: String = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+                let cached: Option<Vec<u8>> = select
+                    .query_row(params![collection, id, &source, &digest], |r| r.get(0))
+                    .optional()?;
+                let vector = cached.map(|bytes| {
+                    bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>()
+                });
+                if vector.is_none() {
+                    match kind {
+                        "image" => miss_image.push(index),
+                        "audio" => miss_audio.push(index),
+                        _ => miss_text.push(index),
+                    }
+                }
+                digests.push(digest);
+                vectors.push(vector);
+            }
+        }
+
+        let needs_media = !miss_image.is_empty() || !miss_audio.is_empty();
+        let key = (source.clone(), query.to_owned());
+        let cached_query = self.queries.get(&key).cloned();
+        let mut newly_embedded: Vec<usize> = Vec::new();
+
+        // Batch uncached query + text records into a single worker round trip whenever possible.
+        let query_vector = match cached_query {
+            Some(vector) => vector,
+            None => {
+                let mut inputs = Vec::with_capacity(1 + miss_text.len());
+                inputs.push(prompts::query(query));
+                for &index in &miss_text {
+                    let record = &records[index];
+                    inputs.push(prompts::document(
+                        record["title"].as_str(),
+                        record["text"].as_str().unwrap_or(""),
+                    ));
+                }
+                let mut embedded = self.worker(config, needs_media)?.embed_texts(&inputs)?;
+                let qv = embedded.remove(0);
+                for (index, vector) in miss_text.drain(..).zip(embedded) {
+                    vectors[index] = Some(vector);
+                    newly_embedded.push(index);
+                }
+                if self.queries.len() >= 64 {
+                    self.queries.clear();
+                }
+                self.queries.insert(key, qv.clone());
+                qv
+            }
+        };
+
+        if !miss_text.is_empty() {
+            let inputs: Vec<String> = miss_text
+                .iter()
+                .map(|&index| {
+                    let record = &records[index];
+                    prompts::document(
+                        record["title"].as_str(),
+                        record["text"].as_str().unwrap_or(""),
+                    )
+                })
+                .collect();
+            let embedded = self.worker(config, needs_media)?.embed_texts(&inputs)?;
+            for (index, vector) in miss_text.iter().copied().zip(embedded) {
+                vectors[index] = Some(vector);
+                newly_embedded.push(index);
+            }
+        }
+        for (indices, is_image) in [(&miss_image, true), (&miss_audio, false)] {
+            if indices.is_empty() {
+                continue;
+            }
+            let paths: Vec<String> = indices
+                .iter()
+                .map(|&index| records[index]["path"].as_str().unwrap().to_owned())
+                .collect();
+            let worker = self.worker(config, true)?;
+            let embedded = if is_image {
+                worker.embed_images(&paths, 280)?
+            } else {
+                worker.embed_audio(&paths)?
             };
+            for (index, embedding) in indices.iter().copied().zip(embedded) {
+                let vector = embedding.vector.context(
+                    embedding
+                        .error
+                        .unwrap_or_else(|| "Media could not be embedded".into()),
+                )?;
+                vectors[index] = Some(vector);
+                newly_embedded.push(index);
+            }
+        }
+
+        if !newly_embedded.is_empty() {
+            let db = self.database(config)?;
+            transact(db, || {
+                let mut insert = db.prepare_cached(
+                    "INSERT OR REPLACE INTO vectors VALUES (?1,?2,?3,?4,?5)",
+                )?;
+                for index in newly_embedded {
+                    let id = records[index]["id"].as_str().unwrap();
+                    let vector = vectors[index].as_ref().unwrap();
+                    let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    insert.execute(params![collection, id, &source, &digests[index], bytes])?;
+                }
+                Ok(())
+            })?;
+        }
+
+        let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let mut hits = Vec::with_capacity(records.len());
+        for (record, vector) in records.iter().zip(vectors) {
+            let id = record["id"].as_str().unwrap();
+            let vector = vector.context("Missing record vector")?;
             if vector.len() != query_vector.len() {
                 bail!("Invalid cached vector dimension");
             }
@@ -276,10 +356,9 @@ impl Owner {
                 record["text"].as_str().unwrap_or("")
             )
             .to_lowercase();
-            let terms: Vec<_> = query.split_whitespace().collect();
             let lexical = terms
                 .iter()
-                .filter(|word| text.contains(&word.to_lowercase()))
+                .filter(|word| text.contains(word.as_str()))
                 .count() as f32
                 / terms.len().max(1) as f32;
             hits.push(json!({"id":id,"score":semantic + lexical * 0.2}));
@@ -292,6 +371,19 @@ impl Owner {
         });
         hits.truncate(limit);
         Ok(json!({"api":1,"meaning":true,"source":source,"hits":hits}))
+    }
+}
+fn transact(db: &Connection, body: impl FnOnce() -> Result<()>) -> Result<()> {
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    match body() {
+        Ok(()) => {
+            db.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(error)
+        }
     }
 }
 fn collection(request: &Value) -> Result<&str> {

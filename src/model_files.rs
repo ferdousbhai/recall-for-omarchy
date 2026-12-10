@@ -254,7 +254,7 @@ fn publish(snapshot: &Path, file: &ModelFile, transfer: Transfer) -> io::Result<
             transfer(file, &partial)?;
             accept(&partial, file, &blob)?;
         }
-        let link = snapshot.join(format!(".{}.{}", file.name, uuid::Uuid::new_v4()));
+        let link = snapshot.join(format!(".{}.{}", file.name, paths::unique_name()));
         symlink(format!("../../blobs/{}", file.sha256), &link)?;
         if let Err(error) = fs::rename(&link, &entry) {
             let _ = fs::remove_file(&link);
@@ -274,7 +274,7 @@ fn ensure_ref(repo: &Path, snapshot: &Path) -> io::Result<()> {
     }
     let commit = snapshot.file_name().ok_or_else(|| io::Error::other("Not a model snapshot"))?;
     make_dir(&refs)?;
-    let temporary = refs.join(format!(".main.{}", uuid::Uuid::new_v4()));
+    let temporary = refs.join(format!(".main.{}", paths::unique_name()));
     fs::write(&temporary, commit.as_encoded_bytes())?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
     // A link, unlike a rename, can't replace a ref that appeared meanwhile.

@@ -375,12 +375,9 @@ mod tests {
         // Without catalogs the entry is still complete, in English.
         let bare = desktop_entry("recall", &catalogs.path().join("missing"));
         assert!(bare.contains("Name=Recall\nComment=Search local files by meaning\nExec=\"recall\" toggle\n"));
-    }
-    #[test]
-    fn the_shipped_english_catalog_names_the_launcher_entry() {
-        let catalogs = Path::new(env!("CARGO_MANIFEST_DIR")).join("omarchy/plugin/i18n");
-        let entry = desktop_entry("recall", &catalogs);
-        assert!(entry.contains("\nName=Recall\n") && entry.contains("\nComment=Search local files by meaning\n"), "{entry}");
+        // The shipped English catalog names the launcher entry.
+        let shipped = desktop_entry("recall", &Path::new(env!("CARGO_MANIFEST_DIR")).join("omarchy/plugin/i18n"));
+        assert!(shipped.contains("\nName=Recall\n") && shipped.contains("\nComment=Search local files by meaning\n"), "{shipped}");
     }
     #[test]
     fn the_panel_is_copied_with_its_catalogs_and_stale_ones_are_removed() {

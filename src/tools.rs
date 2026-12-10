@@ -3,10 +3,8 @@
 
 use std::env;
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 
 /// Why a file couldn't be read.
 #[derive(Clone, Debug)]
@@ -77,24 +75,11 @@ impl Output {
 pub fn run<S: AsRef<std::ffi::OsStr>>(name: &str, arguments: &[S]) -> Result<Output> {
     let executable =
         path(name).ok_or_else(|| ExtractError::Unreadable(format!("needs {name}, which isn't installed")))?;
-    let mut child = Command::new(executable)
+    let output = Command::new(executable)
         .args(arguments)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .map_err(|error| ExtractError::Unreadable(format!("can't run {name}: {error}")))?;
-    let mut errors = child.stderr.take().expect("piped");
-    let drain = thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = errors.read_to_end(&mut text);
-        text
-    });
-    let mut stdout = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_end(&mut stdout);
-    }
-    let stderr = drain.join().unwrap_or_default();
-    let status = child.wait().map(|status| status.code().unwrap_or(-1)).unwrap_or(-1);
-    Ok(Output { status, stdout, stderr: String::from_utf8_lossy(&stderr).trim().to_string() })
+    let status = output.status.code().unwrap_or(-1);
+    Ok(Output { status, stdout: output.stdout, stderr: String::from_utf8_lossy(&output.stderr).trim().to_string() })
 }

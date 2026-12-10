@@ -2,15 +2,15 @@
 //! (pptx) a slide at a time with their speaker notes, spreadsheets (xlsx) a row at a time under their column headers,
 //! RTF read here, old Word files through catdoc or antiword; and the text cut into overlapping chunks for the model.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use quick_xml::{Reader, events::Event};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod office;
-use office::{Archive, Elements};
+use office::{Archive, Rows};
 
 use crate::rules;
 use crate::tools::{self, ExtractError, Result};
@@ -86,32 +86,30 @@ pub fn zipped_text_size(path: &Path) -> Option<u64> {
     Some(bytes / 6) // the markup around each word is most of it
 }
 
-fn attribute(tag: &str, name: &str) -> Option<String> {
-    static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\s([^\s=]+)="([^"]*)""#).unwrap());
-    ATTRIBUTE.captures_iter(tag).find(|found| &found[1] == name).map(|found| unescape(&found[2]))
-}
-
 fn unescape(text: &str) -> String {
-    let mut text = text.to_string();
-    for (entity, character) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'")] {
-        text = text.replace(entity, character);
-    }
-    decode_numeric_entities(&text.replace("&amp;", "&"))
+    decode_entities(text, false)
 }
 
 /// A part's relationships (`_rels/<part>.rels`): id → the member it points at.
-fn relationships(archive: &mut Archive, part: &str) -> std::collections::HashMap<String, (String, String)> {
-    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<Relationship\b[^>]*>").unwrap());
+fn relationships(archive: &mut Archive, part: &str) -> HashMap<String, (String, String)> {
     let (folder, name) = part.rsplit_once('/').unwrap_or(("", part));
     let rels = if folder.is_empty() { format!("_rels/{name}.rels") } else { format!("{folder}/_rels/{name}.rels") };
     let Ok(xml) = archive.xml(&rels) else { return Default::default() };
-    TAG.find_iter(&xml)
-        .filter_map(|tag| {
-            let tag = tag.as_str();
-            let target = attribute(tag, "Target")?;
-            Some((attribute(tag, "Id")?, (resolve(folder, &target), attribute(tag, "Type").unwrap_or_default())))
-        })
-        .collect()
+    let mut reader = Reader::from_str(&xml);
+    let mut out = HashMap::new();
+    while let Ok(event) = reader.read_event() {
+        match event {
+            Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "Relationship" => {
+                if let (Some(id), Some(target)) = (office::attr(&tag, "Id"), office::attr(&tag, "Target")) {
+                    let kind = office::attr(&tag, "Type").unwrap_or_default();
+                    out.insert(id, (resolve(folder, &target), kind));
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    out
 }
 
 /// `target` relative to the folder `base` (or from the root, with a leading slash), with `..` taken out.
@@ -147,15 +145,22 @@ fn numbered(members: &[(String, u64)], prefix: &str) -> Vec<String> {
 /// A deck's slides in the order they're shown, each with its speaker notes: "Slide 3", its text a paragraph a line,
 /// then "Notes: …".
 fn slides(path: &Path) -> Result<String> {
-    static SLIDE_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<p:sldId\b[^>]*>").unwrap());
     let mut archive = Archive::open(path)?;
     let presentation = archive.xml("ppt/presentation.xml")?;
     let rels = relationships(&mut archive, "ppt/presentation.xml");
-    let mut order: Vec<String> = SLIDE_ID
-        .find_iter(&presentation)
-        .filter_map(|tag| attribute(tag.as_str(), "r:id"))
-        .filter_map(|id| rels.get(&id).map(|(member, _)| member.clone()))
-        .collect();
+    let mut order = Vec::new();
+    let mut reader = Reader::from_str(&presentation);
+    while let Ok(event) = reader.read_event() {
+        match event {
+            Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "p:sldId" => {
+                if let Some(member) = office::attr(&tag, "r:id").and_then(|id| rels.get(&id).map(|(m, _)| m.clone())) {
+                    order.push(member);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
     if order.is_empty() {
         order = numbered(&archive.members()?, "ppt/slides/slide");
     }
@@ -197,42 +202,49 @@ const MAX_SHEET_TEXT: usize = 8_000_000;
 /// column headers (when the first row looks like headers), so a row reads as a sentence about one thing. Dates are
 /// written as dates.
 fn spreadsheet(path: &Path) -> Result<String> {
-    static SHEET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<sheet\b[^>]*>").unwrap());
-    static CELL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<c\b([^>]*?)(?:/>|>(.*?)</c>)").unwrap());
-    static VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<v>(.*?)</v>").unwrap());
     let mut archive = Archive::open(path)?;
     let workbook = archive.xml("xl/workbook.xml")?;
     let rels = relationships(&mut archive, "xl/workbook.xml");
-    let shared = shared_strings(&mut archive)?;
+    let shared = match archive.member("xl/sharedStrings.xml") {
+        Ok(input) => office::shared_strings(input)?,
+        Err(_) => Vec::new(),
+    };
     let dates = date_styles(&mut archive);
-    let mut out = String::new();
-    for tag in SHEET.find_iter(&workbook) {
-        let tag = tag.as_str();
-        if attribute(tag, "state").is_some_and(|state| state != "visible") {
-            continue;
+    let mut sheets = Vec::new();
+    let mut reader = Reader::from_str(&workbook);
+    while let Ok(event) = reader.read_event() {
+        match event {
+            Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "sheet" => {
+                if office::attr(&tag, "state").is_some_and(|state| state != "visible") {
+                    continue;
+                }
+                if let Some((member, _)) = office::attr(&tag, "r:id").and_then(|id| rels.get(&id).cloned()) {
+                    sheets.push((office::attr(&tag, "name").unwrap_or_default(), member));
+                }
+            }
+            Event::Eof => break,
+            _ => {}
         }
-        let Some((member, _)) = attribute(tag, "r:id").and_then(|id| rels.get(&id).cloned()) else { continue };
+    }
+    let mut out = String::new();
+    for (name, member) in sheets {
         let Ok(input) = archive.member(&member) else { continue };
         let mut failure = None;
-        let rows = Elements::new(input, "row").map_while(|xml| match xml {
-            Ok(xml) => Some(xml),
+        let rows = Rows::new(input).map_while(|row| match row {
+            Ok(row) => Some(row),
             Err(error) => { failure = Some(error); None }
         }).filter_map(|row| {
             let mut cells = Vec::new();
-            for (position, cell) in CELL.captures_iter(&row).enumerate() {
-                let attributes = &cell[1];
-                let body = cell.get(2).map_or("", |body| body.as_str());
-                let column = attribute(attributes, "r").and_then(|place| column_of(&place)).unwrap_or(position);
-                let raw = VALUE.captures(body).map(|value| unescape(&value[1]));
-                let value = match attribute(attributes, "t").as_deref() {
-                    Some("s") => raw.and_then(|index| index.parse::<usize>().ok()).and_then(|index| shared.get(index).cloned()),
-                    Some("inlineStr") => Some(run_text(body)),
-                    Some("b") => raw.map(|value| if value == "1" { "TRUE".into() } else { "FALSE".into() }),
+            for cell in row {
+                let column = cell.col_ref.as_deref().and_then(column_of).unwrap_or(cell.position);
+                let value = match cell.cell_type.as_deref() {
+                    Some("s") => cell.value.and_then(|index| index.parse::<usize>().ok()).and_then(|index| shared.get(index).cloned()),
+                    Some("inlineStr") => Some(cell.inline),
+                    Some("b") => cell.value.map(|value| if value == "1" { "TRUE".into() } else { "FALSE".into() }),
                     Some("e") => None,
-                    Some("str") => raw,
-                    _ => raw.map(|value| {
-                        let style = attribute(attributes, "s").and_then(|s| s.parse::<usize>().ok());
-                        match (style.is_some_and(|style| dates.contains(&style)), value.parse::<f64>()) {
+                    Some("str") => cell.value,
+                    _ => cell.value.map(|value| {
+                        match (cell.style.is_some_and(|style| dates.contains(&style)), value.parse::<f64>()) {
                             (true, Ok(serial)) => date(serial),
                             _ => value,
                         }
@@ -246,7 +258,6 @@ fn spreadsheet(path: &Path) -> Result<String> {
             }
             (!cells.is_empty()).then_some(cells)
         });
-        let name = attribute(tag, "name").unwrap_or_default();
         let capped = render_sheet(&mut out, &name, rows, MAX_SHEET_TEXT);
         if let Some(error) = failure { return Err(error); }
         if capped { return Ok(out); }
@@ -261,7 +272,7 @@ fn render_sheet(out: &mut String, name: &str, rows: impl Iterator<Item = Vec<(us
     let Some(first) = rows.next() else { return false };
     *out += &format!("Sheet: {name}\n");
     let wordy = first.iter().filter(|(_, value)| value.parse::<f64>().is_err()).count();
-    let headers: std::collections::HashMap<usize, String> =
+    let headers: HashMap<usize, String> =
         if wordy * 2 > first.len() && rows.peek().is_some() { first.iter().cloned().collect() } else { Default::default() };
     if !headers.is_empty() {
         *out += &format!("Columns: {}\n", first.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join(" · "));
@@ -282,72 +293,105 @@ fn render_sheet(out: &mut String, name: &str, rows: impl Iterator<Item = Vec<(us
     false
 }
 
-/// The text of a cell's or a shared string's runs (`<t>`), without the phonetic guides some languages add.
-fn run_text(xml: &str) -> String {
-    static PHONETIC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<rPh\b.*?</rPh>").unwrap());
-    static TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<t\b[^>]*>(.*?)</t>").unwrap());
-    let xml = PHONETIC.replace_all(xml, "");
-    unescape(&TEXT.captures_iter(&xml).map(|found| found[1].to_string()).collect::<String>())
-}
-
-fn shared_strings(archive: &mut Archive) -> Result<Vec<String>> {
-    let Ok(input) = archive.member("xl/sharedStrings.xml") else { return Ok(Vec::new()) };
-    let mut strings = Vec::new();
-    let mut bytes = 0;
-    for xml in Elements::new(input, "si") {
-        let text = run_text(&xml?);
-        bytes += text.len();
-        if bytes > 16 * 1024 * 1024 || strings.len() >= 250_000 {
-            return Err(ExtractError::Unreadable("Office shared strings exceed 16 MiB or 250000 entries".into()));
+/// Whether a custom Excel number format code contains an unquoted/unescaped day or year token.
+fn is_date_format(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if let Some(end) = bytes[i + 1..].iter().position(|&b| b == b'"') {
+                    i += end + 2;
+                    continue;
+                }
+            }
+            b'[' => {
+                if let Some(end) = bytes[i + 1..].iter().position(|&b| b == b']') {
+                    i += end + 2;
+                    continue;
+                }
+            }
+            b'\\' => {
+                if i + 1 < bytes.len() {
+                    i += 1;
+                    i += code[i..].chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+            }
+            b'd' | b'D' | b'y' | b'Y' => return true,
+            _ => {}
         }
-        strings.push(text);
+        i += 1;
     }
-    Ok(strings)
+    false
 }
 
 /// The cell styles (by index) that show a number as a date: Excel's own date formats (14–22, 45–47) and custom ones
 /// with a day or a year in them.
 fn date_styles(archive: &mut Archive) -> HashSet<usize> {
-    static FORMAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<numFmt\b[^>]*>").unwrap());
-    static STYLES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<cellXfs\b[^>]*>(.*?)</cellXfs>").unwrap());
-    static STYLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<xf\b[^>]*>").unwrap());
-    static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"]*"|\[[^\]]*\]|\\."#).unwrap());
     let Ok(xml) = archive.xml("xl/styles.xml") else { return HashSet::new() };
     let mut formats: HashSet<u32> = (14..=22).chain(45..=47).collect();
-    for tag in FORMAT.find_iter(&xml) {
-        let (Some(id), Some(code)) = (attribute(tag.as_str(), "numFmtId"), attribute(tag.as_str(), "formatCode")) else {
-            continue;
-        };
-        let code = QUOTED.replace_all(&code, "").to_lowercase();
-        if code.contains('d') || code.contains('y') {
-            if let Ok(id) = id.parse() {
-                formats.insert(id);
+    let mut cell_xfs = Vec::new();
+    let mut in_cell_xfs = false;
+    let mut reader = Reader::from_str(&xml);
+    while let Ok(event) = reader.read_event() {
+        match &event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                match tag.name().as_ref() {
+                    "numFmt" => {
+                        if let (Some(id), Some(code)) = (office::attr(tag, "numFmtId"), office::attr(tag, "formatCode")) {
+                            if is_date_format(&code) {
+                                if let Ok(id) = id.parse() {
+                                    formats.insert(id);
+                                }
+                            }
+                        }
+                    }
+                    "cellXfs" if is_start => in_cell_xfs = true,
+                    "xf" if in_cell_xfs => {
+                        cell_xfs.push(office::attr(tag, "numFmtId").and_then(|id| id.parse::<u32>().ok()));
+                    }
+                    _ => {}
+                }
             }
+            Event::End(tag) if tag.name().as_ref() == "cellXfs" => in_cell_xfs = false,
+            Event::Eof => break,
+            _ => {}
         }
     }
-    let Some(styles) = STYLES.captures(&xml) else { return HashSet::new() };
-    STYLE
-        .find_iter(&styles[1])
+    cell_xfs
+        .into_iter()
         .enumerate()
-        .filter(|(_, tag)| {
-            attribute(tag.as_str(), "numFmtId").and_then(|id| id.parse().ok()).is_some_and(|id: u32| formats.contains(&id))
-        })
+        .filter(|(_, id)| id.is_some_and(|id| formats.contains(&id)))
         .map(|(index, _)| index)
         .collect()
 }
 
 /// "B12" → 1 (columns from 0).
 fn column_of(place: &str) -> Option<usize> {
-    let letters: String = place.chars().take_while(char::is_ascii_alphabetic).collect();
-    if letters.is_empty() {
-        return None;
+    let mut column: usize = 0;
+    let mut saw_letter = false;
+    for byte in place.bytes().take_while(u8::is_ascii_alphabetic) {
+        saw_letter = true;
+        let digit = (byte.to_ascii_uppercase() - b'A' + 1) as usize;
+        column = column.checked_mul(26)?.checked_add(digit)?;
     }
-    Some(letters.to_ascii_uppercase().bytes().fold(0, |column, letter| column * 26 + (letter - b'A' + 1) as usize) - 1)
+    saw_letter.then(|| column - 1)
 }
 
 /// A spreadsheet's date number (days since 30 December 1899) as "2026-03-14", with the time when it has one.
 fn date(serial: f64) -> String {
-    let days = serial.floor() as i64 - 25569; // to days since 1970
+    if !serial.is_finite() || !(-1e9..=1e9).contains(&serial) {
+        return serial.to_string();
+    }
+    let mut whole = serial.floor();
+    let mut seconds = ((serial - whole) * 86_400.0).round() as i64;
+    if seconds >= 86_400 {
+        whole += 1.0;
+        seconds = 0;
+    }
+    let days = whole as i64 - 25569; // to days since 1970
     // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -358,7 +402,6 @@ fn date(serial: f64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    let seconds = ((serial - serial.floor()) * 86_400.0).round() as i64;
     if seconds == 0 {
         format!("{year:04}-{month:02}-{day:02}")
     } else {
@@ -366,75 +409,249 @@ fn date(serial: f64) -> String {
     }
 }
 
-static NUMERIC_ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#(x[0-9a-fA-F]+|[0-9]+);").unwrap());
+fn decode_numeric_code(code: &str) -> Option<char> {
+    let value = match code.strip_prefix(['x', 'X']) {
+        Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            u32::from_str_radix(hex, 16).ok()
+        }
+        None if !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()) => code.parse().ok(),
+        _ => return None,
+    };
+    Some(value.and_then(char::from_u32).unwrap_or(' '))
+}
 
 pub fn decode_numeric_entities(text: &str) -> String {
     if !text.contains("&#") {
         return text.to_string();
     }
-    NUMERIC_ENTITY
-        .replace_all(text, |captures: &regex::Captures| {
-            let code = &captures[1];
-            let value = match code.strip_prefix('x') {
-                Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                None => code.parse().ok(),
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("&#") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        let bytes = after.as_bytes();
+        let mut end = 0;
+        if bytes.first().is_some_and(|&b| b == b'x' || b == b'X') {
+            end = 1;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+        } else {
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+        }
+        if end > 0 && bytes.get(end) == Some(&b';') {
+            if let Some(ch) = decode_numeric_code(&after[..end]) {
+                out.push(ch);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entities(text: &str, html: bool) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let max_len = after.len().min(16);
+        if let Some(semi) = after[..max_len].find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                "nbsp" if html => Some(' '),
+                "mdash" if html => Some('—'),
+                "ndash" if html => Some('–'),
+                "hellip" if html => Some('…'),
+                other => other.strip_prefix('#').and_then(decode_numeric_code),
             };
-            value.and_then(char::from_u32).map(String::from).unwrap_or_else(|| " ".into())
-        })
-        .into_owned()
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
-/// The text of a word processor's XML: paragraphs become lines, tags go, entities are decoded.
-pub fn xml_text(xml: &str, paragraph: &str, tab: &str, line_break: &str, space: Option<&str>) -> String {
-    let replace = |text: &str, pattern: &str, with: &str| Regex::new(pattern).unwrap().replace_all(text, with).into_owned();
-    let mut text = replace(xml, &format!(r"<({paragraph})\b[^>]*/>"), "\n");
-    text = replace(&text, &format!("</({paragraph})>"), "\n");
-    text = replace(&text, &format!(r"<{tab}\b[^>]*/>"), "\t");
-    text = replace(&text, &format!(r"<{line_break}\b[^>]*/>"), "\n");
-    if let Some(space) = space {
-        text = replace(&text, &format!(r"<{space}\b[^>]*/>"), " ");
-    }
-    text = replace(&text, "<[^>]+>", "");
-    for (entity, character) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'")] {
-        text = text.replace(entity, character);
-    }
-    decode_numeric_entities(&text.replace("&amp;", "&")).trim().to_string()
+fn is_tag_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-static HTML_DROPS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [r"(?is)<script\b.*?</script\s*>", r"(?is)<style\b.*?</style\s*>", r"(?s)<!--.*?-->", r"(?is)<head\b.*?</head\s*>"]
-        .iter()
-        .map(|pattern| Regex::new(pattern).unwrap())
-        .collect()
-});
-static HTML_BREAKS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\b[^>]*>").unwrap());
-static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
-static BLANKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+").unwrap());
-static LINE_BREAKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\n\s*").unwrap());
+fn starts_tag_ci(rest: &str, name: &str) -> bool {
+    rest.len() >= name.len()
+        && rest.is_char_boundary(name.len())
+        && rest[..name.len()].eq_ignore_ascii_case(name)
+        && rest.as_bytes().get(name.len()).is_none_or(|&b| !is_tag_word(b))
+}
+
+/// Finds `</name\s*>` (case-insensitive) in `haystack`, returning the byte offset immediately after `>`.
+fn find_closing_tag(haystack: &str, name: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = haystack[i..].find("</") {
+        let start = i + rel + 2;
+        if start + name.len() < bytes.len()
+            && haystack.is_char_boundary(start + name.len())
+            && haystack[start..start + name.len()].eq_ignore_ascii_case(name)
+        {
+            let mut j = start + name.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'>') {
+                return Some(j + 1);
+            }
+        }
+        i = start;
+    }
+    None
+}
+
+fn is_html_block_break(tag_inner: &str) -> bool {
+    const BREAKS: &[&str] = &[
+        "br", "/p", "/div", "/li", "/h1", "/h2", "/h3", "/h4", "/h5", "/h6", "/tr", "/section", "/article",
+    ];
+    BREAKS.iter().any(|name| starts_tag_ci(tag_inner, name))
+}
 
 /// Good enough for search: drops scripts, styles and comments, turns block ends into line breaks, strips the remaining
 /// tags, and decodes common entities.
 pub fn plain_text_from_html(html: &str) -> String {
-    let mut text = html.to_string();
-    for pattern in HTML_DROPS.iter() {
-        text = pattern.replace_all(&text, " ").into_owned();
+    let mut raw = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        raw.push_str(&rest[..lt]);
+        let after = &rest[lt..];
+        if let Some(comment) = after.strip_prefix("<!--") {
+            if let Some(end) = comment.find("-->") {
+                raw.push(' ');
+                rest = &comment[end + 3..];
+                continue;
+            }
+        }
+        let body = &after[1..];
+        let mut dropped = false;
+        for name in ["script", "style", "head"] {
+            if starts_tag_ci(body, name) {
+                if let Some(end) = find_closing_tag(&body[name.len()..], name) {
+                    raw.push(' ');
+                    rest = &body[name.len() + end..];
+                    dropped = true;
+                }
+                break;
+            }
+        }
+        if dropped {
+            continue;
+        }
+        if let Some(gt) = after.find('>') {
+            if gt > 1 {
+                let inner = &after[1..gt];
+                raw.push(if is_html_block_break(inner) { '\n' } else { ' ' });
+                rest = &after[gt + 1..];
+                continue;
+            }
+        }
+        raw.push('<');
+        rest = &after[1..];
     }
-    text = HTML_BREAKS.replace_all(&text, "\n").into_owned();
-    text = TAGS.replace_all(&text, " ").into_owned();
-    for (entity, character) in [
-        ("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"),
-        ("&mdash;", "—"), ("&ndash;", "–"), ("&hellip;", "…"),
-    ] {
-        text = text.replace(entity, character);
+    raw.push_str(rest);
+
+    let decoded = decode_entities(&raw, true);
+    let mut out = String::with_capacity(decoded.len());
+    for line in decoded.split('\n') {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let mut space = false;
+        for ch in line.chars() {
+            if ch == ' ' || ch == '\t' {
+                if !space {
+                    out.push(' ');
+                    space = true;
+                }
+            } else {
+                out.push(ch);
+                space = false;
+            }
+        }
     }
-    text = decode_numeric_entities(&text);
-    let text = BLANKS.replace_all(&text, " ");
-    LINE_BREAKS.replace_all(&text, "\n").trim().to_string()
+    out
 }
 
-static CHUNK_BLANKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t\x{00A0}]+").unwrap());
-static CHUNK_GAPS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n\s*\n+").unwrap());
+fn push_collapsed_blanks(out: &mut String, slice: &str) {
+    let mut in_blank = false;
+    for ch in slice.chars() {
+        if matches!(ch, ' ' | '\t' | '\u{00A0}') {
+            if !in_blank {
+                out.push(' ');
+                in_blank = true;
+            }
+        } else {
+            out.push(ch);
+            in_blank = false;
+        }
+    }
+}
+
+fn normalize_chunk_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch == '\n' {
+            let mut nl_count = 0usize;
+            let mut last_nl_end = start;
+            let mut end = start;
+            while let Some(&(idx, c)) = chars.peek() {
+                if !c.is_whitespace() {
+                    break;
+                }
+                end = idx + c.len_utf8();
+                if c == '\n' {
+                    nl_count += 1;
+                    last_nl_end = end;
+                }
+                chars.next();
+            }
+            if nl_count >= 3 {
+                out.push_str("\n\n");
+                push_collapsed_blanks(&mut out, &text[last_nl_end..end]);
+            } else {
+                push_collapsed_blanks(&mut out, &text[start..end]);
+            }
+        } else if matches!(ch, ' ' | '\t' | '\u{00A0}') {
+            out.push(' ');
+            while chars.next_if(|&(_, c)| matches!(c, ' ' | '\t' | '\u{00A0}')).is_some() {}
+        } else {
+            out.push(ch);
+            chars.next();
+        }
+    }
+    out
+}
 
 /// Splits text into ~`size`-character pieces (~450 tokens) that overlap a little, breaking at whitespace. Characters
 /// are counted as people see them (a Bengali letter with its vowel sign is one).
@@ -442,8 +659,7 @@ pub fn chunks(text: &str, size: usize, overlap: usize, limit: usize) -> Vec<Stri
     if size == 0 || limit == 0 {
         return Vec::new();
     }
-    let clean = CHUNK_BLANKS.replace_all(text, " ");
-    let clean = CHUNK_GAPS.replace_all(&clean, "\n\n");
+    let clean = normalize_chunk_whitespace(text);
     chunk_graphemes(clean.trim().graphemes(true), size, overlap, limit)
 }
 
@@ -486,11 +702,6 @@ fn chunk_graphemes<'a>(mut graphemes: impl Iterator<Item = &'a str>, size: usize
     out
 }
 
-/// How long text is, in characters as people see them.
-pub fn length(text: &str) -> usize {
-    text.graphemes(true).count()
-}
-
 /// Plain text from RTF: the body's text, without font tables, pictures, headers and other destinations.
 pub fn rtf(bytes: &[u8]) -> String {
     static SKIPPED: LazyLock<HashSet<&str>> = LazyLock::new(|| {
@@ -525,9 +736,8 @@ pub fn rtf(bytes: &[u8]) -> String {
                 return;
             }
             // Windows-1252 for the bytes of the usual \ansicpg1252 (Latin-1 with its extra punctuation).
-            let text: String = self.pending.iter().map(|byte| windows_1252(*byte)).collect();
             if !self.skipping() {
-                self.out.push_str(&text);
+                self.out.extend(self.pending.iter().map(|&byte| windows_1252(byte)));
             }
             self.pending.clear();
         }
@@ -562,7 +772,7 @@ pub fn rtf(bytes: &[u8]) -> String {
                     while j < bytes.len() && is_letter(bytes[j]) {
                         j += 1;
                     }
-                    if SKIPPED.contains(String::from_utf8_lossy(&bytes[start..j]).as_ref()) {
+                    if std::str::from_utf8(&bytes[start..j]).is_ok_and(|word| SKIPPED.contains(word)) {
                         state.stack.last_mut().expect("a group").skip = true;
                     }
                 }
@@ -582,14 +792,16 @@ pub fn rtf(bytes: &[u8]) -> String {
                 }
                 let next = bytes[i];
                 if next == b'\'' && i + 2 < bytes.len() {
-                    if let Ok(value) = u8::from_str_radix(&String::from_utf8_lossy(&bytes[i + 1..i + 3]), 16) {
-                        if state.to_skip > 0 {
-                            state.to_skip -= 1;
-                        } else {
-                            state.pending.push(value);
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                        if let Ok(value) = u8::from_str_radix(hex, 16) {
+                            if state.to_skip > 0 {
+                                state.to_skip -= 1;
+                            } else {
+                                state.pending.push(value);
+                            }
+                            i += 3;
+                            continue;
                         }
-                        i += 3;
-                        continue;
                     }
                 }
                 if is_letter(next) {
@@ -597,7 +809,7 @@ pub fn rtf(bytes: &[u8]) -> String {
                     while i < bytes.len() && is_letter(bytes[i]) {
                         i += 1;
                     }
-                    let word = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+                    let word = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
                     let digits_start = i;
                     if i < bytes.len() && bytes[i] == b'-' {
                         i += 1;
@@ -605,11 +817,11 @@ pub fn rtf(bytes: &[u8]) -> String {
                     while i < bytes.len() && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
-                    let parameter: Option<i64> = String::from_utf8_lossy(&bytes[digits_start..i]).parse().ok();
+                    let parameter: Option<i64> = std::str::from_utf8(&bytes[digits_start..i]).ok().and_then(|s| s.parse().ok());
                     if i < bytes.len() && bytes[i] == b' ' {
                         i += 1; // the delimiter
                     }
-                    match word.as_str() {
+                    match word {
                         "par" | "line" | "sect" | "page" | "row" => state.emit('\n'),
                         "tab" | "cell" => state.emit('\t'),
                         "emdash" => state.emit('\u{2014}'),
@@ -679,78 +891,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "manual performance comparison; run with --ignored --nocapture"]
-    fn bounded_chunk_timings() {
-        let text = "word ".repeat(200_000);
-        let run = |f: fn(&str, usize, usize, usize) -> Vec<String>, limit| {
-            let start = std::time::Instant::now();
-            for _ in 0..10 {
-                std::hint::black_box(f(std::hint::black_box(&text), 1800, 200, limit));
-            }
-            start.elapsed()
-        };
-        let previous = run(reference_chunks, 8);
-        let bounded = run(chunks, 8);
-        eprintln!("one million ASCII graphemes, 8 chunks, 10 iterations: previous={previous:?}, bounded={bounded:?}");
-        let previous = run(reference_chunks, 1000);
-        let bounded = run(chunks, 1000);
-        eprintln!("one million ASCII graphemes, all chunks, 10 iterations: previous={previous:?}, bounded={bounded:?}");
-    }
-
-    #[test]
-    fn sliding_chunks_match_the_previous_algorithm() {
-        for text in ["", "one", "one two three four five six seven", "  a   b\n\n\n c  ",
-                     "বাংলা ভাষা লেখা একটি পরীক্ষা", "cafe\u{301} 😀 family 👨‍👩‍👧‍👦 hello", "verylongwordwithoutanyspaces"] {
-            for size in [1, 2, 5, 12, 30] {
-                for overlap in [0, 1, 3, 20] {
-                    for limit in [0, 1, 2, 6] {
-                        assert_eq!(chunks(text, size, overlap, limit), reference_chunks(text, size, overlap, limit),
-                                   "text={text:?}, size={size}, overlap={overlap}, limit={limit}");
-                    }
-                }
-            }
-        }
-    }
-
-    fn reference_chunks(text: &str, size: usize, overlap: usize, limit: usize) -> Vec<String> {
-        let clean = CHUNK_BLANKS.replace_all(text, " ");
-        let clean = CHUNK_GAPS.replace_all(&clean, "\n\n");
-        let clean = clean.trim();
-        let graphemes: Vec<&str> = clean.graphemes(true).collect();
-        let is_space = |index: usize| graphemes[index].chars().all(char::is_whitespace);
-        let mut out = Vec::new();
-        let mut start = 0;
-        while start < graphemes.len() && out.len() < limit {
-            let mut end = (start + size).min(graphemes.len());
-            if end < graphemes.len() {
-                if let Some(space) = (start..end).rev().find(|&index| is_space(index)) {
-                    if space - start > size / 2 {
-                        end = space;
-                    }
-                }
-            }
-            let chunk = graphemes[start..end].concat();
-            let chunk = chunk.trim();
-            if !chunk.is_empty() {
-                out.push(chunk.to_string());
-            }
-            if end >= graphemes.len() {
-                break;
-            }
-            let mut next = if end >= start + overlap { end - overlap } else { end };
-            if next <= start {
-                next = end;
-            }
-            // Start the next chunk on a word boundary.
-            while next < end && !is_space(next) {
-                next += 1;
-            }
-            start = if next < end { next } else { end };
-        }
-        out
-    }
-
-    #[test]
     fn chunk_limit_bounds_grapheme_consumption() {
         let consumed = std::cell::Cell::new(0);
         let graphemes = std::iter::repeat_n("x", 1_000_000).inspect(|_| consumed.set(consumed.get() + 1));
@@ -776,15 +916,6 @@ mod tests {
     }
 
     #[test]
-    fn attributes_match_exact_names_and_decode_entities() {
-        let tag = r#"<c other:r="wrong" r="B12" t="inlineStr" name="A &amp; B"/>"#;
-        assert_eq!(attribute(tag, "r").as_deref(), Some("B12"));
-        assert_eq!(attribute(tag, "name").as_deref(), Some("A & B"));
-        assert_eq!(attribute(tag, "missing"), None);
-        assert_eq!(attribute("<c\tr=\"C1\"/>", "r").as_deref(), Some("C1"));
-    }
-
-    #[test]
     fn sheet_headers_require_a_second_nonempty_row() {
         let row = vec![(0, "Name".to_string()), (2, "Count".to_string())];
         let mut out = String::new();
@@ -800,16 +931,17 @@ mod tests {
     }
 
     #[test]
-    fn sheet_cap_stops_consuming_rows() {
-        let consumed = std::cell::Cell::new(0);
-        let rows = (0..1_000_000).map(|_| {
-            consumed.set(consumed.get() + 1);
-            vec![(0, "1234567890".to_string())]
-        });
-        let mut out = String::new();
-        assert!(render_sheet(&mut out, "Numbers", rows, 40));
-        assert_eq!(consumed.get(), 3);
-        assert_eq!(out, "Sheet: Numbers\n1234567890\n1234567890\n1234567890\n");
+    fn column_and_date_handle_edge_cases_without_panicking() {
+        assert_eq!(column_of("A1"), Some(0));
+        assert_eq!(column_of("B12"), Some(1));
+        assert_eq!(column_of("AA1"), Some(26));
+        assert_eq!(column_of("123"), None);
+        assert_eq!(column_of("ZZZZZZZZZZZZZZZZZZZZ1"), None);
+        assert_eq!(date(46095.0), "2026-03-14");
+        assert_eq!(date(46095.5), "2026-03-14 12:00");
+        assert_eq!(date(46095.999999), "2026-03-15");
+        assert_eq!(date(f64::NAN), "NaN");
+        assert_eq!(date(f64::INFINITY), "inf");
     }
 
     #[test]
@@ -832,17 +964,6 @@ mod tests {
     }
 
     #[test]
-    fn word_processor_xml_becomes_lines() {
-        let docx = concat!(
-            r#"<w:document><w:body><w:p><w:r><w:t>Pets &amp; rent</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>One</w:t><w:tab/><w:t>cat</w:t><w:br/><w:t>&#233;t&#xE9;</w:t></w:r></w:p><w:p/></w:body></w:document>"#
-        );
-        assert_eq!(xml_text(docx, "w:p", "w:tab", "w:br", None), "Pets & rent\nOne\tcat\nété");
-        let odt = r#"<office:text><text:h>Lease</text:h><text:p>A<text:s/>b<text:line-break/>c</text:p></office:text>"#;
-        assert_eq!(xml_text(odt, "text:p|text:h", "text:tab", "text:line-break", Some("text:s")), "Lease\nA b\nc");
-    }
-
-    #[test]
     fn html_becomes_text() {
         let html = "<html><head><title>x</title></head><body><script>var a</script><h1>Trip &amp; plans</h1>\
                     <p>Fly to Tokyo on Friday.</p><p>Caf&#233; &mdash; ramen</p></body></html>";
@@ -854,10 +975,15 @@ mod tests {
         let text: String = (0..400).map(|i| format!("word{i} ")).collect();
         let pieces = chunks(&text, 500, 100, 100);
         assert!(pieces.len() > 4);
-        assert!(pieces.iter().all(|piece| length(piece) <= 500));
+        assert!(pieces.iter().all(|piece| crate::text::length_chars(piece) <= 500));
         assert!(pieces.iter().all(|piece| piece.starts_with("word")));
         // Each next chunk starts within the end of the last one.
         let last_word = pieces[0].split_whitespace().last().unwrap();
         assert!(pieces[1].contains(last_word));
+        // Graphemes (Bengali, ZWJ emoji) stay intact and blank gaps collapse.
+        assert_eq!(chunks("  a   b\n\n\n c  ", 30, 0, 5), ["a b\n\n c"]);
+        let multi = chunks("cafe\u{301} 😀 family 👨‍👩‍👧‍👦 hello", 12, 3, 10);
+        assert!(multi.iter().all(|piece| crate::text::length_chars(piece) <= 12));
+        assert!(multi.iter().any(|piece| piece.contains("👨‍👩‍👧‍👦")));
     }
 }

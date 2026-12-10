@@ -388,6 +388,11 @@ mod tests {
     fn target_size_of_a_thin_image() {
         // One side rounds to zero: it gets one 48 px row, the other side capped at the budget.
         assert_eq!(target_size(10, 4000, 140), Some((48, 6720)));
+        // Zero/degenerate inputs are rejected, and large dimensions do not overflow 32-bit products.
+        assert_eq!(target_size(0, 100, 280), None);
+        assert_eq!(target_size(100, 0, 280), None);
+        assert_eq!(target_size(100, 100, 0), None);
+        assert_eq!(target_size(60_000, 60_000, 280), Some((768, 768)));
     }
 
     /// A 7×5 image resized by PIL (Image.resize, BICUBIC).

@@ -4,7 +4,8 @@
 //! that describe them. At this scale (~20k vectors, ~30 MB) brute-force search over an in-memory copy takes a few
 //! milliseconds; no vector database needed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,25 +82,59 @@ pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs_f64()
 }
 
+fn retry_busy<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match op() {
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(err.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 impl Store {
     pub fn open(directory: &Path, name: &str) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
         let file = directory.join(name);
         let db = Connection::open(&file)?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        // The app and its helper can open a brand-new index at the same moment; SQLite can return SQLITE_BUSY
+        // immediately while two connections race to transition a fresh file into WAL mode.
+        db.busy_timeout(Duration::from_secs(60))?;
+        retry_busy(|| {
+            let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                db.execute_batch("PRAGMA journal_mode = WAL;")?;
+            }
+            Ok(())
+        })?;
+        db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let mut store = Self { directory: directory.to_path_buf(), file, db, scope: None };
         store.migrate()?;
         // Not part of the schema version: an index made before this table gets it without starting over, and an
         // earlier Recall opening the index leaves it alone.
-        store.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS kept(
-                file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                digest BLOB NOT NULL,     -- SHA-256 of the passage as it was embedded
-                vec BLOB NOT NULL,        -- its vector, as in segments
-                PRIMARY KEY(file, digest)
-            ) WITHOUT ROWID;",
-        )?;
+        let has_kept: bool = store
+            .db
+            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kept'", [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !has_kept {
+            retry_busy(|| {
+                store.db.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS kept(
+                        file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                        digest BLOB NOT NULL,     -- SHA-256 of the passage as it was embedded
+                        vec BLOB NOT NULL,        -- its vector, as in segments
+                        PRIMARY KEY(file, digest)
+                    ) WITHOUT ROWID;",
+                )
+            })?;
+        }
+        store.db.busy_timeout(Duration::from_secs(5))?;
         Ok(store)
     }
 
@@ -114,7 +149,7 @@ impl Store {
     }
 
     fn migrate(&mut self) -> Result<()> {
-        let version: i64 = self.db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let version: i64 = retry_busy(|| self.db.query_row("PRAGMA user_version", [], |row| row.get(0)))?;
         if version > SCHEMA_VERSION {
             bail!("this index was made by a newer Recall (schema {version})");
         }
@@ -122,50 +157,56 @@ impl Store {
             return Ok(());
         }
         // The app and its helper can open the index at the same moment: one makes it while the other waits.
-        self.db.busy_timeout(Duration::from_secs(60))?;
-        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version < SCHEMA_VERSION {
-            // Older layouts came before this engine: start over (the next sync reads everything again).
-            tx.execute_batch(
-                "DROP TABLE IF EXISTS kept; DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS segments; \
-                 DROP TABLE IF EXISTS files; \
-                 DROP TABLE IF EXISTS meta;",
-            )?;
-            tx.execute_batch(&format!(
-                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE files(
-                    id INTEGER PRIMARY KEY,
-                    path TEXT NOT NULL UNIQUE,
-                    kind TEXT NOT NULL,
-                    size INTEGER NOT NULL,
-                    mtime REAL NOT NULL,
-                    inode INTEGER NOT NULL,
-                    device INTEGER NOT NULL,
-                    state TEXT NOT NULL DEFAULT 'pending',   -- pending | done | partial | skipped | failed
-                    detail TEXT,                              -- why skipped/failed, or how far a long file has been read
-                    info TEXT,                                -- JSON: pixels, pages, duration, date taken, read_to/read_end
-                    indexed_at REAL
-                );
-                CREATE INDEX files_inode ON files(device, inode);
-                CREATE INDEX files_state ON files(state, kind);
-                CREATE TABLE segments(
-                    id INTEGER PRIMARY KEY,
-                    file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-                    kind TEXT NOT NULL,       -- SegmentKind
-                    modality TEXT NOT NULL,   -- the vector's Modality ('none' without one)
-                    loc REAL,                 -- PDF page, chunk, start second, or first line or cell
-                    loc_end REAL,
-                    excerpt TEXT,
-                    vec BLOB                  -- 768 × float16, L2-normalized
-                );
-                CREATE INDEX segments_file ON segments(file);
-                CREATE VIRTUAL TABLE fts USING fts5(name, body, original UNINDEXED, tokenize = \"{TOKENIZER}\");
-                PRAGMA user_version = {SCHEMA_VERSION};"
-            ))?;
-        }
-        tx.commit()?;
-        self.db.busy_timeout(Duration::from_secs(5))?;
+        retry_busy(|| {
+            let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version < SCHEMA_VERSION {
+                // Older layouts came before this engine: start over (the next sync reads everything again).
+                tx.execute_batch(
+                    "DROP TABLE IF EXISTS kept; DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS segments; \
+                     DROP TABLE IF EXISTS files; \
+                     DROP TABLE IF EXISTS meta;",
+                )?;
+                tx.execute_batch(&format!(
+                    "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE files(
+                        id INTEGER PRIMARY KEY,
+                        path TEXT NOT NULL UNIQUE,
+                        kind TEXT NOT NULL,
+                        size INTEGER NOT NULL,
+                        mtime REAL NOT NULL,
+                        inode INTEGER NOT NULL,
+                        device INTEGER NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'pending',   -- pending | done | partial | skipped | failed
+                        detail TEXT,                              -- why skipped/failed, or how far a long file has been read
+                        info TEXT,                                -- JSON: pixels, pages, duration, date taken, read_to/read_end
+                        indexed_at REAL
+                    );
+                    CREATE INDEX files_inode ON files(device, inode);
+                    CREATE INDEX files_state ON files(state, kind);
+                    CREATE TABLE segments(
+                        id INTEGER PRIMARY KEY,
+                        file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                        kind TEXT NOT NULL,       -- SegmentKind
+                        modality TEXT NOT NULL,   -- the vector's Modality ('none' without one)
+                        loc REAL,                 -- PDF page, chunk, start second, or first line or cell
+                        loc_end REAL,
+                        excerpt TEXT,
+                        vec BLOB                  -- 768 × float16, L2-normalized
+                    );
+                    CREATE INDEX segments_file ON segments(file);
+                    CREATE VIRTUAL TABLE fts USING fts5(name, body, original UNINDEXED, tokenize = \"{TOKENIZER}\");
+                    CREATE TABLE kept(
+                        file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                        digest BLOB NOT NULL,
+                        vec BLOB NOT NULL,
+                        PRIMARY KEY(file, digest)
+                    ) WITHOUT ROWID;
+                    PRAGMA user_version = {SCHEMA_VERSION};"
+                ))?;
+            }
+            tx.commit()
+        })?;
         Ok(())
     }
 
@@ -207,16 +248,16 @@ impl Store {
     // MARK: Meta
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
-        Ok(self.db.query_row("SELECT value FROM meta WHERE key = ?", [key], |row| row.get(0)).optional()?)
+        let mut stmt = self.db.prepare_cached("SELECT value FROM meta WHERE key = ?")?;
+        Ok(stmt.query_row([key], |row| row.get(0)).optional()?)
     }
 
     pub fn set_meta(&self, key: &str, value: Option<&str>) -> Result<()> {
         match value {
-            Some(value) => self.db.execute(
+            Some(value) => self.db.prepare_cached(
                 "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [key, value],
-            )?,
-            None => self.db.execute("DELETE FROM meta WHERE key = ?", [key])?,
+            )?.execute([key, value])?,
+            None => self.db.prepare_cached("DELETE FROM meta WHERE key = ?")?.execute([key])?,
         };
         Ok(())
     }
@@ -226,10 +267,14 @@ impl Store {
     /// Every file under one of `roots`.
     pub fn files_under(&self, roots: &[String]) -> Result<Vec<FileRecord>> {
         let mut out = Vec::new();
-        let mut statement = self.db.prepare(&format!("SELECT {FILE_COLUMNS} FROM files WHERE path >= ? AND path < ?"))?;
-        // A folder inside another one listed is already covered (each file once).
+        let mut statement = self.db.prepare_cached(&format!("SELECT {FILE_COLUMNS} FROM files WHERE path >= ? AND path < ?"))?;
+        let mut seen = HashSet::new();
+        // A folder inside another one listed is already covered, and identical roots are queried once.
         for root in roots.iter().filter(|root| !roots.iter().any(|other| folders::is_inside(root, other))) {
             let (from, to) = range(root);
+            if !seen.insert(from.clone()) {
+                continue;
+            }
             for file in statement.query_map([from, to], record)? {
                 out.push(file?);
             }
@@ -237,12 +282,23 @@ impl Store {
         Ok(out)
     }
 
+    /// Counts of files under `root`, grouped by `(kind, state)`.
+    pub fn root_summary_counts(&self, root: &str) -> Result<Vec<(String, String, usize)>> {
+        let (from, to) = range(root);
+        let mut statement = self.db.prepare_cached(
+            "SELECT kind, state, COUNT(*) FROM files WHERE path >= ? AND path < ? GROUP BY kind, state",
+        )?;
+        let rows = statement.query_map([from, to], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)? as usize))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Adds a file (pending) and returns its id.
     pub fn insert(&self, file: &Candidate) -> Result<i64> {
-        self.db.execute(
+        self.db.prepare_cached(
             "INSERT INTO files(path, kind, size, mtime, inode, device) VALUES(?, ?, ?, ?, ?, ?)",
-            params![file.path, file.kind.as_str(), file.size, file.mtime, file.inode as i64, file.device as i64],
-        )?;
+        )?.execute(params![file.path, file.kind.as_str(), file.size, file.mtime, file.inode as i64, file.device as i64])?;
         let id = self.db.last_insert_rowid();
         self.add_name_row(id, &file.path)?;
         Ok(id)
@@ -294,17 +350,16 @@ impl Store {
 
     /// Same inode, size and date at a new path: a move or rename. Only the path changes; nothing is re-embedded.
     pub fn move_to(&self, id: i64, path: &str) -> Result<()> {
-        self.db.execute("UPDATE files SET path = ? WHERE id = ?", params![path, id])?;
-        self.db.execute(
+        self.db.prepare_cached("UPDATE files SET path = ? WHERE id = ?")?.execute(params![path, id])?;
+        self.db.prepare_cached(
             "UPDATE fts SET name = ?, body = ? WHERE rowid IN (SELECT id FROM segments WHERE file = ? AND kind = 'name')",
-            params![text::normalized(&name_text(path)), text::normalized(&folder_text(path)), id],
-        )?;
+        )?.execute(params![text::normalized(&name_text(path)), text::normalized(&folder_text(path)), id])?;
         Ok(())
     }
 
     pub fn delete(&self, id: i64) -> Result<()> {
-        self.db.execute("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ?)", [id])?;
-        self.db.execute("DELETE FROM files WHERE id = ?", [id])?;
+        self.db.prepare_cached("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ?)")?.execute([id])?;
+        self.db.prepare_cached("DELETE FROM files WHERE id = ?")?.execute([id])?;
         Ok(())
     }
 
@@ -413,13 +468,12 @@ impl Store {
 
     pub fn finish(&self, id: i64, state: &str, detail: Option<&str>, info: &Info) -> Result<()> {
         let json = if info.is_empty() { None } else { Some(serde_json::to_string(info)?) };
-        self.db.execute(
+        self.db.prepare_cached(
             "UPDATE files SET state = ?, detail = ?, info = ?, indexed_at = ? WHERE id = ?",
-            params![state, detail, json, now(), id],
-        )?;
+        )?.execute(params![state, detail, json, now(), id])?;
         // A long file is read in steps and needs what was set aside until its last one.
         if state != "partial" {
-            self.db.execute("DELETE FROM kept WHERE file = ?", [id])?;
+            self.db.prepare_cached("DELETE FROM kept WHERE file = ?")?.execute([id])?;
         }
         Ok(())
     }
@@ -433,26 +487,25 @@ impl Store {
         -> Result<()> {
         let modality = if vector.is_some() { modality } else { Modality::None };
         let blob = vector.map(vectors::half);
-        self.db.execute(
+        self.db.prepare_cached(
             "INSERT INTO segments(file, kind, modality, loc, loc_end, excerpt, vec) VALUES(?, ?, ?, ?, ?, ?, ?)",
-            params![file, kind.as_str(), modality.as_str(), loc, loc_end, excerpt, blob],
-        )?;
+        )?.execute(params![file, kind.as_str(), modality.as_str(), loc, loc_end, excerpt, blob])?;
         if let Some(text) = text.filter(|text| !text.is_empty()) {
             let (body, original) = keyword_text(text);
-            self.db.execute(
+            self.db.prepare_cached(
                 "INSERT INTO fts(rowid, name, body, original) VALUES(?, '', ?, ?)",
-                params![self.db.last_insert_rowid(), body, original],
-            )?;
+            )?.execute(params![self.db.last_insert_rowid(), body, original])?;
         }
         Ok(())
     }
 
     fn add_name_row(&self, file: i64, path: &str) -> Result<()> {
-        self.db.execute("INSERT INTO segments(file, kind, modality) VALUES(?, 'name', 'none')", [file])?;
-        self.db.execute(
-            "INSERT INTO fts(rowid, name, body) VALUES(?, ?, ?)",
-            params![self.db.last_insert_rowid(), text::normalized(&name_text(path)), text::normalized(&folder_text(path))],
-        )?;
+        self.db.prepare_cached("INSERT INTO segments(file, kind, modality) VALUES(?, 'name', 'none')")?.execute([file])?;
+        self.db.prepare_cached("INSERT INTO fts(rowid, name, body) VALUES(?, ?, ?)")?.execute(params![
+            self.db.last_insert_rowid(),
+            text::normalized(&name_text(path)),
+            text::normalized(&folder_text(path)),
+        ])?;
         Ok(())
     }
 
@@ -533,10 +586,68 @@ pub fn name_text(path: &str) -> String {
 
 /// The folders a file sits in, relative to the home folder ("Downloads Invoices"), as low-weight keywords.
 pub fn folder_text(path: &str) -> String {
-    let home = paths::home().to_string_lossy().into_owned();
-    let mut folder = folders::parent(path).to_string();
-    if folder.starts_with(&home) {
-        folder = folder[home.len()..].to_string();
+    let home = paths::home();
+    let parent = folders::parent(path);
+    let relative = Path::new(parent)
+        .strip_prefix(&home)
+        .map(|p| p.to_string_lossy())
+        .unwrap_or(Cow::Borrowed(parent));
+    relative.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_text_matches_home_by_path_component() {
+        let home = paths::home().to_string_lossy().into_owned();
+        let inside = format!("{home}/Downloads/Invoices/a.pdf");
+        assert_eq!(folder_text(&inside), "Downloads Invoices");
+        let sibling = format!("{home}2/notes/a.pdf");
+        assert!(folder_text(&sibling).ends_with("2 notes"), "got {:?}", folder_text(&sibling));
+        assert_ne!(folder_text(&sibling), "2 notes");
     }
-    folder.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+
+    #[test]
+    fn files_under_deduplicates_identical_roots_and_root_summary_counts_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), MAIN_FILE).unwrap();
+        let candidate = |path: &str, kind: FileKind, inode: u64| Candidate {
+            path: path.into(),
+            kind,
+            size: 10,
+            mtime: 1.0,
+            inode,
+            device: 1,
+        };
+        let a = store.insert(&candidate("/r/a.pdf", FileKind::Pdf, 1)).unwrap();
+        let b = store.insert(&candidate("/r/b.txt", FileKind::Doc, 2)).unwrap();
+        store.finish(a, "done", None, &Info::new()).unwrap();
+        store.finish(b, "partial", None, &Info::new()).unwrap();
+        let files = store.files_under(&["/r".into(), "/r".into(), "/r/".into()]).unwrap();
+        assert_eq!(files.len(), 2);
+        let mut counts = store.root_summary_counts("/r").unwrap();
+        counts.sort();
+        assert_eq!(counts, vec![("doc".into(), "partial".into(), 1), ("pdf".into(), "done".into(), 1)]);
+    }
+
+    #[test]
+    fn concurrent_open_of_fresh_store_does_not_fail_with_database_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = dir.path().to_path_buf();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Store::open(&path, MAIN_FILE).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
 }

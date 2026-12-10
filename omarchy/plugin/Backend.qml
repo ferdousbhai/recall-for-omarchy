@@ -107,7 +107,7 @@ Item {
     if (reply.error) {
       // The daemon's own message; diagnostics stay in English.
       setNotice("error", String(reply.error))
-      searching = false
+      if (reply.id === latestSearch || latestSearch === -1) searching = false
       if (reply.id === pendingSave) pendingSave = -1
       return
     }

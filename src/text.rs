@@ -3,9 +3,6 @@
 
 use std::ops::Range;
 
-use regex::Regex;
-use std::sync::LazyLock;
-use unicode_general_category::{get_general_category, GeneralCategory as Category};
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
@@ -37,18 +34,12 @@ pub fn inflects(word: &str) -> bool {
 }
 
 fn is_letter_or_mark(ch: char) -> bool {
-    use Category::*;
-    matches!(
-        get_general_category(ch),
-        UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter | NonspacingMark
-            | SpacingMark | EnclosingMark
-    )
+    ch.is_alphabetic() || is_combining_mark(ch)
 }
 
 /// Letters, marks and numbers: what a word is made of (Bengali vowel signs stay inside their words).
 pub fn is_word_char(ch: char) -> bool {
-    use Category::*;
-    is_letter_or_mark(ch) || matches!(get_general_category(ch), DecimalNumber | LetterNumber | OtherNumber)
+    ch.is_alphanumeric() || is_combining_mark(ch)
 }
 
 /// Whether text says something in words: at least a fifth of what isn't space is letters (marks count, such as
@@ -66,20 +57,45 @@ pub fn has_words(text: &str) -> bool {
     letters > 0 && letters * 4 >= others
 }
 
-/// One character as keyword search compares it: normalized, lowercase, and without the accents of Latin, Greek or
-/// Cyrillic letters ("é" is "e"); other scripts' marks are part of their letters and stay.
-fn fold(ch: char) -> String {
-    let lower = normalized(&ch.to_string()).to_lowercase();
-    let mut out = String::new();
-    for piece in lower.chars() {
-        let decomposed: Vec<char> = piece.to_string().nfd().collect();
-        if decomposed.first().is_some_and(|base| (*base as u32) < 0x0530) {
-            out.extend(decomposed.into_iter().filter(|c| !is_combining_mark(*c)));
-        } else {
-            out.push(piece);
+/// Normalizes one character as `normalized()` does, appending zero or more chars to `emit`.
+fn normalize_char(ch: char, mut emit: impl FnMut(char)) {
+    for c in std::iter::once(ch).nfkc() {
+        match c as u32 {
+            0x200B => emit(' '), // zero-width space: a word break (Thai, Khmer)
+            0x00AD | 0x061C | 0x200C..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x2069 | 0xFEFF => {}
+            0x0640 | 0x064B..=0x065F | 0x0670 => {} // tatweel; harakat and the dagger alef
+            0x0622 | 0x0623 | 0x0625 | 0x0671 => emit('\u{0627}'), // alef with hamza or madda, wasla → alef
+            _ => emit(c),
         }
     }
-    out
+}
+
+/// One character as keyword search compares it: normalized, lowercase, and without the accents of Latin, Greek or
+/// Cyrillic letters ("é" is "e"); other scripts' marks are part of their letters and stay.
+fn push_folded(ch: char, out: &mut Vec<char>) {
+    if ch.is_ascii() {
+        out.push(ch.to_ascii_lowercase());
+        return;
+    }
+    normalize_char(ch, |norm| {
+        for piece in norm.to_lowercase() {
+            let mut nfd = std::iter::once(piece).nfd();
+            if let Some(first) = nfd.next() {
+                if (first as u32) < 0x0530 {
+                    if !is_combining_mark(first) {
+                        out.push(first);
+                    }
+                    for c in nfd {
+                        if !is_combining_mark(c) {
+                            out.push(c);
+                        }
+                    }
+                } else {
+                    out.push(piece);
+                }
+            }
+        }
+    });
 }
 
 /// `text` folded one character at a time, remembering which character of the source each folded one came from.
@@ -91,10 +107,12 @@ struct Folded {
 
 impl Folded {
     fn new(source: &str) -> Self {
-        let (mut chars, mut origin) = (Vec::new(), Vec::new());
+        let mut chars = Vec::with_capacity(source.len());
+        let mut origin = Vec::with_capacity(source.len());
         for (at, ch) in source.char_indices() {
-            for piece in fold(ch).chars() {
-                chars.push(piece);
+            let before = chars.len();
+            push_folded(ch, &mut chars);
+            for _ in before..chars.len() {
                 origin.push(at..at + ch.len_utf8());
             }
         }
@@ -102,15 +120,14 @@ impl Folded {
     }
 }
 
-/// Where `word` is in `text` as keyword search would find it (normalized, ignoring case and accents), as byte ranges of
-/// the text as it's written: whole words, and for a word of a language that attaches endings, the whole word it
-/// starts ("কুমির" marks all of "কুমিরের"). It never splits a letter from its vowel sign.
-pub fn matches(word: &str, text: &str) -> Vec<Range<usize>> {
-    let needle: Vec<char> = word.chars().flat_map(|ch| fold(ch).chars().collect::<Vec<_>>()).collect();
+fn matches_in_folded(word: &str, text: &str, folded: &Folded) -> Vec<Range<usize>> {
+    let mut needle = Vec::with_capacity(word.len());
+    for ch in word.chars() {
+        push_folded(ch, &mut needle);
+    }
     if needle.is_empty() {
         return Vec::new();
     }
-    let folded = Folded::new(text);
     let prefix = inflects(word);
     let mut found: Vec<Range<usize>> = Vec::new();
     let mut from = 0;
@@ -141,12 +158,32 @@ pub fn matches(word: &str, text: &str) -> Vec<Range<usize>> {
     found
 }
 
-static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+/// Where `word` is in `text` as keyword search would find it (normalized, ignoring case and accents), as byte ranges of
+/// the text as it's written: whole words, and for a word of a language that attaches endings, the whole word it
+/// starts ("কুমির" marks all of "কুমিরের"). It never splits a letter from its vowel sign.
+pub fn matches(word: &str, text: &str) -> Vec<Range<usize>> {
+    matches_in_folded(word, text, &Folded::new(text))
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
 
 /// One line from `text` around the first of `terms` it has, the terms marked « » as SQLite's snippet() marks them:
 /// the excerpt of a keyword match, from the text as it's written. None when none of the terms is in it.
 pub fn snippet(text: &str, terms: &[String], words: usize) -> Option<String> {
-    let mut marks: Vec<Range<usize>> = terms.iter().flat_map(|term| matches(term, text)).collect();
+    if terms.is_empty() {
+        return None;
+    }
+    let folded = Folded::new(text);
+    let mut marks: Vec<Range<usize>> = terms.iter().flat_map(|term| matches_in_folded(term, text, &folded)).collect();
     marks.sort_by_key(|mark| mark.start);
     let first = marks.first()?.clone();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -188,7 +225,7 @@ pub fn snippet(text: &str, terms: &[String], words: usize) -> Option<String> {
     if end < chars.len() {
         out.push('…');
     }
-    Some(SPACES.replace_all(&out, " ").trim_matches([' ', '\t']).to_string())
+    Some(collapse_whitespace(&out))
 }
 
 /// What's wrong with the text read from a PDF page, when the page's text layer can't be used as it is.
@@ -251,12 +288,11 @@ pub fn length_chars(text: &str) -> usize {
 
 /// One line, at most `limit` characters: for result lists.
 pub fn excerpt(text: &str, limit: usize) -> String {
-    let line = SPACES.replace_all(text, " ");
-    let line = line.trim_matches([' ', '\t']);
-    if length_chars(line) > limit {
-        prefix(line, limit).to_string() + "…"
+    let line = collapse_whitespace(text);
+    if length_chars(&line) > limit {
+        prefix(&line, limit).to_string() + "…"
     } else {
-        line.to_string()
+        line
     }
 }
 

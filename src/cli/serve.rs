@@ -295,7 +295,14 @@ impl Service {
         let prompted = if code.is_none() { prompts::query(&query) } else { prompts::code_query(&query) };
         let inputs: Vec<String> =
             std::iter::once(prompted).chain(texts.iter().map(|text| prompts::document(None, text))).collect();
-        let vectors = encoder.embed_texts(&inputs)?;
+        let vectors = match encoder.embed_texts(&inputs) {
+            Ok(vectors) => vectors,
+            Err(error) => {
+                let message = error.to_string();
+                self.fail_encoder(error);
+                anyhow::bail!("{message}");
+            }
+        };
         let Some(query_vector) = vectors.first() else { return Ok(json!({"scores": []})) };
         let scores: Vec<f64> = vectors[1..]
             .iter()
@@ -315,7 +322,14 @@ impl Service {
         if indexed.is_some_and(|indexed| indexed != encoder.info().vector_source()) {
             return Ok(None);
         }
-        let Some(vector) = encoder.embed_texts(&[prompted.to_string()])?.into_iter().next() else { return Ok(None) };
+        let vectors = match encoder.embed_texts(&[prompted.to_string()]) {
+            Ok(vectors) => vectors,
+            Err(error) => {
+                self.fail_encoder(error);
+                return Ok(None);
+            }
+        };
+        let Some(vector) = vectors.into_iter().next() else { return Ok(None) };
         self.cache.insert(prompted.to_string(), vector.clone());
         self.cache_order.push_back(prompted.to_string());
         if self.cache_order.len() > 256 {
@@ -344,6 +358,13 @@ impl Service {
             }
         }
         Ok(self.encoder.as_mut())
+    }
+
+    fn fail_encoder(&mut self, error: impl std::fmt::Display) {
+        self.encoder_failed = Some(error.to_string());
+        if let Some(mut encoder) = self.encoder.take() {
+            encoder.close();
+        }
     }
 
     fn release_all(&mut self) {
@@ -392,10 +413,10 @@ impl Service {
             let mut counts: BTreeMap<&str, usize> =
                 ["files", "indexed", "pending", "failed", "skipped", "unfinished"].into_iter().map(|key| (key, 0)).collect();
             let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-            for file in searcher.store.files_under(std::slice::from_ref(&root))? {
-                *counts.get_mut("files").unwrap() += 1;
-                *kinds.entry(file.kind.as_str().to_string()).or_insert(0) += 1;
-                let keys: &[&str] = match file.state.as_str() {
+            for (kind, state, count) in searcher.store.root_summary_counts(&root)? {
+                *counts.get_mut("files").unwrap() += count;
+                *kinds.entry(kind).or_insert(0) += count;
+                let keys: &[&str] = match state.as_str() {
                     "done" => &["indexed"],
                     "partial" => &["indexed", "unfinished"],
                     "pending" => &["pending"],
@@ -403,7 +424,7 @@ impl Service {
                     _ => &["skipped"],
                 };
                 for key in keys {
-                    *counts.get_mut(key).unwrap() += 1;
+                    *counts.get_mut(key).unwrap() += count;
                 }
             }
             let mut summary = json!({"path": root, "missing": !Path::new(&root).is_dir(), "kinds": kinds});

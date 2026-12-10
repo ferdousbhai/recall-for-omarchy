@@ -1,14 +1,14 @@
 //! What gets indexed. The defaults come from a real developer's computer: 57k TypeScript files that an extension-based
 //! type check calls movies, a repo holding a 55k-clip dataset, and screenshot tools saving into code projects.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use regex::Regex;
-
+use crate::folders;
 use crate::model::{FileKind, IndexOptions};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,37 +183,23 @@ pub enum MediaType {
 
 impl MediaType {
     pub fn from_extension(ext: &str) -> Option<Self> {
-        const IMAGES: [&str; 31] = [
-            "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "heif", "avif", "jxl",
-            "ico", "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2", "raf", "pef", "srw", "x3f",
-            "3fr", "iiq",
-        ];
-        const MOVIES: [&str; 19] = [
-            "mp4", "m4v", "mov", "qt", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "m2v", "3gp", "3g2", "ogv",
-            "vob", "mts", "m2ts", "ts",
-        ];
-        const SOUNDS: [&str; 18] = [
-            "mp3", "m4a", "m4b", "aac", "wav", "wave", "aif", "aiff", "aifc", "flac", "ogg", "oga", "opus", "wma",
-            "caf", "amr", "mka", "alac",
-        ];
-        const SCRIPTS: [&str; 22] = [
-            "pm", "tcl", "awk", "sed", "bat", "cmd", "vbs", "applescript", "scpt", "f90", "f", "for", "pas", "d", "nim",
-            "cr", "v", "ada", "adb", "ads", "s", "groovy",
-        ];
-        let ext = ext.to_lowercase();
-        let ext = ext.as_str();
-        if ext == "pdf" {
-            Some(Self::Pdf)
-        } else if IMAGES.contains(&ext) {
-            Some(Self::Image)
-        } else if MOVIES.contains(&ext) {
-            Some(Self::Movie)
-        } else if SOUNDS.contains(&ext) {
-            Some(Self::Audio)
-        } else if SCRIPTS.contains(&ext) {
-            Some(Self::SourceCode)
+        let lower: Cow<'_, str> = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(ext.to_lowercase())
         } else {
-            None
+            Cow::Borrowed(ext)
+        };
+        match lower.as_ref() {
+            "pdf" => Some(Self::Pdf),
+            "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "heic" | "heif"
+            | "avif" | "jxl" | "ico" | "dng" | "cr2" | "cr3" | "nef" | "nrw" | "arw" | "srf" | "sr2" | "orf"
+            | "rw2" | "raf" | "pef" | "srw" | "x3f" | "3fr" | "iiq" => Some(Self::Image),
+            "mp4" | "m4v" | "mov" | "qt" | "mkv" | "webm" | "avi" | "wmv" | "flv" | "mpg" | "mpeg" | "m2v" | "3gp"
+            | "3g2" | "ogv" | "vob" | "mts" | "m2ts" | "ts" => Some(Self::Movie),
+            "mp3" | "m4a" | "m4b" | "aac" | "wav" | "wave" | "aif" | "aiff" | "aifc" | "flac" | "ogg" | "oga"
+            | "opus" | "wma" | "caf" | "amr" | "mka" | "alac" => Some(Self::Audio),
+            "pm" | "tcl" | "awk" | "sed" | "bat" | "cmd" | "vbs" | "applescript" | "scpt" | "f90" | "f" | "for"
+            | "pas" | "d" | "nim" | "cr" | "v" | "ada" | "adb" | "ads" | "s" | "groovy" => Some(Self::SourceCode),
+            _ => None,
         }
     }
 }
@@ -288,7 +274,7 @@ pub fn skip_reason(folder: &Path, excluded: &[String]) -> Option<&'static str> {
         return Some(".noindex folder");
     }
     let path = folder.to_string_lossy();
-    if excluded.iter().any(|skip| path == skip.as_str() || path.starts_with(&format!("{skip}/"))) {
+    if excluded.iter().any(|skip| path == skip.as_str() || folders::is_inside(&path, skip)) {
         return Some("excluded folder");
     }
     None
@@ -300,9 +286,43 @@ pub fn is_project_root(folder: &Path) -> bool {
 
 const CAMERA_PREFIXES: [&str; 10] =
     ["img", "dsc", "pxl", "mvimg", "vid", "gopr", "dji", "photo", "whatsapp", "screenshot"];
-static HEX_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{8,}([-_][0-9a-f]{4,})*$").unwrap());
-static NUMBERED_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z]{0,16}[-_. ]?\d{3,}([-_.]\d+)*$").unwrap());
+
+fn is_hex_name(name: &str) -> bool {
+    let mut parts = name.split(['-', '_']);
+    let Some(first) = parts.next() else { return false };
+    first.len() >= 8
+        && first.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && parts.all(|part| part.len() >= 4 && part.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+}
+
+fn is_numbered_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let letters = bytes.iter().take_while(|b| b.is_ascii_lowercase()).count();
+    if letters > 16 {
+        return false;
+    }
+    let mut i = letters;
+    if bytes.get(i).is_some_and(|b| matches!(b, b'-' | b'_' | b'.' | b' ')) {
+        i += 1;
+    }
+    let digits = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits < 3 {
+        return false;
+    }
+    i += digits;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'-' | b'_' | b'.') {
+            return false;
+        }
+        i += 1;
+        let more = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if more == 0 {
+            return false;
+        }
+        i += more;
+    }
+    true
+}
 
 /// Machine-made names like "clip_000123", "frame-0042" or "3f9a1c0e-…", but not camera names like "IMG_1234".
 pub fn looks_machine_named(stem: &str) -> bool {
@@ -310,7 +330,7 @@ pub fn looks_machine_named(stem: &str) -> bool {
     if CAMERA_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
         return false;
     }
-    HEX_NAME.is_match(&name) || NUMBERED_NAME.is_match(&name)
+    is_hex_name(&name) || is_numbered_name(&name)
 }
 
 /// Folders with hundreds of same-kind, machine-named media files: training data, not someone's own things. They're
