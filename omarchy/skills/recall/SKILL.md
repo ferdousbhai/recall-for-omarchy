@@ -19,7 +19,7 @@ recall search "retry an operation with exponential backoff" --code --limit 5
 recall search "ERR_CONNECTION_RESET" --keyword-only
 ```
 
-`doctor` reports the automatically selected indexing device and installed backend plugins without loading weights or contacting the service. Apple Silicon Linux uses the Asahi/Honeykrisp Vulkan driver. Indexing can use the GPU while interactive queries stay on CPU to avoid startup latency.
+`recall doctor` reports the selected inference device and installed backend plugins without loading weights or contacting the service.
 
 Inspect `status` for `roots`, `code_roots`, `download`, `pending`, and `code_pending`. Results cover only those roots, and may be incomplete while indexing. Code requires `--code` or a `code:` query prefix. `--kind` filters the document/media index and cannot be combined with `--code`.
 
@@ -38,6 +38,6 @@ Audio is matched directly without transcription. Its locations identify windows,
 
 Exit status is 0 for success, including empty results, and 1 for any failure. Stdout carries only successful output. A failure prints nothing on stdout and one JSON object on stderr, `{"error": "<message>", "kind": "<kind>"}`, where `kind` is one of `usage` (fix the arguments; nothing was contacted), `unavailable` (the search service is not running), `service` (the service answered with an error) or `failed` (anything else). Read stderr when the exit status is 1, and branch on `kind`, not on the message. If the service is unavailable (`kind` is `unavailable`), run `systemctl --user start recall-for-omarchy`, then retry once (if the unit does not exist, Recall has not been set up for this user: ask the owner to run `recall setup`); use `journalctl --user -u recall-for-omarchy -n 30 --no-pager` to diagnose a repeated failure. Do not silently describe keyword fallback as semantic success when `encoder_error` is present.
 
-`recall pause` and `recall resume` control indexing when requested. `settings` and `toggle` explicitly open graphical UI; they are unnecessary for agent searches. To add new folders, change configuration only when the user's task authorizes expanding indexing scope. Existing `recall-engine index` is a lower-level engine command; avoid using it against the live index merely to perform a search.
+`recall pause` and `recall resume` control indexing when requested. `settings` and `toggle` open graphical UI and are unnecessary for agent searches. Change folder configuration only when the user's task authorizes expanding indexing scope. `recall-engine index` is a lower-level engine command; do not use it against the live index just to search.
 
 `recall config` reads current settings. `recall config set KEY JSON_VALUE` replaces one setting, which the service applies automatically. Folder arrays replace the whole list, so keep existing folders unless the user asked to remove them. `recall ocr` reports which OCR languages are installed; embedding language support does not imply OCR support.

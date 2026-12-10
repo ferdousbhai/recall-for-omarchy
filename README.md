@@ -14,23 +14,21 @@ sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
   echo "ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  $f" | sha256sum -c && bash "$f"'
 ```
 
-Root downloads the installer to a file of its own, checks it is the file this page was written for (its SHA-256), and runs that same file, so nothing unchecked runs as root, and nothing can change it in between.
+Downloads `install.sh` to a root-owned temporary file, verifies its SHA-256, and executes that same file.
 
-Supports Omarchy (and other Arch Linux) on x86_64 and aarch64. The installer adds Recall's signed pacman repository (the package-signing key is checked against the fingerprint pinned in `install.sh`), installs the `recall-for-omarchy` package with its runtime dependencies, installs the agent skill for you (`~/.agents/skills/recall`), and then runs `recall setup` as you, in your desktop session: the background service, the search panel, and a marked Super+Ctrl+Shift+F block in `~/.config/hypr/bindings.lua` (backed up first, and restored if Hyprland reports config errors; `RECALL_NO_KEYBINDING=1` before `bash "$f"` skips it). Updates arrive with the rest of the system through `omarchy update`. Re-running the installer is safe, and brings a Recall that is already installed up to the newest version.
+Supports Omarchy and Arch Linux on x86_64 and aarch64. The installer adds Recall's signed pacman repository (checking the signing key against the fingerprint pinned in `install.sh`), installs `recall-for-omarchy` with its runtime dependencies, installs the agent skill (`~/.agents/skills/recall`), and runs `recall setup` in your desktop session. Setup configures the background service, the search panel, and a marked Super+Ctrl+Shift+F block in `~/.config/hypr/bindings.lua` (backed up first and restored if Hyprland reports config errors; put `RECALL_NO_KEYBINDING=1` before `bash "$f"` to skip it). Updates arrive through `omarchy update`, and re-running the installer upgrades an existing install.
 
-Installed with an earlier version of this installer? Run the commands above once: it replaces the copy in `~/.local/share/recall-for-omarchy` with the package and keeps your settings, index and models.
+Upgrading from a tarball install (v0.5 or earlier): run the command above once to switch to the package, remove `~/.local/share/recall-for-omarchy`, and keep your settings, index, and models. Upgrading from v0.6 or earlier moves models from `~/.local/share/recall/Models` into the Hugging Face cache without re-downloading; search keeps working during the move. A custom `models_directory` stays as configured; `recall config set models_directory null` returns to the default.
 
-Upgrading from 0.6 or earlier moves models from `~/.local/share/recall/Models` into the Hugging Face cache, verified and without downloading them again; search keeps working meanwhile. A `models_directory` you set yourself stays where it is. `recall config set models_directory null` returns to the default.
+Vulkan GPU acceleration is included on both architectures, with CPU fallback; on Apple Silicon Linux, the installer adds `vulkan-asahi`. First setup selects `~/Documents` and `~/Pictures` when they exist (change folders in Settings).
 
-Vulkan GPU acceleration is included on both architectures, with CPU fallback. Apple Silicon on Linux uses Asahi’s Honeykrisp driver; the installer adds `vulkan-asahi` on Apple machines. A first setup selects `~/Documents` and `~/Pictures` (when they exist); change folders in Settings. Embedding model files (about 865 MB: a 310 MB text model and a 555 MB image/audio encoder) download once from Hugging Face at a pinned revision when there are folders to index, and are SHA-256 verified. They live in the standard Hugging Face cache (`$HF_HUB_CACHE`, `$HF_HOME/hub`, `$XDG_CACHE_HOME/huggingface/hub` or `~/.cache/huggingface/hub`), so `hf`, llama.cpp and other local apps see them and there is one copy; if that revision is already there, nothing downloads. That download and the install itself are the only network access; search and indexing run offline. Set `RECALL_OFFLINE=1` to disable downloads (for example after `hf download ggml-org/embeddinggemma-2-GGUF --revision <model_revision from recall capabilities>`); `recall status` then reports `download: offline` until they are present. The model is [EmbeddingGemma](https://huggingface.co/ggml-org/embeddinggemma-2-GGUF), licensed under [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) (see THIRD_PARTY_NOTICES.md). OCR uses Omarchy’s bundled Tesseract and English language data. Initial indexing takes time.
+When folders are selected, Recall downloads [EmbeddingGemma 2](https://huggingface.co/ggml-org/embeddinggemma-2-GGUF) (Apache 2.0; see `THIRD_PARTY_NOTICES.md`) once at a pinned revision (~865 MB: 310 MB text model, 555 MB image/audio encoder), verifies SHA-256, and stores it in the [standard Hugging Face cache](docs/shared-inference.md#model-files) so `hf`, llama.cpp, and other local apps share one copy. Search and indexing run offline; set `RECALL_OFFLINE=1` to disable downloads (`recall status` reports `download: offline` until the pinned files are present, e.g. via `hf download ggml-org/embeddinggemma-2-GGUF --revision <model_revision from recall capabilities>`).
 
-The package installs for every user; `recall setup` is per user. Another user on the same machine runs `recall setup` once.
-
-OCR works through the system `tesseract` executable, without Python or a separate environment. `recall ocr` reports installed recognition languages; additional Tesseract language packs are picked up when indexing workers restart. Images still support visual semantic search when OCR is unavailable.
+The package installs system-wide; `recall setup` is per user. OCR uses the system `tesseract` binary with installed language packs (`recall ocr` lists them; restart indexing workers after adding packs). Images still support visual semantic search without OCR.
 
 ## Omarchy plugin
 
-The search panel and its button in the bar are an Omarchy shell plugin, `ferdous.recall`. The installer above adds and enables it (`recall setup` does), so with Recall installed there is nothing more to do. The plugin can also be added by itself, from this repository or from the Omarchy plugin marketplace:
+The search panel and bar button ship as the Omarchy shell plugin `ferdous.recall`, which `recall setup` already installs and enables. You can also add the plugin standalone from this repository or the Omarchy plugin marketplace:
 
 ![Recall's panel with three results for a described contract clause: a PDF page, a moment in a video and a function](preview.png)
 
@@ -40,11 +38,11 @@ omarchy plugin update ferdous.recall                                            
 omarchy plugin remove ferdous.recall                                                # remove it
 ```
 
-After an update the bar may keep running the previous version: the Omarchy shell (up to at least 4.6.0rc2) re-creates an updated plugin from code it loaded earlier ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)). If it looks or behaves unchanged, run `omarchy restart shell` once; turning the plugin off and on is not enough.
+After an update, the Omarchy shell may keep running the previous plugin version ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)). Run `omarchy restart shell` once if it appears unchanged; disabling and re-enabling is not enough.
 
-It needs Omarchy 4.5 or later and one thing besides: Recall itself, the `recall-for-omarchy` package, installed and set up as in [Install](#install). The plugin is only the panel. It searches nothing by itself and downloads nothing; it talks to Recall's background service through `~/.local/bin/recall-client`, and until that is there it says that Recall isn’t set up and to run `recall setup`.
+Requires Omarchy 4.5+ and the `recall-for-omarchy` package ([Install](#install)). The plugin is only the UI; it talks to the background service through `~/.local/bin/recall-client` and prompts you to run `recall setup` until that exists.
 
-Added this way, the plugin's folder (`~/.config/omarchy/plugins/ferdous.recall`) is a git checkout of this repository, and `omarchy plugin update` is what updates it: `recall setup` and package updates leave it as it is, and setup says so. If Recall was set up first, the panel is already installed and `omarchy plugin add` refuses, since the plugin is already installed; there is nothing to add. Removing the plugin removes the panel and the bar button only. Recall, its service, settings and index stay; [Remove integration](omarchy/README.md#remove-integration) has the rest.
+Installed via `omarchy plugin add`, `~/.config/omarchy/plugins/ferdous.recall` is a git checkout managed by `omarchy plugin update`; `recall setup` and package updates leave it untouched. If `recall setup` ran first, the plugin is already installed and `omarchy plugin add` refuses. Removing the plugin removes only the panel and bar button; see [Remove integration](omarchy/README.md#remove-integration) to remove Recall itself.
 
 ## Desktop and agents
 
@@ -74,7 +72,7 @@ recall skill
 recall skill install
 ```
 
-The CLI and background coordinator are native Rust. The search panel and settings use QML. Python and GTK are not required at runtime. The CLI writes JSON results to stdout and exits 0; any failure exits 1 with one JSON object on stderr, `{"error": …, "kind": "usage" | "unavailable" | "service" | "failed"}`. The embedded skill installs to the shared agents skill directory, with Claude Code linking when available. Searching never opens a window. The background service must be running. Only selected folders are searched; code repositories require explicit selection. Audio matches point to intervals, not word-level transcripts.
+The CLI and coordinator are native Rust; the panel and settings are QML. Commands write JSON to stdout and exit 0, or exit 1 with `{"error": …, "kind": "usage" | "unavailable" | "service" | "failed"}` on stderr. `recall skill install` writes `~/.agents/skills/recall/SKILL.md` and symlinks it into `~/.codex/skills/recall` and `~/.claude/skills/recall`. Searches require the background service, never open a window, and cover only selected folders (code repositories require explicit selection). Audio matches return time intervals, not transcripts.
 
 [Usage and development](omarchy/README.md) · [Website](https://ferdousbhai.com/recall)
 
