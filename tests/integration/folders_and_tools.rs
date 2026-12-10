@@ -1,7 +1,7 @@
 //! Crawls over chosen and skipped folders, estimates by subfolder, keyword search over Bengali and Arabic text, and
 //! poppler reading PDFs.
 
-mod common;
+use crate::common;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 

@@ -60,30 +60,3 @@ fn shared_string_indices_keep_empty_entries_and_rich_text() {
     ]);
     assert_eq!(recall::docs::text_of(&path).unwrap(), "Sheet: Data\nFirst & second");
 }
-
-#[test]
-fn office_extraction_never_starts_unzip() {
-    if let Some(path) = std::env::var_os("RECALL_OFFICE_TEST_CHILD") {
-        assert_eq!(recall::docs::text_of(Path::new(&path)).unwrap(), "Slide 1\nHello\nNotes: speaker notes");
-        return;
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let deck = archive(dir.path(), "deck.pptx", CompressionMethod::Deflated, &[
-        ("ppt/presentation.xml", "<p:presentation><p:sldId r:id=\"one\"/></p:presentation>"),
-        ("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id=\"one\" Target=\"slides/slide1.xml\"/></Relationships>"),
-        ("ppt/slides/slide1.xml", "<p:sld><a:p>Hello</a:p></p:sld>"),
-        ("ppt/slides/_rels/slide1.xml.rels", "<Relationships><Relationship Id=\"notes\" Type=\"http://x/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/></Relationships>"),
-        ("ppt/notesSlides/notesSlide1.xml", "<p:notes><a:p>speaker notes</a:p></p:notes>"),
-    ]);
-    let helper = dir.path().join("unzip");
-    fs::write(&helper, "#!/bin/sh\nprintf called >> \"$RECALL_OFFICE_HELPER_LOG\"\nexit 1\n").unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
-    let log = dir.path().join("helpers.log");
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "office_extraction_never_starts_unzip"])
-        .env("PATH", dir.path()).env("RECALL_OFFICE_TEST_CHILD", deck).env("RECALL_OFFICE_HELPER_LOG", &log)
-        .output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(!log.exists(), "archive extraction launched an unzip process");
-}

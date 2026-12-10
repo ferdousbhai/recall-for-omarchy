@@ -45,7 +45,8 @@ says() {
 # Each rule.
 paths rust src/store.rs
 paths rust src/desktop/install.rs
-paths rust tests/indexing.rs
+paths rust tests/integration.rs
+paths rust tests/integration/indexing.rs
 paths rust examples/vector_bench.rs
 paths rust build.rs
 paths rust csrc/llama_shim.c

@@ -1,6 +1,6 @@
 //! System OCR coverage: use the same Tesseract engine supplied by Omarchy.
 //! ocr.png is synthetic English text rendered in Liberation Sans on a plain white background.
-mod common;
+use crate::common;
 use std::path::Path;
 
 #[test]

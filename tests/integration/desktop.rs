@@ -80,7 +80,7 @@ fn skill_is_embedded_and_custom_agent_directories_are_preserved() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        include_str!("../omarchy/skills/recall/SKILL.md")
+        include_str!("../../omarchy/skills/recall/SKILL.md")
     );
     let custom = f.dir.path().join(".claude/skills/recall");
     fs::create_dir_all(&custom).unwrap();
@@ -98,23 +98,6 @@ fn skill_is_embedded_and_custom_agent_directories_are_preserved() {
     assert!(f.dir.path().join("codex/skills/recall").is_symlink());
     // Marked as Recall's own, so a tool syncing a person's skills leaves it to each computer's Recall.
     assert!(f.dir.path().join(".agents/skills/recall/.managed-by-recall").is_file());
-}
-#[test]
-fn cli_validates_before_contacting_service() {
-    let f = Fixture::new();
-    for arguments in [
-        vec!["search", "x", "--kind", "bad"],
-        vec!["search", "code: x", "--kind", "doc"],
-        vec!["search", "x", "--limit", "101"],
-        vec!["text", "0"],
-    ] {
-        let out = f.command().args(arguments).output().unwrap();
-        assert_eq!(out.status.code(), Some(1));
-        assert!(out.stdout.is_empty());
-        assert_eq!(serde_json::from_slice::<Value>(&out.stderr).unwrap()["kind"], "usage");
-    }
-    let output = f.command().arg("status").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
 }
 #[test]
 fn native_socket_pause_config_and_exclusive_daemon() {
@@ -334,19 +317,7 @@ fn replacing_the_cli_binary_does_not_break_a_running_coordinator() {
         .arg("daemon")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let deadline = Instant::now() + Duration::from_secs(2);
-    fixture.daemon = Some(loop {
-        // Parallel fork/exec tests can briefly inherit a writer to the freshly copied ELF.
-        match daemon.spawn() {
-            Ok(child) => break child,
-            Err(error)
-                if error.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("Could not launch copied CLI: {error}"),
-        }
-    });
+    fixture.daemon = Some(spawn_copied(&mut daemon));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !fixture.dir.path().join("recall-for-omarchy.sock").exists() {
         assert!(Instant::now() < deadline);
@@ -643,7 +614,7 @@ fn setup_and_the_service_leave_a_panel_added_with_omarchy_plugin_add_alone() {
         .stderr(Stdio::null());
     fixture.daemon = Some(spawn_copied(&mut daemon));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while fs::read_to_string(&skill).unwrap() != include_str!("../omarchy/skills/recall/SKILL.md") {
+    while fs::read_to_string(&skill).unwrap() != include_str!("../../omarchy/skills/recall/SKILL.md") {
         assert!(Instant::now() < deadline, "the service did not refresh the skill");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -721,7 +692,7 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
     assert_eq!(text(&home.join("index/index.sqlite")), "index");
     assert_eq!(text(&home.join("data/recall/Models/model.gguf")), "model");
     assert_eq!(text(&bindings), keys);
-    assert_eq!(text(&plugin.join("SearchPanel.qml")), include_str!("../omarchy/plugin/SearchPanel.qml"));
+    assert_eq!(text(&plugin.join("SearchPanel.qml")), include_str!("../../omarchy/plugin/SearchPanel.qml"));
     assert!(!fs::read_dir(&plugin).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains(".bak.")));
     let commands = text(&log);
     assert!(commands.contains("systemctl --user restart recall-for-omarchy.service"), "{commands}");
@@ -744,8 +715,8 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
         .stderr(Stdio::null());
     fixture.daemon = Some(spawn_copied(&mut daemon));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while text(&skill) != include_str!("../omarchy/skills/recall/SKILL.md")
-        || text(&plugin.join("SearchPanel.qml")) != include_str!("../omarchy/plugin/SearchPanel.qml")
+    while text(&skill) != include_str!("../../omarchy/skills/recall/SKILL.md")
+        || text(&plugin.join("SearchPanel.qml")) != include_str!("../../omarchy/plugin/SearchPanel.qml")
     {
         assert!(Instant::now() < deadline, "the service did not refresh the panel and skill");
         std::thread::sleep(Duration::from_millis(20));
@@ -895,7 +866,10 @@ fn a_failure_is_one_json_object_on_stderr_with_a_stable_kind_and_exit_status_1()
     assert!(reply["error"].as_str().unwrap().starts_with("Search service unavailable"), "{reply}");
     // Argument errors, refused before anything is contacted.
     for arguments in [
-        &["search", "x", "--limit", "101"][..],
+        &["search", "x", "--kind", "bad"][..],
+        &["search", "code: x", "--kind", "doc"],
+        &["search", "x", "--limit", "101"],
+        &["text", "0"],
         &["config", "set", "encoder_idle_seconds", "0"],
         &["config", "set", "roots", "not json"],
         &["config", "set"],

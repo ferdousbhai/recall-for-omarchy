@@ -9,7 +9,7 @@
 # refusal is said and stops nothing), and the per-user `recall setup` step: run as
 # the desktop user in their session, skipped without one, a failure reported, and
 # a tarball install from earlier installers left for setup to take over
-# (tests/desktop.rs runs that setup). First, outside the namespace, checks the
+# (tests/integration/desktop.rs runs that setup). First, outside the namespace, checks the
 # add_signed_repo hash; only the installer runs are skipped where
 # unprivileged namespaces are off.
 set -euo pipefail
