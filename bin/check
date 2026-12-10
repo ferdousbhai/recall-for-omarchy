@@ -49,15 +49,15 @@ examples/*                            rust
 build.rs                              rust
 csrc/*                                rust
 # The engine is not only src/. The skill is compiled into the CLI (include_str! in src/desktop/mod.rs), and
-# tests/desktop.rs holds `recall skill` and `recall setup` to it.
+# tests/integration/desktop.rs holds `recall skill` and `recall setup` to it.
 omarchy/skills/*                      rust
 # tests/plugin_catalog.rs reads the panel QML against its catalogs, the launcher entry is made from those catalogs
-# (a test in src/desktop/install.rs reads them), and tests/desktop.rs has `recall setup` install the panel.
+# (a test in src/desktop/install.rs reads them), and tests/integration/desktop.rs has `recall setup` install the panel.
 omarchy/plugin/*                      rust plugin
 # The manifest of that same plugin for `omarchy plugin add <this repository>` and the marketplace, where the clone is the
 # plugin folder: tests/plugin_catalog.rs holds it to omarchy/plugin/manifest.json, and bin/check-plugin validates it.
 manifest.json                         rust plugin
-# `recall setup` copies the icon, from the copy of omarchy/ that tests/desktop.rs installs.
+# `recall setup` copies the icon, from the copy of omarchy/ that tests/integration/desktop.rs installs.
 omarchy/assets/*                      rust
 
 # The panel is driven against tests/plugin/fake-client, not the real CLI, so src/ does not reach it.
@@ -228,14 +228,20 @@ if (( list )); then
 fi
 wanted() { [[ -n ${why[$1]:-} ]]; }
 
-# The installer and panel checks and the test of the rules use neither cargo nor each other's files, so they run
-# beside the Rust steps and say what they found after them.
-installer="" plugin=""
+# The shell and panel checks use neither cargo nor each other's files, so they run beside the Rust steps and say what
+# they found after them.
+installer="" plugin="" links_pid=""
 tests/check_changed_test.sh >"$work/rules" 2>&1 &
 selector=$!
+tests/install_command_test.sh >"$work/install_command" 2>&1 &
+install_command=$!
 if wanted installer; then
   tests/install_test.sh >"$work/installer" 2>&1 &
   installer=$!
+fi
+if wanted links; then
+  tests/check_links_test.sh >"$work/links" 2>&1 &
+  links_pid=$!
 fi
 if wanted plugin; then
   bin/check-plugin >"$work/plugin" 2>&1 &
@@ -253,14 +259,18 @@ bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scrip
   bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
   bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh \
   tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client
-tests/install_command_test.sh
 # A clone of this repository is the plugin folder for `omarchy plugin add`, which refuses a folder with a symbolic
 # link anywhere in it. (bin/check-plugin runs the shell's validator on a clone's files; a link can be added under any
 # path, so this runs whatever changed.)
 links=$(git ls-files -s 2>/dev/null | awk '$1 == 120000 { sub(/^[^\t]*\t/, ""); print }') || links=""
 [[ -z $links ]] || { printf 'A symbolic link in the repository stops `omarchy plugin add`; make it a file or remove it:\n%s\n' "$links" >&2; exit 1; }
-! wanted links || tests/check_links_test.sh
 failed=0
+wait "$install_command" || failed=1
+cat "$work/install_command"
+if [[ -n $links_pid ]]; then
+  wait "$links_pid" || failed=1
+  cat "$work/links"
+fi
 wait "$selector" || failed=1
 cat "$work/rules"
 if [[ -n $installer ]]; then

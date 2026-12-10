@@ -37,10 +37,15 @@ tempfile = "3"
 opt-level = 3
 lto = "thin"
 
-# Checking a model file hashes all of it, and tests/desktop.rs has the daemon check a 555 MB one: unoptimised, that
-# hash alone took 5 to 25 seconds of the test run.
+# Checking a model file hashes all of it, and tests/integration/desktop.rs has the daemon check a 555 MB one:
+# unoptimised, that hash alone took 5 to 25 seconds of the test run.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Keep full debug info on our own crate, but skip DWARF for third-party dependencies so dev/test builds compile, link
+# and cache faster without changing release builds.
+[profile.dev.package."*"]
+debug = false
 
 [[bin]]
 name = "recall"

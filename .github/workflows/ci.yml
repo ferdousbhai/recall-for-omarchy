@@ -19,11 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: [stable, "1.89"] # 1.89 is the MSRV in Cargo.toml (uuid in Cargo.lock needs it)
+        toolchain: [stable, "1.89"] # 1.89 is the MSRV in Cargo.toml (rusqlite and zip in Cargo.lock need it)
     runs-on: ubuntu-24.04
-    env:
-      CC: clang
-      CXX: clang++
     steps:
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
       # it is not, or the event names none, bin/check says everything.
@@ -37,31 +34,73 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
-      # poppler-utils and tesseract are what tests/folders_and_tools.rs and tests/ocr.rs read PDFs and pictures with,
-      # and ffmpeg what the tests in src/media.rs cut a clip with. With CI set (GitHub sets it), the first two fail
-      # rather than skip when a tool is missing. The 865 MB embedding model is not downloaded here, so
-      # tests/reference_vectors.rs reports itself skipped; it runs where the model is.
-      # Only what the tests run is installed: this step is the longest of the job, and once took 24 minutes from a
-      # slow mirror. Recommended packages (a 27 MB speech model, video drivers and a Mesa upgrade for them) are left
-      # out, and so is vips, which no test calls.
-      - if: steps.changed.outputs.rust != 'skip'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng clang ffmpeg poppler-utils
-      - if: steps.changed.outputs.rust != 'skip'
-        run: command -v pdftotext pdftoppm tesseract ffmpeg
       - uses: actions/cache@v6
         if: steps.changed.outputs.rust != 'skip'
         with:
           path: Vendor/llama
           key: llama-${{ runner.os }}-${{ hashFiles('scripts/build-llama.sh', 'scripts/llama.cpp-no-logits.patch') }}
-      # CMake and Ninja are needed only to build llama.cpp, which the cache above nearly always has.
+      - id: cargo-cache
+        uses: actions/cache@v6
+        if: steps.changed.outputs.rust != 'skip'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ matrix.toolchain }}-
+      # Clang, CMake and Ninja are needed only to build llama.cpp, which the cache above nearly always has.
       - if: steps.changed.outputs.rust != 'skip'
-        run: test -f Vendor/llama/lib/libllama.so || { sudo apt-get install -y cmake ninja-build && scripts/build-llama.sh; }
+        run: |
+          if [ ! -f Vendor/llama/lib/libllama.so ]; then
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get update -o Acquire::Languages=none
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends clang cmake ninja-build
+            CC=clang CXX=clang++ scripts/build-llama.sh
+          fi
+      # poppler-utils and tesseract are what tests/integration/folders_and_tools.rs and tests/integration/ocr.rs read
+      # PDFs and pictures with, and ffmpeg what the tests in src/media.rs cut a clip with. With CI set (GitHub sets
+      # it), the first two fail rather than skip when a tool is missing. The 865 MB embedding model is not downloaded
+      # here, so tests/reference_vectors.rs reports itself skipped; it runs where the model is.
+      # Only what the tests run is installed, and it runs beside `cargo build` and `cargo clippy` because neither
+      # compilation nor clippy invokes those runtime tools.
       - if: steps.changed.outputs.rust != 'skip'
-        run: cargo build --locked --all-targets
-      - if: steps.changed.outputs.rust != 'skip'
-        run: cargo test --locked
-      - if: steps.changed.outputs.rust != 'skip' && matrix.toolchain == '1.89' # newer stable clippy adds lints; pin to keep CI reproducible
-        run: cargo clippy --locked --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt_log=$(mktemp)
+          (
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get update -o Acquire::Languages=none
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends \
+              tesseract-ocr tesseract-ocr-eng ffmpeg poppler-utils
+          ) >"$apt_log" 2>&1 &
+          apt_pid=$!
+
+          build_status=0
+          cargo build --locked --all-targets || build_status=$?
+          if [[ $build_status -eq 0 && "${{ matrix.toolchain }}" == "1.89" ]]; then
+            # Newer stable clippy adds lints; pin to keep CI reproducible.
+            cargo clippy --locked --all-targets -- -D warnings || build_status=$?
+          fi
+
+          apt_status=0
+          wait "$apt_pid" || apt_status=$?
+          if [[ $apt_status -ne 0 ]]; then
+            cat "$apt_log" >&2
+          fi
+          rm -f "$apt_log"
+          [[ $build_status -eq 0 && $apt_status -eq 0 ]] || exit 1
+
+          command -v pdftotext pdftoppm tesseract ffmpeg
+          cargo test --locked
+      # Keep the saved Cargo cache focused on third-party dependencies rather than workspace binaries.
+      - if: steps.changed.outputs.rust != 'skip' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf target/debug/deps/*recall* target/debug/deps/integration-* target/debug/deps/plugin_catalog-* \
+            target/debug/deps/reference_vectors-* target/debug/deps/vector_bench-* \
+            target/debug/build/recall-* target/debug/.fingerprint/recall-*
   installer:
     runs-on: ubuntu-24.04
     steps:

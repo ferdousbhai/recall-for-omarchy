@@ -149,11 +149,11 @@ if [[ -z $folder ]]; then
   # (a source tarball), the root manifest and the panel stand in for the clone.
   mkdir "$work/clone"
   if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    clone_files=()
     while IFS= read -r -d '' path; do
-      [[ -e $path || -L $path ]] || continue # deleted here, and not yet in git
-      mkdir -p "$work/clone/$(dirname "$path")"
-      cp -P "$path" "$work/clone/$path"
+      [[ -e $path || -L $path ]] && clone_files+=("$path") # skip deleted files not yet staged
     done < <(git ls-files -z --cached --others --exclude-standard)
+    (( ${#clone_files[@]} == 0 )) || cp --parents -P -- "${clone_files[@]}" "$work/clone/"
   else
     mkdir -p "$work/clone/omarchy"
     cp manifest.json "$work/clone/"
