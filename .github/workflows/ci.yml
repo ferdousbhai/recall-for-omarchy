@@ -24,23 +24,23 @@ jobs:
     steps:
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
       # it is not, or the event names none, bin/check says everything.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - id: changed
         run: bin/check --changed --list "${{ github.event.before || 'no-commit-before' }}"
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.changed.outputs.rust != 'skip'
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.changed.outputs.rust != 'skip'
         with:
           path: Vendor/llama
           key: llama-${{ runner.os }}-${{ hashFiles('scripts/build-llama.sh', 'scripts/llama.cpp-no-logits.patch') }}
       - id: cargo-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.changed.outputs.rust != 'skip'
         with:
           path: |
@@ -106,7 +106,7 @@ jobs:
     steps:
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
       # it is not, or the event names none, bin/check says everything.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - id: changed
@@ -115,12 +115,15 @@ jobs:
       # command in the README checks this tree's install.sh, and git holds no symbolic link (`omarchy plugin add`
       # refuses a repository with one).
       - run: |
-          bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh \
+          for script in install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh \
             bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
-            bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh \
-            tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client
+            bin/validate-models bin/verify-bootstrap bin/verify-release tests/check_changed_test.sh \
+            tests/check_links_test.sh tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client; do
+            bash -n "$script"
+          done
           tests/check_changed_test.sh
           tests/install_command_test.sh
+          python3 tests/release_security_test.py
           test -z "$(git ls-files -s | awk '$1 == 120000')"
       - if: steps.changed.outputs.installer != 'skip'
         run: tests/install_test.sh
@@ -138,7 +141,7 @@ jobs:
       - run: pacman -Syu --noconfirm --needed git
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
       # it is not, or the event names none, bin/check says everything.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # The checkout is another user's than the container's root, and git refuses to read one without being told it

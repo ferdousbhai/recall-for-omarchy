@@ -56,10 +56,12 @@ paths plugin bin/check-plugin
 paths installer install.sh
 paths installer tests/install_test.sh
 paths '' tests/install_command_test.sh
+paths '' tests/release_security_test.py
 paths links bin/check-links
 paths links tests/check_links_test.sh
-for path in bin/arch-run bin/build-packages bin/collect-packages bin/release bin/validate-models bin/verify-release \
-  packaging/PKGBUILD packaging/recall-for-omarchy.install README.md LICENSE THIRD_PARTY_NOTICES.md \
+for path in bin/arch-run bin/build-packages bin/collect-packages bin/release bin/validate-models bin/verify-bootstrap \
+  bin/verify-release packaging/PKGBUILD packaging/recall-for-omarchy.install packaging/keys/README.md \
+  packaging/keys/archlinux-release.asc packaging/keys/archlinuxarm-build.asc README.md LICENSE THIRD_PARTY_NOTICES.md \
   docs/shared-inference.md preview.png omarchy/README.md omarchy/benchmark.py omarchy/smoke.py \
   packaging/release-notes.md evals/code.json \
   scripts/testbed/make_code.py .github/FUNDING.yml .agents/skills/faster-ci/SKILL.md \

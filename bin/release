@@ -49,14 +49,14 @@ gh run watch "$run_id" --repo "$gh_repo" --exit-status \
   || { echo "Native CI failed; no release was published. Inspect run $run_id." >&2; exit 1; }
 # Revalidate the completed run, not just its search result or filename.
 run_valid=$(gh run view "$run_id" --repo "$gh_repo" \
-  --json headSha,headBranch,event,status,conclusion \
-  --jq ".headSha == \"$source_commit\" and .headBranch == \"$tag\" and .event == \"workflow_dispatch\" and .status == \"completed\" and .conclusion == \"success\"")
+  --json headSha,headBranch,event,status,conclusion,workflowName \
+  --jq ".headSha == \"$source_commit\" and .headBranch == \"$tag\" and .event == \"workflow_dispatch\" and .status == \"completed\" and .conclusion == \"success\" and .workflowName == \"Native packages\"")
 [[ $run_valid == true ]] || { echo "CI run provenance/status mismatch; not signing." >&2; exit 1; }
 artifacts=$(mktemp -d)
 trap 'rm -rf "$artifacts"' EXIT
 gh run download "$run_id" --repo "$gh_repo" --dir "$artifacts"
 rm -rf dist/release
-bin/collect-packages "$artifacts" "$source_commit" dist/release "$version-$pkgrel"
+bin/collect-packages "$artifacts" "$source_commit" "$tag" dist/release "$version-$pkgrel"
 for package in dist/release/*.pkg.tar.zst; do
   gpg --local-user "$fingerprint" --detach-sign --output "$package.sig" "$package"
   gpg --verify "$package.sig" "$package"

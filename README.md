@@ -10,7 +10,7 @@ Describe a photo, find a document passage, jump to a recording interval, or sear
 
 ```bash
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.4/install.sh &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.8.0/install.sh &&
   echo "ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  $f" | sha256sum -c && bash "$f"'
 ```
 
@@ -94,7 +94,7 @@ bin/check-links FILE...           # what the package build refuses: a library or
 
 `--changed` says first what it runs and what it skips; its rules are a table in `bin/check`, and whatever it cannot place runs everything. CI uses it for a push to main, and runs everything on other branches, on pull requests and each night.
 
-`bin/release <version>` publishes a release: write `packaging/release-notes.md` for it first. It bumps the version, runs `bin/check`, tags, builds both architectures in CI, signs the packages and repository locally, and publishes them with `install.sh`; CI then installs the published release in a fresh Arch root. If `install.sh` changed since the last release, first point the install command above at the new version and the file's new SHA-256 (`sha256sum install.sh`); `tests/install_command_test.sh` holds the command to the file, and `bin/release` refuses a release whose README names an `install.sh` that is not its own.
+`bin/release <version>` publishes a release: write `packaging/release-notes.md` for it first. It bumps the version, runs `bin/check`, tags, builds both architectures in CI inside signature-verified Arch roots, attests each package's GitHub build provenance, verifies those attestations locally before GPG-signing the packages and repository, and publishes them with `install.sh`; CI then installs the published release in a fresh Arch root. If `install.sh` changed since the last release, first point the install command above at the new version and the file's new SHA-256 (`sha256sum install.sh`); `tests/install_command_test.sh` holds the command to the file, and `bin/release` refuses a release whose README names an `install.sh` that is not its own.
 
 ## Credits and license
 

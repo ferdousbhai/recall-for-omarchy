@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Check a downloaded Arch root tarball against its detached signature and the
+# one release key pinned for it in packaging/keys/, before bin/arch-run
+# unpacks it as root. Anything short of a good signature by exactly that key
+# fails: a missing or bad signature, another key, an expired or revoked one.
+#
+#   bin/verify-bootstrap <file> <file.sig> <key.asc> <fingerprint of its primary key>
+#
+# The key is imported into a keyring of its own, made for this check and
+# removed after it: no keyring of the machine is read or changed.
+set -euo pipefail
+file=${1:?usage: bin/verify-bootstrap <file> <file.sig> <key.asc> <fingerprint>} signature=${2:?} key=${3:?} fingerprint=${4:?}
+[[ $fingerprint =~ ^[0-9A-F]{40}$ ]] || { echo 'The pinned fingerprint must be 40 hexadecimal characters, upper case.' >&2; exit 1; }
+refuse() {
+  echo "$file is NOT verified: $1. Nothing was unpacked." >&2
+  echo "If the download is sound, the distribution may have changed who signs its releases: that shows as a good" >&2
+  echo "signature by a key other than $fingerprint, announced on its own site. See packaging/keys/README.md, and" >&2
+  echo "change the pinned key only after checking the new fingerprint against the official sources listed there." >&2
+  exit 1
+}
+for needed in "$file" "$signature" "$key"; do
+  [[ -s $needed ]] || refuse "$needed is missing or empty"
+done
+home=$(mktemp -d)
+cleanup() {
+  gpgconf --homedir "$home" --kill all >/dev/null 2>&1 || true
+  rm -rf "$home"
+}
+trap cleanup EXIT
+chmod 700 "$home"
+gpg --homedir "$home" --batch --quiet --import "$key" 2>/dev/null || refuse "the pinned key $key could not be read"
+# The file holds the pinned key and no other.
+primaries=$(gpg --homedir "$home" --batch --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "pub" { want = 1 } $1 == "fpr" && want { print $10; want = 0 }')
+[[ $primaries == "$fingerprint" ]] || refuse "$key does not hold exactly the key $fingerprint"
+status=$(gpg --homedir "$home" --batch --status-fd 1 --verify "$signature" "$file" 2>/dev/null) || refuse 'its signature does not verify'
+grep -q '^\[GNUPG:\] GOODSIG ' <<< "$status" || refuse 'its signature is not a good one from a usable key'
+# VALIDSIG ends with the primary key's fingerprint.
+grep -q "^\[GNUPG:\] VALIDSIG .* $fingerprint\$" <<< "$status" || refuse "it is not signed by $fingerprint"
+echo "Verified: $(basename "$file") is signed by $fingerprint."

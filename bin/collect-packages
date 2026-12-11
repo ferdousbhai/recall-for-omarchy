@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Validate the package for both architectures before copying it for signing.
-# Usage: bin/collect-packages <artifact-root> <source-commit> <output> [<pkgver-pkgrel>]
+# Validate the package for both architectures — including GitHub build provenance — before copying it for signing.
+# Usage: bin/collect-packages <artifact-root> <source-commit> <tag> <output> [<pkgver-pkgrel>]
 set -euo pipefail
-root=${1:?artifact root required} commit=${2:?source commit required} output=${3:?output required}
+root=${1:?artifact root required} commit=${2:?source commit required} tag=${3:?release tag required} output=${4:?output required}
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid source commit' >&2; exit 1; }
+[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
 source "$(dirname "$0")/../packaging/PKGBUILD"
+gh_repo=${url#https://github.com/}
+[[ $url == https://github.com/*/* && $gh_repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+  || { echo "Invalid repository URL in PKGBUILD: $url" >&2; exit 1; }
 files=()
-version=${4:-}
+version=${5:-}
 shopt -s nullglob
 for architecture in "${arch[@]}"; do
   directory=$root/$pkgname-$architecture
@@ -20,6 +24,16 @@ for architecture in "${arch[@]}"; do
   version=${version:-$actual_version}
   [[ $actual_version == "$version" ]] || { echo "Versions differ: $actual_version, expected $version" >&2; exit 1; }
   [[ $(basename "${found[0]}") == "$pkgname-$version-$architecture.pkg.tar.zst" ]]
+  # What the build says of itself is not enough to sign: GitHub's attestation must bind these exact bytes to
+  # packages.yml run on GitHub-hosted runners for this tag and commit.
+  gh attestation verify "${found[0]}" \
+    --repo "$gh_repo" \
+    --signer-workflow "$gh_repo/.github/workflows/packages.yml" \
+    --signer-digest "$commit" \
+    --source-ref "refs/tags/$tag" \
+    --source-digest "$commit" \
+    --deny-self-hosted-runners >/dev/null \
+    || { echo "$pkgname-$architecture has no attested provenance from packages.yml for $tag at $commit; not signing it." >&2; exit 1; }
   files+=("${found[0]}")
 done
 mkdir -p "$output"

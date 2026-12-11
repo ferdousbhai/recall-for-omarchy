@@ -23,7 +23,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Install from the published repository in a fresh Arch root
@@ -33,5 +33,5 @@ jobs:
           [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git checkout "$RELEASE_TAG" -- install.sh packaging/PKGBUILD Cargo.toml omarchy/skills/recall/SKILL.md
           sudo apt-get update
-          sudo apt-get install -y arch-install-scripts zstd
+          sudo apt-get install -y arch-install-scripts gnupg zstd
           bin/verify-release "$RELEASE_TAG"

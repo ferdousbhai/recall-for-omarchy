@@ -1,13 +1,13 @@
-Recall for Omarchy v0.7.5 stops a file that grew from being embedded whole again, which kept the GPU busy for minutes and made the desktop sluggish.
+Recall for Omarchy v0.8.0 hardens the release pipeline, speeds up search and indexing, and fixes concurrency and reliability bugs.
 
-- A document or code file that changes now sends only its new passages to the model. The chunks it still has keep the vectors they had. Before, the whole file was embedded again, so a chat export or a log that gains a few lines a day cost its whole history each time: a 747-chunk chat with two new messages now sends one chunk to the model, not 747.
-- When nothing in a changed file is new, the model isn't started at all.
-- Indexes are kept as they are: nothing embeds again after this update.
-- The installer is the one v0.7.4 published, so the install command still names that file and its SHA-256:
+- Release supply-chain hardening: every GitHub Action across all workflows is pinned to an immutable commit SHA; `bin/arch-run` verifies Arch Linux x86_64 and Arch Linux ARM bootstrap archives against pinned distribution keys (`packaging/keys/`) before unpacking; `packages.yml` generates GitHub build provenance attestations (`actions/attest-build-provenance`) on cold tag builds, and `bin/collect-packages` verifies each package's attestation (`gh attestation verify` against repo, workflow, tag, commit, and GitHub-hosted runners) before `bin/release` GPG-signs anything.
+- Performance and cleanup: AVX2/NEON SIMD dot products and faster vector search, lower indexing overhead, five removed crate dependencies, updated dependencies (`rusqlite 0.43`, `quick-xml 0.42`, `sha2 0.11`, `base64 0.23`), and concurrency/logic bug fixes across daemon, watcher, shared service, and office/document extraction.
+- Security and desktop polish: `GHOST_SOURCES` output is written strictly to an owner-only mode-0600 regular file without following symlinks, and `recall setup` copies the panel as shipped without rewriting `Color.menu`.
+- Install command (pinned to `v0.8.0`):
 
   ```
   sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-    curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.4/install.sh &&
+    curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.8.0/install.sh &&
     echo "ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  $f" | sha256sum -c && bash "$f"'
   ```
 

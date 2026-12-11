@@ -7,16 +7,24 @@ command -v arch-chroot >/dev/null || { echo 'Install arch-install-scripts first.
 (( $# )) || { echo 'Usage: bin/arch-run <command> [arguments...]' >&2; exit 1; }
 architecture=$(uname -m)
 case "$architecture" in
-  x86_64) url=https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst ;;
-  aarch64) url=https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz ;;
+  x86_64)
+    url=https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst
+    key=packaging/keys/archlinux-release.asc fingerprint=3E80CA1A8B89F69CBA57D98A76A5EF9054449A5C ;;
+  aarch64)
+    url=https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+    key=packaging/keys/archlinuxarm-build.asc fingerprint=68B3537F39A313B3E574D06777193F152BDBE6A6 ;;
   *) echo "Unsupported architecture: $architecture" >&2; exit 1 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 curl --fail --location --retry 3 "$url" -o "$work/root.tar"
+curl --fail --location --retry 3 "$url.sig" -o "$work/root.tar.sig"
+# The root everything is built and verified from: unpacked only when the
+# distribution's release key pinned in packaging/keys/ signed it.
+bin/verify-bootstrap "$work/root.tar" "$work/root.tar.sig" "$key" "$fingerprint"
 mkdir "$work/root"
 tar --extract --file "$work/root.tar" --directory "$work/root" --numeric-owner
-rm "$work/root.tar"
+rm "$work/root.tar" "$work/root.tar.sig"
 root="$work/root"
 [[ $architecture != x86_64 ]] || root+=/root.x86_64
 # Mounts exist only in this namespace and vanish before the root is removed.

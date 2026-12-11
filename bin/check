@@ -72,17 +72,20 @@ tests/add_signed_repo.sha256          installer
 bin/check-links                       links
 tests/check_links_test.sh             links
 
-# Scripts that only releases and package builds run: `bash -n`, which always runs, is all that is checked of them here.
+# Scripts that only releases and package builds run: `bash -n` and tests/release_security_test.py always run on them.
 bin/arch-run                          none
 bin/build-packages                    none
 bin/collect-packages                  none
 bin/release                           none
 bin/validate-models                   none
+bin/verify-bootstrap                  none
 bin/verify-release                    none
 packaging/PKGBUILD                    none
 packaging/recall-for-omarchy.install  none
-# It runs whatever changed, and reads install.sh and the prose below.
+packaging/keys/*                      none
+# These run whatever changed.
 tests/install_command_test.sh         none
+tests/release_security_test.py        none
 # Prose, pictures and what is run by hand: no check but tests/install_command_test.sh, which always runs, reads them.
 # (The package ships README.md, omarchy/README.md, LICENSE and THIRD_PARTY_NOTICES.md as they are.)
 README.md                             none
@@ -207,7 +210,7 @@ else
         $1 !~ /^#/ { for (i = 2; i <= NF; i++) if ($i == group) printf "%s %s", (n++ ? "," : ""), $1 }' <<< "$rules")"
     fi
   done
-  echo "run  always: bash -n on the scripts, tests/check_changed_test.sh, tests/install_command_test.sh, no symbolic links"
+  echo "run  always: bash -n on the scripts, tests/check_changed_test.sh, tests/install_command_test.sh, tests/release_security_test.py, no symbolic links"
 fi
 if (( list )); then
   # For ci.yml: each group as a step output, and the decision in the job's summary, so a job that passed over its
@@ -235,6 +238,8 @@ tests/check_changed_test.sh >"$work/rules" 2>&1 &
 selector=$!
 tests/install_command_test.sh >"$work/install_command" 2>&1 &
 install_command=$!
+python3 tests/release_security_test.py >"$work/release_security" 2>&1 &
+release_security=$!
 if wanted installer; then
   tests/install_test.sh >"$work/installer" 2>&1 &
   installer=$!
@@ -255,10 +260,12 @@ if wanted rust; then
   cargo clippy --locked --all-targets -- -D warnings
 fi
 
-bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh \
+for script in install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh \
   bin/arch-run bin/build-packages bin/check bin/check-links bin/check-plugin bin/collect-packages bin/release \
-  bin/validate-models bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh \
-  tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client
+  bin/validate-models bin/verify-bootstrap bin/verify-release tests/check_changed_test.sh tests/check_links_test.sh \
+  tests/install_command_test.sh tests/install_test.sh tests/plugin/fake-client; do
+  bash -n "$script"
+done
 # A clone of this repository is the plugin folder for `omarchy plugin add`, which refuses a folder with a symbolic
 # link anywhere in it. (bin/check-plugin runs the shell's validator on a clone's files; a link can be added under any
 # path, so this runs whatever changed.)
@@ -267,6 +274,8 @@ links=$(git ls-files -s 2>/dev/null | awk '$1 == 120000 { sub(/^[^\t]*\t/, ""); 
 failed=0
 wait "$install_command" || failed=1
 cat "$work/install_command"
+wait "$release_security" || failed=1
+cat "$work/release_security"
 if [[ -n $links_pid ]]; then
   wait "$links_pid" || failed=1
   cat "$work/links"

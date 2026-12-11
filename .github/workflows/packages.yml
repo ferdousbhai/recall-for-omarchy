@@ -9,12 +9,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
-          bash -n install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh \
-            bin/arch-run bin/build-packages bin/check-links bin/collect-packages bin/release bin/verify-release
+          for script in install.sh packaging/PKGBUILD packaging/recall-for-omarchy.install scripts/build-llama.sh \
+            bin/arch-run bin/build-packages bin/check-links bin/collect-packages bin/release bin/verify-bootstrap \
+            bin/verify-release; do
+            bash -n "$script"
+          done
           tests/install_test.sh
           tests/check_links_test.sh
+          python3 tests/release_security_test.py
   build:
     strategy:
       fail-fast: false
@@ -26,12 +30,19 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    # To attest each package's build provenance, which bin/collect-packages verifies before bin/release signs it.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      # Never for a tag: signed release packages are built cold from the tagged source and Cargo.lock alone.
       - name: Cache Cargo downloads
-        uses: actions/cache@v6
+        if: github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             dist/cargo-${{ matrix.arch }}/registry/index
@@ -43,10 +54,15 @@ jobs:
       - name: Install Arch chroot tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y arch-install-scripts zstd
+          sudo apt-get install -y arch-install-scripts gnupg zstd
       - name: Build and test the package
         run: sudo bin/arch-run bin/build-packages '${{ matrix.arch }}' /output
-      - uses: actions/upload-artifact@v7
+      # Signed by GitHub for this workflow, repository, tag and commit: bin/collect-packages refuses any package without it.
+      - name: Attest package build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ matrix.arch }}/*.pkg.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: recall-for-omarchy-${{ matrix.arch }}
           path: |
