@@ -17,7 +17,7 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰺮"
+    text: "󰍉"
     tooltipText: strings.t("widget.tooltip")
     horizontalMargin: 8
     onPressed: function(mouseButton) {
