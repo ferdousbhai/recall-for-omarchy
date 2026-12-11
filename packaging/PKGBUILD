@@ -57,7 +57,9 @@ build() {
   cd "$srcdir/recall-for-omarchy"
   _env
   scripts/build-llama.sh
-  cargo build --frozen --release
+  # The binaries the tests run are the ones packaged. The tests' dev-dependencies unify features (tempfile turns on
+  # bitflags/std), so `cargo build --release` would make other binaries, which check() then rebuilt over it.
+  cargo test --frozen --release --no-run
 }
 
 check() {
