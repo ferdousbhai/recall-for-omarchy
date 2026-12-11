@@ -1,9 +1,8 @@
-Recall for Omarchy v0.8.0 hardens the release pipeline, speeds up search and indexing, and fixes concurrency and reliability bugs.
+Recall for Omarchy v0.8.1 gives the bar widget its own icon.
 
-- Release supply-chain hardening: every GitHub Action across all workflows is pinned to an immutable commit SHA; `bin/arch-run` verifies Arch Linux x86_64 and Arch Linux ARM bootstrap archives against pinned distribution keys (`packaging/keys/`) before unpacking; `packages.yml` generates GitHub build provenance attestations (`actions/attest-build-provenance`) on cold tag builds, and `bin/collect-packages` verifies each package's attestation (`gh attestation verify` against repo, workflow, tag, commit, and GitHub-hosted runners) before `bin/release` GPG-signs anything.
-- Performance and cleanup: AVX2/NEON SIMD dot products and faster vector search, lower indexing overhead, five removed crate dependencies, updated dependencies (`rusqlite 0.43`, `quick-xml 0.42`, `sha2 0.11`, `base64 0.23`), and concurrency/logic bug fixes across daemon, watcher, shared service, and office/document extraction.
-- Security and desktop polish: `GHOST_SOURCES` output is written strictly to an owner-only mode-0600 regular file without following symlinks, and `recall setup` copies the panel as shipped without rewriting `Color.menu`.
-- Install command (pinned to `v0.8.0`):
+- The bar shows a page of text under a lens, after Recall's app icon, in place of the plain magnifier that read as any search button.
+- The upgrade puts the new widget in your Omarchy plugins; the bar shows it after `omarchy restart shell` or your next login.
+- Install command (`install.sh` is unchanged, so it stays pinned to `v0.8.0`):
 
   ```
   sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
