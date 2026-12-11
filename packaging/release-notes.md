@@ -1,7 +1,7 @@
-Recall for Omarchy v0.8.1 gives the bar widget its own icon.
+Recall for Omarchy v0.8.2 brings back the magnifier on the bar.
 
-- The bar shows a page of text under a lens, after Recall's app icon, in place of the plain magnifier that read as any search button.
-- The upgrade puts the new widget in your Omarchy plugins; the bar shows it after `omarchy restart shell` or your next login.
+- v0.8.1's page under a lens looked the same as Lastbook's book under a lens beside it; the plain magnifier is distinct from both.
+- The upgrade puts the widget in your Omarchy plugins; the bar shows it after `omarchy restart shell` or your next login.
 - Install command (`install.sh` is unchanged, so it stays pinned to `v0.8.0`):
 
   ```
