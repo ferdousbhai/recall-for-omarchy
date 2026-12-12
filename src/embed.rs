@@ -163,6 +163,11 @@ impl EmbeddingWorker {
         Ok(worker)
     }
 
+    /// True while the worker child process is still running.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     fn send(&mut self, op: &str, inputs: &[String], budget: Option<u32>) -> Result<Vec<Embedding>, WorkerError> {
         let id = self.next_id;
         self.next_id += 1;

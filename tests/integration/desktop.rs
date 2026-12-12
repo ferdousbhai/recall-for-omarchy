@@ -1031,3 +1031,135 @@ fn the_client_reuses_its_connection_coalesces_stale_searches_and_reconnects() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn prewarm_starts_the_shared_text_worker_without_blocking() {
+    let mut f = Fixture::new();
+    let folder = f.dir.path().join("files");
+    fs::create_dir(&folder).unwrap();
+    let models = f.dir.path().join("models");
+    fs::create_dir(&models).unwrap();
+    for model in recall::model_files::ALL {
+        fs::write(models.join(model.name), b"stub").unwrap();
+    }
+
+    let bundle = f.dir.path().join("bundle");
+    fs::create_dir(&bundle).unwrap();
+    let binary = bundle.join("recall");
+    fs::copy(CLI, &binary).unwrap();
+    let worker_log = f.dir.path().join("worker.log");
+    let worker_gate = f.dir.path().join("worker.gate");
+    let shim = bundle.join("recall-engine");
+    let real_engine = env!("CARGO_BIN_EXE_recall-engine");
+    let info_json = serde_json::to_string(&recall::llama::model_info()).unwrap();
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import base64, json, os, struct, sys, time
+
+if len(sys.argv) < 2 or sys.argv[1] != "worker":
+    os.execv({real_engine:?}, [{real_engine:?}] + sys.argv[1:])
+
+with open(os.environ["RECALL_TEST_WORKER_LOG"], "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\n")
+
+gate = os.environ["RECALL_TEST_WORKER_GATE"]
+deadline = time.monotonic() + 5.0
+while not os.path.exists(gate) and time.monotonic() < deadline:
+    time.sleep(0.01)
+
+info = json.loads({info_json:?})
+info["text_only"] = "--text-only" in sys.argv[2:]
+print(json.dumps({{"ready": True, "info": info}}), flush=True)
+
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req.get("op")
+    req_id = req.get("id")
+    if op == "quit":
+        print(json.dumps({{"id": req_id, "ok": True}}), flush=True)
+        break
+    inputs = req.get("inputs", [])
+    vec = struct.pack("<768f", 1.0, *([0.0] * 767)) * len(inputs)
+    print(json.dumps({{
+        "id": req_id,
+        "ok": True,
+        "dim": 768,
+        "count": len(inputs),
+        "vectors": base64.b64encode(vec).decode("ascii"),
+        "errors": [None] * len(inputs),
+    }}), flush=True)
+"#
+    );
+    fs::write(&shim, script).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let environment = f.command();
+    let mut daemon = Command::new(&binary);
+    daemon
+        .envs(environment.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .env("RECALL_TEST_WORKER_LOG", &worker_log)
+        .env("RECALL_TEST_WORKER_GATE", &worker_gate)
+        .arg("daemon")
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(f.dir.path().join("daemon.log")).unwrap());
+    f.daemon = Some(spawn_copied(&mut daemon));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f.dir.path().join("recall-for-omarchy.sock").exists() {
+        assert!(Instant::now() < deadline, "{}", f.daemon_log());
+        assert!(f.daemon.as_mut().unwrap().try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    while f.rpc(json!({"op":"status"}))["download"] == "needed" {
+        assert!(Instant::now() < deadline, "models never prepared: {}", f.daemon_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let launches = || -> Vec<String> {
+        fs::read_to_string(&worker_log)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    };
+
+    // Without configured folders, prewarm is a no-op and starts no worker.
+    assert_eq!(f.rpc(json!({"op":"prewarm"}))["ok"], true);
+    assert!(launches().is_empty(), "prewarm with no roots started a worker: {:?}", launches());
+
+    // Configure an empty folder and wait for the daemon to apply it.
+    assert_eq!(f.rpc(json!({"op":"configure","config":{"roots":[folder]}}))["ok"], true);
+    while f.rpc(json!({"op":"config"}))["config"]["roots"].as_array().unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(launches().is_empty(), "configuring an empty folder should stay lazy: {:?}", launches());
+
+    // Prewarm returns before the gated worker finishes starting, and warms text-only in the background.
+    assert_eq!(f.rpc(json!({"op":"prewarm"}))["ok"], true);
+    assert!(!worker_gate.exists());
+    while launches().is_empty() {
+        assert!(Instant::now() < deadline, "prewarm never started the shared worker: {}", f.daemon_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(launches(), vec!["worker --text-only"]);
+    fs::write(&worker_gate, b"go").unwrap();
+
+    // Subsequent text embedding and repeated prewarm reuse the warm text-only worker.
+    let embed = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["hello"]}));
+    assert!(embed.get("error").is_none(), "{embed}");
+    assert_eq!(embed["embeddings"][0]["vector"].as_array().unwrap().len(), 768);
+    assert_eq!(f.rpc(json!({"op":"prewarm"}))["ok"], true);
+    let embed2 = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["again"]}));
+    assert!(embed2.get("error").is_none(), "{embed2}");
+    assert_eq!(launches(), vec!["worker --text-only"]);
+
+    // Media request upgrades to the full worker; a follow-up prewarm must not downgrade or restart it.
+    let media = f.rpc(json!({"api":1,"op":"embed","kind":"image","inputs":["/tmp/stub.png"]}));
+    assert!(media.get("error").is_none(), "{media}");
+    assert_eq!(launches(), vec!["worker --text-only", "worker"]);
+
+    assert_eq!(f.rpc(json!({"op":"prewarm"}))["ok"], true);
+    let embed3 = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["still full"]}));
+    assert!(embed3.get("error").is_none(), "{embed3}");
+    assert_eq!(launches(), vec!["worker --text-only", "worker"]);
+}

@@ -1,6 +1,6 @@
 # Optional shared inference API
 
-Recall owns one lazy inference worker shared by file/code indexing and external local apps. Text queries load only the text model; media requests upgrade the worker. Idle workers unload after `encoder_idle_seconds`.
+Recall owns one lazy inference worker shared by file/code indexing and external local apps. Text queries and panel `prewarm` load only the text model; media requests upgrade the worker. Idle workers unload after `encoder_idle_seconds`.
 
 ## Model files
 

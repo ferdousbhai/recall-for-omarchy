@@ -6,16 +6,23 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
-type Message = (Value, Value, mpsc::Sender<Result<Value>>);
+enum Message {
+    Request(Value, Value, mpsc::Sender<Result<Value>>),
+    Prewarm(Value),
+}
 pub struct Service {
     tx: mpsc::SyncSender<Message>,
+    prewarm_queued: Arc<AtomicBool>,
 }
 impl Service {
     pub fn start() -> Self {
         let (tx, rx) = mpsc::sync_channel::<Message>(32);
+        let prewarm_queued = Arc::new(AtomicBool::new(false));
+        let queued = Arc::clone(&prewarm_queued);
         thread::spawn(move || {
             let mut owner = Owner {
                 worker: None,
@@ -27,7 +34,7 @@ impl Service {
             let mut idle = 120;
             loop {
                 match rx.recv_timeout(Duration::from_secs(idle)) {
-                    Ok((request, config, reply)) => {
+                    Ok(Message::Request(request, config, reply)) => {
                         idle = config["encoder_idle_seconds"].as_u64().unwrap_or(120);
                         let result = owner.handle(&request, &config);
                         if result.is_err() {
@@ -35,20 +42,39 @@ impl Service {
                         }
                         let _ = reply.send(result);
                     }
+                    Ok(Message::Prewarm(config)) => {
+                        queued.store(false, Ordering::Release);
+                        idle = config["encoder_idle_seconds"].as_u64().unwrap_or(120);
+                        if let Err(error) = owner.worker(&config, false) {
+                            owner.worker = None;
+                            if !error.to_string().starts_with("Recall models are not ready") {
+                                eprintln!("Shared inference prewarm: {error}");
+                            }
+                        }
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => owner.worker = None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         });
-        Self { tx }
+        Self { tx, prewarm_queued }
     }
     pub fn request(&self, request: &Value, config: Value) -> Result<Value> {
         let (tx, rx) = mpsc::channel();
         self.tx
-            .try_send((request.clone(), config, tx))
+            .try_send(Message::Request(request.clone(), config, tx))
             .context("Shared inference queue is busy")?;
         rx.recv_timeout(Duration::from_secs(115))
             .context("Shared inference timed out")?
+    }
+    /// Warm the text-only worker in the background without blocking the caller. At most one prewarm is queued at a time.
+    pub fn prewarm(&self, config: Value) {
+        if self.prewarm_queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.tx.try_send(Message::Prewarm(config)).is_err() {
+            self.prewarm_queued.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -69,7 +95,10 @@ impl Owner {
         {
             bail!("Recall models are not ready; keyword search remains available");
         }
-        if self.models != models || (media && !self.media) {
+        if self.models != models
+            || (media && !self.media)
+            || self.worker.as_mut().is_some_and(|w| !w.is_alive())
+        {
             self.worker = None;
         }
         if self.worker.is_none() {

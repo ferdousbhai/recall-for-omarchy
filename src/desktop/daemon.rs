@@ -452,6 +452,9 @@ impl State {
                 {
                     return Ok(json!({"ok":true}));
                 }
+                if self.models_prepared.load(Ordering::Acquire) {
+                    self.shared.prewarm((*config).clone());
+                }
                 self.engine_request(value)
             }
             "release" => self.engine_request(value),
