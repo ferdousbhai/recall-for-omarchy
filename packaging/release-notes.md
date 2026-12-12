@@ -1,7 +1,8 @@
-Recall for Omarchy v0.8.2 brings back the magnifier on the bar.
+Recall for Omarchy v0.8.3 speeds up search, indexing, daemon IPC, and the QML panel.
 
-- v0.8.1's page under a lens looked the same as Lastbook's book under a lens beside it; the plain magnifier is distinct from both.
-- The upgrade puts the widget in your Omarchy plugins; the bar shows it after `omarchy restart shell` or your next login.
+- Faster search and indexing: optimized hybrid FTS5 and SIMD vector search, code/text/document/Office extraction, directory crawling, file watching, and daemon IPC.
+- Faster Omarchy panel: reduced redundant QML work across the search panel, icon, and settings form.
+- Packaging and docs: `PKGBUILD` now compiles the release test target once so `check()` does not rebuild over `build()`; README, runtime docs, and embedded agent skill are tightened.
 - Install command (`install.sh` is unchanged, so it stays pinned to `v0.8.0`):
 
   ```
