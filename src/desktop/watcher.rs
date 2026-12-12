@@ -2,9 +2,10 @@
 //! `poll` over the descriptors here until an event or the nearest deadline; nothing in this file wakes on a timer of
 //! its own.
 use super::{folders, Value};
-use std::collections::HashSet;
-use std::ffi::CString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 /// A burst of changes becomes one sync once the folder has been quiet for this long.
@@ -31,9 +32,17 @@ const NOISE: &[&str] = &[
     "Vendor",
     "third_party",
 ];
+struct WatchEntry {
+    path: PathBuf,
+    code: bool,
+    excluded_idx: usize,
+    is_root: bool,
+}
 pub(super) struct Watcher {
     fd: Option<OwnedFd>,
     watched: HashSet<(std::path::PathBuf, bool)>,
+    by_wd: HashMap<i32, WatchEntry>,
+    excluded_sets: Vec<Vec<String>>,
     changed: Option<Instant>,
     first: Option<Instant>,
     recovery: Instant,
@@ -48,6 +57,8 @@ impl Watcher {
                 Some(unsafe { OwnedFd::from_raw_fd(fd) })
             },
             watched: HashSet::new(),
+            by_wd: HashMap::new(),
+            excluded_sets: Vec::new(),
             changed: None,
             first: None,
             recovery: Instant::now(),
@@ -74,18 +85,19 @@ impl Watcher {
                     .cloned()
                     .collect();
                 excluded.extend(internal.iter().cloned());
-                self.add(Path::new(&root), &excluded, code);
+                let excluded_idx = self.excluded_sets.len();
+                self.excluded_sets.push(excluded);
+                self.add(Path::new(&root), excluded_idx, code, true);
             }
         }
     }
-    fn add(&mut self, path: &Path, excluded: &[String], code: bool) {
+    fn add(&mut self, path: &Path, excluded_idx: usize, code: bool, is_root: bool) {
         if self.watched.contains(&(path.to_path_buf(), code))
-            || excluded.iter().any(|p| path.starts_with(p))
+            || self.excluded_sets[excluded_idx].iter().any(|p| path.starts_with(p))
         {
             return;
         }
         let Some(fd) = &self.fd else { return };
-        use std::os::unix::ffi::OsStrExt;
         let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
             return;
         };
@@ -98,10 +110,20 @@ impl Watcher {
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF
             | libc::IN_ONLYDIR;
-        if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), name.as_ptr(), mask) } < 0 {
+        let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), name.as_ptr(), mask) };
+        if wd < 0 {
             return;
         }
         self.watched.insert((path.to_path_buf(), code));
+        self.by_wd.insert(
+            wd,
+            WatchEntry {
+                path: path.to_path_buf(),
+                code,
+                excluded_idx,
+                is_root,
+            },
+        );
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -111,7 +133,7 @@ impl Watcher {
                     && !name.ends_with(".noindex")
                     && entry.file_type().is_ok_and(|t| t.is_dir())
                 {
-                    self.add(&entry.path(), excluded, code);
+                    self.add(&entry.path(), excluded_idx, code, false);
                 }
             }
         }
@@ -136,6 +158,8 @@ impl Watcher {
         let mut buffer = [0u8; 65536];
         let mut activity = false;
         let mut rebuild = false;
+        let mut new_dirs: Vec<(i32, OsString)> = Vec::new();
+        let mut removed_wds: Vec<i32> = Vec::new();
         if let Some(fd) = &self.fd {
             loop {
                 let size =
@@ -145,6 +169,7 @@ impl Watcher {
                 }
                 let mut offset = 0;
                 while offset + 16 <= size as usize {
+                    let wd = i32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());
                     let mask =
                         u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().unwrap());
                     let len =
@@ -153,23 +178,40 @@ impl Watcher {
                     if offset + 16 + len > size as usize {
                         break;
                     }
-                    let name = &buffer[offset + 16..offset + 16 + len];
-                    if name.first() != Some(&b'.') {
+                    let raw = &buffer[offset + 16..offset + 16 + len];
+                    let event_name = raw.split(|&b| b == 0).next().unwrap_or(&[]);
+                    let hidden = event_name.first() == Some(&b'.');
+                    if !hidden {
                         activity = true;
                     }
-                    rebuild |= mask
-                        & (libc::IN_Q_OVERFLOW
-                            | libc::IN_IGNORED
-                            | libc::IN_DELETE_SELF
-                            | libc::IN_MOVE_SELF)
-                        != 0
-                        || mask & libc::IN_ISDIR != 0;
+                    if mask & (libc::IN_Q_OVERFLOW | libc::IN_MOVE_SELF) != 0 {
+                        rebuild = true;
+                    } else if mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF) != 0 {
+                        removed_wds.push(wd);
+                    } else if mask & libc::IN_ISDIR != 0 && !hidden {
+                        if mask & libc::IN_MOVED_FROM != 0 {
+                            rebuild = true;
+                        } else if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 && !event_name.is_empty() {
+                            new_dirs.push((wd, OsStr::from_bytes(event_name).to_os_string()));
+                        }
+                    }
                     offset += 16 + len;
                 }
             }
         }
+        if !rebuild {
+            for wd in removed_wds {
+                if let Some(entry) = self.by_wd.remove(&wd) {
+                    self.watched.remove(&(entry.path, entry.code));
+                    if entry.is_root {
+                        rebuild = true;
+                        break;
+                    }
+                }
+            }
+        }
         if rebuild {
-            // Rebuild after directory topology changes; event bursts still produce one sync.
+            // Rebuild after overflow or root/move topology changes; event bursts still produce one sync.
             let first = self.first;
             let changed = self.changed;
             let recovery = self.recovery;
@@ -177,6 +219,18 @@ impl Watcher {
             self.first = first;
             self.changed = changed;
             self.recovery = recovery;
+        } else {
+            for (parent_wd, child_name) in new_dirs {
+                let text = child_name.to_string_lossy();
+                if NOISE.contains(&text.as_ref()) || text.ends_with(".noindex") {
+                    continue;
+                }
+                if let Some(parent) = self.by_wd.get(&parent_wd) {
+                    let child_path = parent.path.join(&child_name);
+                    let (excluded_idx, code) = (parent.excluded_idx, parent.code);
+                    self.add(&child_path, excluded_idx, code, false);
+                }
+            }
         }
         if activity {
             let now = Instant::now();
@@ -355,6 +409,36 @@ mod tests {
         let nested_watcher = Watcher::new(&nested_cfg);
         assert!(nested_watcher.watched.contains(&(chosen, false)));
         assert!(!nested_watcher.watched.contains(&(excluded, false)));
+    }
+    #[test]
+    fn incremental_dir_events_avoid_full_rebuild_and_skip_hidden_dirs() {
+        let directory = tempfile::tempdir().unwrap();
+        let keep = directory.path().join("keep");
+        std::fs::create_dir(&keep).unwrap();
+        let config = serde_json::json!({"roots":[directory.path()],"code_roots":[],"excluded_folders":[],"code_excluded":[]});
+        let mut watcher = Watcher::new(&config);
+        let original_fd = watcher.fd();
+        // Hidden subdirectory creation must neither add a watch nor rebuild the inotify descriptor.
+        let hidden = directory.path().join(".git");
+        std::fs::create_dir(&hidden).unwrap();
+        assert!(readable(watcher.fd()));
+        assert!(!watcher.tick(&config));
+        assert_eq!(watcher.fd(), original_fd);
+        assert!(!watcher.watched.contains(&(hidden, false)));
+        // Visible subdirectory creation adds a watch incrementally on the same descriptor.
+        let added = directory.path().join("added");
+        std::fs::create_dir(&added).unwrap();
+        assert!(readable(watcher.fd()));
+        assert!(!watcher.tick(&config));
+        assert_eq!(watcher.fd(), original_fd);
+        assert!(watcher.watched.contains(&(added.clone(), false)));
+        // Deleting a non-root child removes its watch without rebuilding the descriptor.
+        std::fs::remove_dir(&added).unwrap();
+        assert!(readable(watcher.fd()));
+        assert!(!watcher.tick(&config));
+        assert_eq!(watcher.fd(), original_fd);
+        assert!(!watcher.watched.contains(&(added, false)));
+        assert!(watcher.watched.contains(&(keep, false)));
     }
     #[test]
     fn a_replaced_settings_file_is_noticed_and_its_neighbours_are_not() {

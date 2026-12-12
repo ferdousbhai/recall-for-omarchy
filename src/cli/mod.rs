@@ -175,8 +175,10 @@ pub fn embedder_source() -> Option<String> {
 /// One JSON object per line on stdout, flushed at once (the app reads it from a pipe). The app may be gone by now: a
 /// closed pipe is ignored.
 pub fn emit(fields: Value) {
+    let Ok(mut bytes) = serde_json::to_vec(&fields) else { return };
+    bytes.push(b'\n');
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{fields}");
+    let _ = out.write_all(&bytes);
     let _ = out.flush();
 }
 

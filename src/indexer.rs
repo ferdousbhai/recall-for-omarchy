@@ -201,13 +201,16 @@ impl Indexer {
         let root_paths: Vec<String> =
             roots.iter().map(|root| crate::paths::standardize(root).to_string_lossy().into_owned()).collect();
         let existing = self.store.files_under(&root_paths)?;
-        let mut by_path: HashMap<&str, &FileRecord> = HashMap::new();
-        let mut by_inode: HashMap<(u64, u64), &FileRecord> = HashMap::new();
+        let mut by_path: HashMap<&str, &FileRecord> = HashMap::with_capacity(existing.len());
+        let mut by_inode: HashMap<(u64, u64), &FileRecord> = HashMap::with_capacity(existing.len());
         for file in &existing {
             by_path.insert(&file.path, file);
             by_inode.insert((file.device, file.inode), file);
         }
-        let seen: HashSet<&str> = crawl.candidates.iter().map(|file| file.path.as_str()).collect();
+        let mut seen: HashSet<&str> = HashSet::with_capacity(crawl.candidates.len());
+        for file in &crawl.candidates {
+            seen.insert(file.path.as_str());
+        }
         let mut moved_from: HashSet<String> = HashSet::new();
         let mut summary = SyncSummary::default();
         let store = &self.store;
@@ -659,6 +662,14 @@ impl Indexer {
             return Ok(Vec::new());
         }
         let kept = self.store.kept(file.id)?;
+        if kept.is_empty() {
+            let inputs: Vec<String> = texts.iter().map(|text| prompts::document(Some(title), text)).collect();
+            let embedded = self.full_worker()?.embed_texts(&inputs)?;
+            if embedded.len() != inputs.len() {
+                return Err(WorkerError::Failed(format!("{} vectors for {} texts", embedded.len(), inputs.len())).into());
+            }
+            return Ok(embedded);
+        }
         let mut vectors: Vec<Option<Vec<f32>>> =
             texts.iter().map(|text| kept.get(&store::digest(text)).cloned()).collect();
         let new: Vec<usize> = (0..texts.len()).filter(|index| vectors[*index].is_none()).collect();

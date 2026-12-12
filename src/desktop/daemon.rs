@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
@@ -18,7 +19,7 @@ struct Rpc {
 }
 impl Rpc {
     fn send(&mut self, value: &Value) -> Result<Value> {
-        writeln!(self.input, "{value}")?;
+        write_json_line(&mut self.input, value)?;
         self.input.flush()?;
         if self.output.buffer().is_empty() {
             let deadline = Instant::now() + Duration::from_secs(110);
@@ -64,12 +65,45 @@ impl Drop for Helper {
 }
 type RpcMessage = (Value, mpsc::Sender<Result<Value>>);
 
+/// Bounded request queue for the persistent `serve` owner thread, skipping superseded searches while queued.
+struct RpcQueue {
+    queue: Mutex<VecDeque<RpcMessage>>,
+    cond: Condvar,
+}
+impl RpcQueue {
+    const CAP: usize = 32;
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::with_capacity(Self::CAP)),
+            cond: Condvar::new(),
+        }
+    }
+    fn try_push(&self, msg: RpcMessage) -> Result<()> {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.len() >= Self::CAP {
+            bail!("Search coordinator queue is full");
+        }
+        queue.push_back(msg);
+        self.cond.notify_one();
+        Ok(())
+    }
+    fn pop(&self) -> (RpcMessage, bool) {
+        let mut queue = self.queue.lock().unwrap();
+        while queue.is_empty() {
+            queue = self.cond.wait(queue).unwrap();
+        }
+        let msg = queue.pop_front().unwrap();
+        let overtaken = search_overtaken(&msg.0, queue.iter().map(|(req, _)| req));
+        (msg, overtaken)
+    }
+}
+
 struct State {
-    rpc_tx: mpsc::SyncSender<RpcMessage>,
+    rpc_queue: Arc<RpcQueue>,
     shared: super::shared::Service,
     model_requests: AtomicUsize,
     models_prepared: AtomicBool,
-    config: Mutex<Value>,
+    config: Mutex<Arc<Value>>,
     status: Mutex<Value>,
     rpc: Mutex<Option<Rpc>>,
     helper: Mutex<Option<Helper>>,
@@ -170,16 +204,19 @@ impl State {
         let (mut woken, _) = wake.wait_timeout_while(lock.lock().unwrap(), timeout, |woken| !*woken).unwrap();
         *woken = false;
     }
+    fn config_snapshot(&self) -> Arc<Value> {
+        Arc::clone(&self.config.lock().unwrap())
+    }
     fn engine_request(&self, value: &Value) -> Result<Value> {
         let (tx, rx) = mpsc::channel();
-        self.rpc_tx
-            .try_send((value.clone(), tx))
+        self.rpc_queue
+            .try_push((value.clone(), tx))
             .context("Search coordinator stopped")?;
         rx.recv_timeout(Duration::from_secs(115))
             .context("Search request timed out")?
     }
     fn engine_request_inner(&self, value: &Value) -> Result<Value> {
-        let config = self.config.lock().unwrap().clone();
+        let config = self.config_snapshot();
         let mut rpc = self.rpc.lock().unwrap();
         if rpc
             .as_mut()
@@ -223,7 +260,7 @@ impl State {
                 json!({"api":1,"operations":["embed","records.search","records.forget"],"source":recall::llama::model_info().vector_source(),"model_repository":model_files::REPOSITORY,"model_revision":model_files::REVISION,"models_directory":self.config.lock().unwrap()["models_directory"],"batch_size":32}),
             ),
             "embed" | "records.search" | "records.forget" => {
-                let config = self.config.lock().unwrap().clone();
+                let config = (*self.config_snapshot()).clone();
                 let result = self.shared.request(value, config);
                 if result
                     .as_ref()
@@ -247,7 +284,7 @@ impl State {
                 // the model folder on a timer otherwise.
                 self.wake_models();
                 let mut s = self.status.lock().unwrap().clone();
-                let config = self.config.lock().unwrap();
+                let config = self.config_snapshot();
                 s["roots"] = config["roots"].clone();
                 s["code_roots"] = config["code_roots"].clone();
                 s["paused"] = self.paused.load(Ordering::Acquire).into();
@@ -271,12 +308,12 @@ impl State {
                 }
                 Ok(s)
             }
-            "config" => Ok(json!({"config":self.config.lock().unwrap().clone()})),
+            "config" => Ok(json!({"config": (*self.config_snapshot()).clone()})),
             "configure" => {
                 let updates = value["config"]
                     .as_object()
                     .context("Missing configuration")?;
-                let mut config = self.config.lock().unwrap().clone();
+                let mut config = (*self.config_snapshot()).clone();
                 for (k, v) in updates {
                     if !defaults().as_object().unwrap().contains_key(k) {
                         bail!("Unknown setting: {k}");
@@ -331,18 +368,19 @@ impl State {
                         bail!("Invalid kinds or code/kind combination");
                     }
                 }
-                let config = self.config.lock().unwrap().clone();
+                let config = self.config_snapshot();
                 if folders(&config, if code { "code_roots" } else { "roots" }).is_empty() {
                     return Ok(json!({"hits":[],"strong":0,"meaning":false,"code":code}));
                 }
                 let mut reply = self.engine_request(value)?;
                 let code = reply["code"].as_bool().unwrap_or(false);
-                let config = self.config.lock().unwrap().clone();
+                let config = self.config_snapshot();
                 if let Some(hits) = reply["hits"].as_array_mut() {
+                    let scope = Scope::new(&config, code);
                     hits.retain(|hit| {
                         hit["path"]
                             .as_str()
-                            .is_some_and(|path| in_scope(Path::new(path), &config, code))
+                            .is_some_and(|path| scope.contains(Path::new(path)))
                     });
                     let strong = match hits.first().and_then(|hit| hit["score"].as_f64()) {
                         Some(top) if top > 0.0 => hits
@@ -389,12 +427,12 @@ impl State {
                     bail!("Segment must be positive");
                 }
                 let code = value["code"].as_bool().unwrap_or(false);
-                let config = self.config.lock().unwrap().clone();
+                let config = self.config_snapshot();
                 if folders(&config, if code { "code_roots" } else { "roots" }).is_empty() {
                     return Ok(json!({"text":null}));
                 }
                 let mut reply = self.engine_request(value)?;
-                let config = self.config.lock().unwrap().clone();
+                let config = self.config_snapshot();
                 if !reply["path"]
                     .as_str()
                     .is_some_and(|path| in_scope(Path::new(path), &config, code))
@@ -409,17 +447,16 @@ impl State {
                 Ok(reply)
             }
             "prewarm" => {
-                let config = self.config.lock().unwrap();
+                let config = self.config_snapshot();
                 if folders(&config, "roots").is_empty() && folders(&config, "code_roots").is_empty()
                 {
                     return Ok(json!({"ok":true}));
                 }
-                drop(config);
                 self.engine_request(value)
             }
             "release" => self.engine_request(value),
             "open" | "reveal" => {
-                open_hit(&value["hit"], &self.config.lock().unwrap(), op == "reveal")?;
+                open_hit(&value["hit"], &self.config_snapshot(), op == "reveal")?;
                 Ok(json!({"ok":true}))
             }
             "settings" => {
@@ -436,7 +473,7 @@ impl State {
         if !self.models_prepared.load(Ordering::Acquire) {
             return Ok(true);
         }
-        let config = self.config.lock().unwrap().clone();
+        let config = self.config_snapshot();
         if self.paused.load(Ordering::Acquire)
             || (folders(&config, "roots").is_empty() && folders(&config, "code_roots").is_empty())
         {
@@ -685,7 +722,7 @@ fn maintain_models(state: Arc<State>, offline: bool) {
     thread::spawn(move || {
         let mut prepared = None;
         loop {
-            let config = state.config.lock().unwrap().clone();
+            let config = state.config_snapshot();
             let saved = config["models_directory"].as_str().unwrap();
             let folder = model_files::resolve_setting(saved);
             if prepared.as_ref() != Some(&folder) {
@@ -789,13 +826,13 @@ pub(super) fn run() -> Result<i32> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     let config = load_config()?;
     fs::create_dir_all(config["index_directory"].as_str().unwrap())?;
-    let (rpc_tx, rpc_rx) = mpsc::sync_channel::<RpcMessage>(32);
+    let rpc_queue = Arc::new(RpcQueue::new());
     let state = Arc::new(State {
-        rpc_tx,
+        rpc_queue: Arc::clone(&rpc_queue),
         shared: super::shared::Service::start(),
         model_requests: AtomicUsize::new(0),
         models_prepared: AtomicBool::new(false),
-        config: Mutex::new(config.clone()),
+        config: Mutex::new(Arc::new(config.clone())),
         status: Mutex::new(
             json!({"line":"Starting…","download":"needed","paused":false,"files":0,"searchable":0,"pending":0,"code_files":0,"code_pending":0}),
         ),
@@ -813,7 +850,12 @@ pub(super) fn run() -> Result<i32> {
     thread::spawn(move || {
         // This thread outlives individual socket connections. Linux PDEATHSIG is tied to
         // the spawning thread, so short-lived request threads must never launch workers.
-        for (request, reply) in rpc_rx {
+        loop {
+            let ((request, reply), overtaken) = rpc_queue.pop();
+            if overtaken {
+                let _ = reply.send(Ok(json!({"skipped": true})));
+                continue;
+            }
             let _ = reply.send(owner.engine_request_inner(&request));
         }
     });
@@ -857,7 +899,7 @@ pub(super) fn run() -> Result<i32> {
                         // The battery setting is half of the power policy.
                         power_due |= new["index_on_battery"] != config["index_on_battery"];
                         config = new;
-                        *background.config.lock().unwrap() = config.clone();
+                        *background.config.lock().unwrap() = Arc::new(config.clone());
                         let _ = fs::create_dir_all(config["index_directory"].as_str().unwrap());
                         watcher = watcher::Watcher::new(&config);
                         background.sync.store(true, Ordering::Release);
@@ -934,7 +976,7 @@ pub(super) fn run() -> Result<i32> {
                     reply["api"] = json!(1);
                 }
                 reply["id"] = value.get("id").cloned().unwrap_or(Value::Null);
-                if writeln!(reader.get_mut(), "{reply}").is_err() {
+                if write_json_line(reader.get_mut(), &reply).is_err() {
                     break;
                 }
             }

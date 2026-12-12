@@ -162,22 +162,27 @@ Rectangle {
     return ""
   }
   readonly property bool hasQuery: query.text.trim().length > 0
+  readonly property bool narrow: card.width < Style.space(640)
   // Every shortcut the panel answers, shown in the footer so none has to be remembered. Keys stay as printed on
-  // the keyboard; only what they do is translated.
+  // the keyboard; only what they do is translated. The pause chip reads `backend.paused` directly in the delegate so
+  // toggling pause updates one label without rebuilding the Repeater.
   readonly property var hints: card.showSettings ? [
-    {keys: "Tab", label: strings.t("hint.nextField")},
-    {keys: "Ctrl S", label: strings.t("hint.save")},
-    {keys: "Ctrl P", label: card.backend.paused ? strings.t("hint.resume") : strings.t("hint.pause")},
-    {keys: "Ctrl ,", label: strings.t("hint.search")},
-    {keys: "Esc", label: strings.t("hint.close")}
+    {keys: "Tab", label: strings.t("hint.nextField"), pause: false},
+    {keys: "Ctrl S", label: strings.t("hint.save"), pause: false},
+    {keys: "Ctrl P", label: "", pause: true},
+    {keys: "Ctrl ,", label: strings.t("hint.search"), pause: false},
+    {keys: "Esc", label: strings.t("hint.close"), pause: false}
   ] : [
-    {keys: "↑ ↓", label: strings.t("hint.select")},
-    {keys: "↵", label: strings.t("hint.open")},
-    {keys: "Ctrl ↵", label: strings.t("hint.reveal")},
-    {keys: "Ctrl P", label: card.backend.paused ? strings.t("hint.resume") : strings.t("hint.pause")},
-    {keys: "Ctrl ,", label: strings.t("hint.settings")},
-    {keys: "Esc", label: strings.t("hint.close")}
+    {keys: "↑ ↓", label: strings.t("hint.select"), pause: false},
+    {keys: "↵", label: strings.t("hint.open"), pause: false},
+    {keys: "Ctrl ↵", label: strings.t("hint.reveal"), pause: false},
+    {keys: "Ctrl P", label: "", pause: true},
+    {keys: "Ctrl ,", label: strings.t("hint.settings"), pause: false},
+    {keys: "Esc", label: strings.t("hint.close"), pause: false}
   ]
+  readonly property var visibleHints: card.narrow
+    ? card.hints.filter(function(hint) { return hint.keys === "↵" || hint.keys === "Esc" || hint.keys === "Ctrl S" })
+    : card.hints
 
   color: theme.background
   border.color: theme.dim(0.22)
@@ -277,7 +282,15 @@ Rectangle {
           font.family: Style.font.family
           selectByMouse: true
           horizontalAlignment: TextInput.AlignLeft
-          onTextChanged: { card.backend.setNotice("", ""); debounce.restart() }
+          onTextChanged: {
+            card.backend.setNotice("", "")
+            if (!query.text.trim()) {
+              debounce.stop()
+              card.backend.search("")
+            } else {
+              debounce.restart()
+            }
+          }
           Keys.onDownPressed: card.move(1)
           Keys.onUpPressed: card.move(-1)
           Keys.onReturnPressed: function(event) { card.activate((event.modifiers & Qt.ControlModifier) !== 0) }
@@ -344,6 +357,7 @@ Rectangle {
       Layout.rightMargin: Style.space(12)
       Layout.bottomMargin: Style.space(12)
       clip: true
+      reuseItems: true
       spacing: Style.space(3)
       model: card.backend.hits
       ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -375,7 +389,7 @@ Rectangle {
               anchors.fill: parent
               anchors.margins: Style.space(3)
               // Only pictures get a thumbnail, and "#" and "?" in a file name must not be read as URL syntax.
-              source: ["image", "screenshot"].indexOf(result.modelData.kind) >= 0 ? "file://" + encodeURI(result.modelData.path).replace(/#/g, "%23").replace(/\?/g, "%3F") : ""
+              source: (result.modelData.kind === "image" || result.modelData.kind === "screenshot") ? "file://" + encodeURI(result.modelData.path).replace(/#/g, "%23").replace(/\?/g, "%3F") : ""
               sourceSize.width: 96
               sourceSize.height: 96
               fillMode: Image.PreserveAspectFit
@@ -395,7 +409,11 @@ Rectangle {
             // Paths read left to right in every language, and the middle is the part that can be spared.
             Label { text: result.modelData.folder; color: theme.dim(0.4); font.pixelSize: Style.font.bodySmall; Layout.fillWidth: true; elide: Text.ElideMiddle }
           }
-          RecallIcon { name: "arrow"; directional: true; ink: theme.accent; opacity: result.current ? 1 : 0; Layout.preferredWidth: Style.space(17); Layout.preferredHeight: Style.space(17) }
+          Item {
+            Layout.preferredWidth: Style.space(17)
+            Layout.preferredHeight: Style.space(17)
+            RecallIcon { anchors.fill: parent; visible: result.current; name: "arrow"; directional: true; ink: theme.accent }
+          }
         }
         MouseArea {
           id: pointer
@@ -449,9 +467,9 @@ Rectangle {
           Layout.maximumWidth: parent.width
           Layout.topMargin: Style.space(8)
           spacing: Style.space(8)
-          RecallButton { id: receiptExample; text: strings.t("example.receipt"); onClicked: { query.text = receiptExample.text; query.forceActiveFocus() } }
+          RecallButton { id: receiptExample; text: strings.t("example.receipt"); onClicked: { query.text = receiptExample.text; debounce.stop(); card.backend.search(query.text); query.forceActiveFocus() } }
           // "code:" is the prefix the engine looks for, so it stays as it is and only the words after it change.
-          RecallButton { id: codeExample; text: "code: " + strings.t("example.code"); onClicked: { query.text = codeExample.text; query.forceActiveFocus() } }
+          RecallButton { id: codeExample; text: "code: " + strings.t("example.code"); onClicked: { query.text = codeExample.text; debounce.stop(); card.backend.search(query.text); query.forceActiveFocus() } }
         }
       }
     }
@@ -475,13 +493,13 @@ Rectangle {
         spacing: Style.space(14)
         Repeater {
           // The narrowest panels keep only what opens a result and what closes the panel.
-          model: card.width >= Style.space(640) ? card.hints : card.hints.filter(function(hint) { return hint.keys === "↵" || hint.keys === "Esc" || hint.keys === "Ctrl S" })
+          model: card.visibleHints
           Row {
             id: chip
             required property var modelData
             spacing: Style.space(6)
             Label { text: chip.modelData.keys; color: theme.dim(0.6); font.pixelSize: Style.font.bodySmall }
-            Label { text: chip.modelData.label; color: theme.dim(0.45); font.pixelSize: Style.font.bodySmall }
+            Label { text: chip.modelData.pause ? (card.backend.paused ? strings.t("hint.resume") : strings.t("hint.pause")) : chip.modelData.label; color: theme.dim(0.45); font.pixelSize: Style.font.bodySmall }
           }
         }
       }

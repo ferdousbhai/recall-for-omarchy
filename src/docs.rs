@@ -2,7 +2,8 @@
 //! (pptx) a slide at a time with their speaker notes, spreadsheets (xlsx) a row at a time under their column headers,
 //! RTF read here, old Word files through catdoc or antiword; and the text cut into overlapping chunks for the model.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -10,7 +11,7 @@ use quick_xml::{Reader, events::Event};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod office;
-use office::{Archive, Rows};
+use office::{Archive, CellType, Rows};
 
 use crate::rules;
 use crate::tools::{self, ExtractError, Result};
@@ -198,6 +199,32 @@ fn slides(path: &Path) -> Result<String> {
 /// Text past this is left out: a sheet of a million rows is data, and the chunks would stop at the cap anyway.
 const MAX_SHEET_TEXT: usize = 8_000_000;
 
+/// Collapses runs of whitespace to single spaces and trims ends, returning `None` for empty/blank text,
+/// reusing the owned `String` with zero allocations when it is already normalized.
+fn clean_cell_value(value: String) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    if value.is_ascii() {
+        let bytes = value.as_bytes();
+        let clean = !bytes[0].is_ascii_whitespace()
+            && !bytes[bytes.len() - 1].is_ascii_whitespace()
+            && !bytes.iter().any(|&b| b.is_ascii_whitespace() && b != b' ')
+            && !bytes.windows(2).any(|w| w[0] == b' ' && w[1] == b' ');
+        if clean {
+            return Some(value);
+        }
+    }
+    let mut out = String::with_capacity(value.len());
+    for word in value.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// A workbook's visible sheets: "Sheet: Name", then each row as "Header: value · Header: value" under the first row's
 /// column headers (when the first row looks like headers), so a row reads as a sentence about one thing. Dates are
 /// written as dates.
@@ -205,8 +232,8 @@ fn spreadsheet(path: &Path) -> Result<String> {
     let mut archive = Archive::open(path)?;
     let workbook = archive.xml("xl/workbook.xml")?;
     let rels = relationships(&mut archive, "xl/workbook.xml");
-    let shared = match archive.member("xl/sharedStrings.xml") {
-        Ok(input) => office::shared_strings(input)?,
+    let shared: Vec<Option<String>> = match archive.member("xl/sharedStrings.xml") {
+        Ok(input) => office::shared_strings(input)?.into_iter().map(clean_cell_value).collect(),
         Err(_) => Vec::new(),
     };
     let dates = date_styles(&mut archive);
@@ -234,31 +261,37 @@ fn spreadsheet(path: &Path) -> Result<String> {
             Ok(row) => Some(row),
             Err(error) => { failure = Some(error); None }
         }).filter_map(|row| {
-            let mut cells = Vec::new();
+            let mut cells: Vec<(usize, Cow<'_, str>)> = Vec::with_capacity(row.len());
             for cell in row {
-                let column = cell.col_ref.as_deref().and_then(column_of).unwrap_or(cell.position);
-                let value = match cell.cell_type.as_deref() {
-                    Some("s") => cell.value.and_then(|index| index.parse::<usize>().ok()).and_then(|index| shared.get(index).cloned()),
-                    Some("inlineStr") => Some(cell.inline),
-                    Some("b") => cell.value.map(|value| if value == "1" { "TRUE".into() } else { "FALSE".into() }),
-                    Some("e") => None,
-                    Some("str") => cell.value,
-                    _ => cell.value.map(|value| {
-                        match (cell.style.is_some_and(|style| dates.contains(&style)), value.parse::<f64>()) {
+                let column = cell.column.unwrap_or(cell.position);
+                let value: Option<Cow<'_, str>> = match cell.cell_type {
+                    CellType::Shared => cell
+                        .value
+                        .and_then(|index| index.parse::<usize>().ok())
+                        .and_then(|index| shared.get(index).and_then(|s| s.as_deref()))
+                        .map(Cow::Borrowed),
+                    CellType::InlineStr => clean_cell_value(cell.inline).map(Cow::Owned),
+                    CellType::Bool => cell
+                        .value
+                        .map(|value| Cow::Borrowed(if value == "1" { "TRUE" } else { "FALSE" })),
+                    CellType::Error => None,
+                    CellType::Str => cell.value.and_then(clean_cell_value).map(Cow::Owned),
+                    CellType::Other => cell
+                        .value
+                        .map(|value| match (cell.style.is_some_and(|style| dates.contains(&style)), value.parse::<f64>()) {
                             (true, Ok(serial)) => date(serial),
                             _ => value,
-                        }
-                    }),
+                        })
+                        .and_then(clean_cell_value)
+                        .map(Cow::Owned),
                 };
-                if let Some(value) = value.map(|value| value.split_whitespace().collect::<Vec<_>>().join(" ")) {
-                    if !value.is_empty() {
-                        cells.push((column, value));
-                    }
+                if let Some(value) = value {
+                    cells.push((column, value));
                 }
             }
             (!cells.is_empty()).then_some(cells)
         });
-        let capped = render_sheet(&mut out, &name, rows, MAX_SHEET_TEXT);
+        let capped = render_sheet_rows(&mut out, &name, rows, MAX_SHEET_TEXT);
         if let Some(error) = failure { return Err(error); }
         if capped { return Ok(out); }
     }
@@ -267,23 +300,64 @@ fn spreadsheet(path: &Path) -> Result<String> {
 
 /// Writes a sheet's rows (under its header row, when the first row is words and another follows); stops pulling rows
 /// once `out` passes `cap`, returning whether it did.
+#[cfg(test)]
 fn render_sheet(out: &mut String, name: &str, rows: impl Iterator<Item = Vec<(usize, String)>>, cap: usize) -> bool {
+    render_sheet_rows(out, name, rows, cap)
+}
+
+fn render_sheet_rows<S: AsRef<str>>(
+    out: &mut String,
+    name: &str,
+    rows: impl Iterator<Item = Vec<(usize, S)>>,
+    cap: usize,
+) -> bool {
     let mut rows = rows.peekable();
     let Some(first) = rows.next() else { return false };
-    *out += &format!("Sheet: {name}\n");
-    let wordy = first.iter().filter(|(_, value)| value.parse::<f64>().is_err()).count();
-    let headers: HashMap<usize, String> =
-        if wordy * 2 > first.len() && rows.peek().is_some() { first.iter().cloned().collect() } else { Default::default() };
-    if !headers.is_empty() {
-        *out += &format!("Columns: {}\n", first.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>().join(" · "));
+    out.push_str("Sheet: ");
+    out.push_str(name);
+    out.push('\n');
+    let wordy = first.iter().filter(|(_, value)| value.as_ref().parse::<f64>().is_err()).count();
+    let has_headers = wordy * 2 > first.len() && rows.peek().is_some();
+    let mut dense_headers: Vec<Option<String>> = Vec::new();
+    let mut sparse_headers: HashMap<usize, String> = HashMap::new();
+    if has_headers {
+        let max_col = first.iter().map(|(c, _)| *c).max().unwrap_or(0);
+        if max_col < 1024 {
+            dense_headers.resize(max_col + 1, None);
+            for (col, value) in &first {
+                dense_headers[*col] = Some(value.as_ref().to_string());
+            }
+        } else {
+            sparse_headers = first.iter().map(|(col, value)| (*col, value.as_ref().to_string())).collect();
+        }
+        out.push_str("Columns: ");
+        for (idx, (_, value)) in first.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(" · ");
+            }
+            out.push_str(value.as_ref());
+        }
+        out.push('\n');
     }
-    let first = headers.is_empty().then_some(first);
+    let first = (!has_headers).then_some(first);
     for row in first.into_iter().chain(rows) {
-        let line: Vec<String> = row.iter().map(|(column, value)| match headers.get(column) {
-            Some(header) => format!("{header}: {value}"),
-            None => value.clone(),
-        }).collect();
-        *out += &line.join(" · ");
+        for (idx, (column, value)) in row.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(" · ");
+            }
+            let header = if !dense_headers.is_empty() {
+                dense_headers.get(*column).and_then(|h| h.as_deref())
+            } else if !sparse_headers.is_empty() {
+                sparse_headers.get(column).map(String::as_str)
+            } else {
+                None
+            };
+            if let Some(header) = header {
+                out.push_str(header);
+                out.push_str(": ");
+            }
+            out.push_str(value.as_ref());
+        }
         out.push('\n');
         if out.len() > cap {
             return true;
@@ -455,6 +529,13 @@ pub fn decode_numeric_entities(text: &str) -> String {
     out
 }
 
+fn decode_entities_cow(text: &str, html: bool) -> Cow<'_, str> {
+    if !text.contains('&') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(decode_entities(text, html))
+}
+
 fn decode_entities(text: &str, html: bool) -> String {
     if !text.contains('&') {
         return text.to_string();
@@ -576,7 +657,7 @@ pub fn plain_text_from_html(html: &str) -> String {
     }
     raw.push_str(rest);
 
-    let decoded = decode_entities(&raw, true);
+    let decoded = decode_entities_cow(&raw, true);
     let mut out = String::with_capacity(decoded.len());
     for line in decoded.split('\n') {
         let line = line.trim();
@@ -619,6 +700,44 @@ fn push_collapsed_blanks(out: &mut String, slice: &str) {
 
 fn normalize_chunk_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let start = i;
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b' ' | b'\t') {
+                i += 1;
+            }
+            if i > start {
+                out.push_str(&text[start..i]);
+                continue;
+            }
+            if bytes[i] == b'\n' {
+                let mut nl_count = 0usize;
+                let mut last_nl_end = i;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    if bytes[i] == b'\n' {
+                        nl_count += 1;
+                        last_nl_end = i + 1;
+                    }
+                    i += 1;
+                }
+                if nl_count >= 3 {
+                    out.push_str("\n\n");
+                    push_collapsed_blanks(&mut out, &text[last_nl_end..i]);
+                } else {
+                    push_collapsed_blanks(&mut out, &text[start..i]);
+                }
+            } else {
+                out.push(' ');
+                i += 1;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+            }
+        }
+        return out;
+    }
     let mut chars = text.char_indices().peekable();
     while let Some(&(start, ch)) = chars.peek() {
         if ch == '\n' {
@@ -660,12 +779,55 @@ pub fn chunks(text: &str, size: usize, overlap: usize, limit: usize) -> Vec<Stri
         return Vec::new();
     }
     let clean = normalize_chunk_whitespace(text);
-    chunk_graphemes(clean.trim().graphemes(true), size, overlap, limit)
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // In ASCII without `\r`, every byte is one grapheme cluster, so we slice directly without the UAX #29 iterator.
+    if trimmed.is_ascii() && !trimmed.as_bytes().contains(&b'\r') {
+        return chunk_ascii(trimmed, size, overlap, limit);
+    }
+    chunk_graphemes(trimmed.graphemes(true), size, overlap, limit)
+}
+
+fn chunk_ascii(text: &str, size: usize, overlap: usize, limit: usize) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while out.len() < limit && start < len {
+        let mut end = (start + size).min(len);
+        if end < len {
+            let min_space = start + size / 2;
+            if let Some(rel) = bytes[start..end].iter().rposition(|b| b.is_ascii_whitespace()) {
+                if start + rel > min_space {
+                    end = start + rel;
+                }
+            }
+        }
+        let piece = text[start..end].trim();
+        if !piece.is_empty() {
+            out.push(piece.to_string());
+        }
+        if end >= len {
+            break;
+        }
+        let step = end - start;
+        let mut next = if step >= overlap { end - overlap } else { end };
+        if next == start {
+            next = end;
+        }
+        while next < end && !bytes[next].is_ascii_whitespace() {
+            next += 1;
+        }
+        start = next;
+    }
+    out
 }
 
 /// Keep one chunk and a lookahead grapheme instead of an index of the whole document.
 fn chunk_graphemes<'a>(mut graphemes: impl Iterator<Item = &'a str>, size: usize, overlap: usize, limit: usize) -> Vec<String> {
-    let mut window = Vec::new();
+    let mut window: VecDeque<&'a str> = VecDeque::with_capacity(size.saturating_add(1));
     let mut out = Vec::new();
     while out.len() < limit {
         window.extend(graphemes.by_ref().take(size.saturating_add(1).saturating_sub(window.len())));
@@ -681,10 +843,21 @@ fn chunk_graphemes<'a>(mut graphemes: impl Iterator<Item = &'a str>, size: usize
                 }
             }
         }
-        let chunk = window[..end].concat();
-        let chunk = chunk.trim();
-        if !chunk.is_empty() {
-            out.push(chunk.to_string());
+        let mut lo = 0;
+        while lo < end && is_space(lo) {
+            lo += 1;
+        }
+        let mut hi = end;
+        while hi > lo && is_space(hi - 1) {
+            hi -= 1;
+        }
+        if lo < hi {
+            let bytes: usize = window.range(lo..hi).map(|g| g.len()).sum();
+            let mut chunk = String::with_capacity(bytes);
+            for g in window.range(lo..hi) {
+                chunk.push_str(g);
+            }
+            out.push(chunk);
         }
         if end >= window.len() {
             break;
@@ -985,5 +1158,21 @@ mod tests {
         let multi = chunks("cafe\u{301} 😀 family 👨‍👩‍👧‍👦 hello", 12, 3, 10);
         assert!(multi.iter().all(|piece| crate::text::length_chars(piece) <= 12));
         assert!(multi.iter().any(|piece| piece.contains("👨‍👩‍👧‍👦")));
+    }
+
+    #[test]
+    fn ascii_chunker_matches_grapheme_chunker_and_cell_cleaning_normalizes() {
+        for sample in [
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi",
+            "   one   two\t\tthree\n\n\n\nfour   five\n\nsix   ",
+            "a".repeat(250).as_str(),
+        ] {
+            let clean = normalize_chunk_whitespace(sample);
+            let trimmed = clean.trim();
+            assert_eq!(chunk_ascii(trimmed, 24, 6, 20), chunk_graphemes(trimmed.graphemes(true), 24, 6, 20));
+        }
+        assert_eq!(clean_cell_value("already clean text".into()).as_deref(), Some("already clean text"));
+        assert_eq!(clean_cell_value("  too   many\tspaces \n".into()).as_deref(), Some("too many spaces"));
+        assert_eq!(clean_cell_value("   \t\n  ".into()), None);
     }
 }

@@ -28,6 +28,7 @@ Item {
   property int serial: 0
   property int latestSearch: -1
   property int pendingSave: -1
+  property string lastStatusKey: ""
   // Both delays double on each failure and reset on the first good reply, so a missing binary or a stopped
   // service is retried within seconds at first and about once a minute after that, instead of every 2 s forever.
   readonly property int firstRetry: 2000
@@ -49,8 +50,16 @@ Item {
   }
 
   function setNotice(kind: string, detail: string) {
-    noticeKind = kind
-    noticeDetail = detail
+    if (noticeKind !== kind) noticeKind = kind
+    if (noticeDetail !== detail) noticeDetail = detail
+  }
+
+  function statusKey(reply: var): string {
+    return JSON.stringify([
+      reply.line, reply.activity, reply.searchable, reply.done, reply.total,
+      reply.download, reply.download_bytes, reply.download_total,
+      reply.paused === true, reply.message, reply.roots, reply.code_roots
+    ])
   }
 
   function search(text: string) {
@@ -118,8 +127,13 @@ Item {
     }
     if (reply.config !== undefined) configReceived(reply.config, saved)
     if (reply.line !== undefined) {
-      info = reply
-      paused = reply.paused === true
+      const nextKey = statusKey(reply)
+      if (info === null || nextKey !== lastStatusKey) {
+        lastStatusKey = nextKey
+        info = reply
+      }
+      const nextPaused = reply.paused === true
+      if (paused !== nextPaused) paused = nextPaused
     }
     if (reply.id === latestSearch && !reply.skipped) {
       hits = Array.isArray(reply.hits) ? reply.hits : []

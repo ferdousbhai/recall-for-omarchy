@@ -200,8 +200,16 @@ pub(super) fn request(value: &Value) -> Result<Value> {
 fn exchange(mut socket: UnixStream, value: &Value) -> Result<Value> {
     socket.set_read_timeout(Some(Duration::from_secs(115)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-    writeln!(socket, "{value}")?;
+    write_json_line(&mut socket, value)?;
     read_json(&mut BufReader::new(socket), 10 * LIMIT)
+}
+pub(super) fn write_json_line(writer: &mut impl Write, value: &Value) -> Result<()> {
+    // Serialize into one contiguous buffer so the Unix socket / pipe gets a single write() syscall
+    // instead of one syscall per JSON token from Display formatting.
+    let mut buf = serde_json::to_vec(value)?;
+    buf.push(b'\n');
+    writer.write_all(&buf)?;
+    Ok(())
 }
 pub(super) fn read_json(reader: &mut impl BufRead, limit: usize) -> Result<Value> {
     let mut line = Vec::new();
@@ -322,35 +330,7 @@ pub fn run(args: Vec<String>) -> Result<i32> {
     }
     match command {
         "daemon" if args.len() == 1 => daemon::run(),
-        "client" if args.len() == 1 => {
-            let mut input = std::io::stdin().lock();
-            loop {
-                // A bounded read prevents a malformed caller from exhausting memory.
-                let value = match read_json(&mut input, LIMIT) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if input.fill_buf()?.is_empty() {
-                            break;
-                        }
-                        println!("{}", json!({"error":e.to_string(),"kind":"usage"}));
-                        std::io::stdout().flush()?;
-                        continue;
-                    }
-                };
-                let id = value.get("id").cloned().unwrap_or(Value::Null);
-                // The client is a stream: it keeps running when one request fails, so each failure is the reply to that
-                // request, on stdout with the others, and carries the same `kind` words as the command line. The panel
-                // tells a service that isn't running (it says so and waits) from a request that failed.
-                let reply = match connect() {
-                    Ok(socket) => exchange(socket, &value)
-                        .unwrap_or_else(|e| json!({"id":id,"error":e.to_string(),"kind":"failed"})),
-                    Err(e) => json!({"id":id,"error":e.to_string(),"kind":"unavailable"}),
-                };
-                println!("{reply}");
-                std::io::stdout().flush()?;
-            }
-            Ok(0)
-        }
+        "client" if args.len() == 1 => run_client(),
         "capabilities" if args.len() == 1 => {
             output(request(&json!({"api":1,"op":"capabilities"}))?)
         }
@@ -586,50 +566,231 @@ pub(super) fn uri(path: &Path) -> String {
     }
     result
 }
-pub(super) fn in_scope(path: &Path, config: &Value, code: bool) -> bool {
-    let Ok(path) = path.canonicalize() else {
-        return false;
-    };
-    in_scope_canonical(&path, config, code)
+pub(super) struct Scope {
+    code: bool,
+    roots: Vec<String>,
+    excluded: Vec<String>,
+    excluded_types: Vec<String>,
 }
-fn in_scope_canonical(path: &Path, config: &Value, code: bool) -> bool {
-    if !path.is_file() {
-        return false;
+impl Scope {
+    pub(super) fn new(config: &Value, code: bool) -> Self {
+        let roots = folders(config, if code { "code_roots" } else { "roots" })
+            .into_iter()
+            .filter_map(|root| fs::canonicalize(root).ok())
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect();
+        let excluded = folders(
+            config,
+            if code {
+                "code_excluded"
+            } else {
+                "excluded_folders"
+            },
+        )
+        .into_iter()
+        .map(|folder| {
+            fs::canonicalize(&folder)
+                .unwrap_or_else(|_| paths::standardize(Path::new(&folder)))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+        let excluded_types = if code {
+            Vec::new()
+        } else {
+            folders(config, "excluded_types")
+        };
+        Self {
+            code,
+            roots,
+            excluded,
+            excluded_types,
+        }
     }
-    if !code
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|extension| {
-                folders(config, "excluded_types")
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        let Ok(path) = path.canonicalize() else {
+            return false;
+        };
+        self.contains_canonical(&path)
+    }
+    pub(super) fn contains_canonical(&self, path: &Path) -> bool {
+        if self.roots.is_empty() || !path.is_file() {
+            return false;
+        }
+        if !self.code
+            && !self.excluded_types.is_empty()
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|extension| {
+                self.excluded_types
                     .iter()
                     .any(|excluded| excluded.eq_ignore_ascii_case(extension))
             })
-    {
+        {
+            return false;
+        }
+        recall::folders::is_searched(&path.to_string_lossy(), &self.roots, &self.excluded)
+    }
+}
+pub(super) fn in_scope(path: &Path, config: &Value, code: bool) -> bool {
+    Scope::new(config, code).contains(path)
+}
+fn in_scope_canonical(path: &Path, config: &Value, code: bool) -> bool {
+    Scope::new(config, code).contains_canonical(path)
+}
+
+/// True when `request` is a search already superseded by a newer search in `pending`, matching `serve.rs`.
+pub(super) fn search_overtaken<'a>(request: &Value, mut pending: impl Iterator<Item = &'a Value>) -> bool {
+    if request["op"] != "search" {
         return false;
     }
-    let roots: Vec<_> = folders(config, if code { "code_roots" } else { "roots" })
-        .iter()
-        .filter_map(|root| fs::canonicalize(root).ok())
-        .map(|root| root.to_string_lossy().into_owned())
-        .collect();
-    let excluded: Vec<_> = folders(
-        config,
-        if code {
-            "code_excluded"
-        } else {
-            "excluded_folders"
-        },
-    )
-    .iter()
-    .map(|folder| {
-        fs::canonicalize(folder)
-            .unwrap_or_else(|_| paths::standardize(Path::new(folder)))
-            .to_string_lossy()
-            .into_owned()
+    let meaning = |v: &Value| v["meaning"].as_bool().unwrap_or(true);
+    pending.any(|newer| {
+        newer["op"] == "search" && (newer["query"] != request["query"] || meaning(newer) == meaning(request))
     })
-    .collect();
-    !roots.is_empty() && recall::folders::is_searched(&path.to_string_lossy(), &roots, &excluded)
+}
+
+struct ClientConnection {
+    reader: BufReader<UnixStream>,
+    write_buf: Vec<u8>,
+}
+impl ClientConnection {
+    fn open() -> Result<Self> {
+        let socket = connect()?;
+        socket.set_read_timeout(Some(Duration::from_secs(115)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Ok(Self {
+            reader: BufReader::new(socket),
+            write_buf: Vec::with_capacity(256),
+        })
+    }
+    fn is_stale(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        if !self.reader.buffer().is_empty() {
+            return true;
+        }
+        let mut pfd = libc::pollfd {
+            fd: self.reader.get_ref().as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut pfd, 1, 0) != 0 }
+    }
+    fn send(&mut self, value: &Value) -> Result<Value> {
+        self.write_buf.clear();
+        serde_json::to_writer(&mut self.write_buf, value)?;
+        self.write_buf.push(b'\n');
+        let stream = self.reader.get_mut();
+        stream.write_all(&self.write_buf)?;
+        read_json(&mut self.reader, 10 * LIMIT)
+    }
+    fn send_fresh(conn: &mut Option<ClientConnection>, value: &Value) -> Result<Value> {
+        let mut fresh = ClientConnection::open()?;
+        let reply = fresh.send(value)?;
+        *conn = Some(fresh);
+        Ok(reply)
+    }
+}
+
+/// Long-lived panel stream: keeps one persistent Unix socket connection to the daemon (reconnecting transparently
+/// after idle timeout or restart) and skips queued searches that have already been superseded by newer typing.
+fn run_client() -> Result<i32> {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[derive(Default)]
+    struct ClientInbox {
+        queue: VecDeque<std::result::Result<Value, String>>,
+        closed: bool,
+    }
+    let inbox = Arc::new((Mutex::new(ClientInbox::default()), Condvar::new()));
+    let reader_inbox = Arc::clone(&inbox);
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        let (lock, cond) = &*reader_inbox;
+        loop {
+            match read_json(&mut input, LIMIT) {
+                Ok(v) => {
+                    lock.lock().unwrap().queue.push_back(Ok(v));
+                    cond.notify_one();
+                }
+                Err(e) => {
+                    if input.fill_buf().is_ok_and(|b| b.is_empty()) {
+                        break;
+                    }
+                    lock.lock().unwrap().queue.push_back(Err(e.to_string()));
+                    cond.notify_one();
+                }
+            }
+        }
+        lock.lock().unwrap().closed = true;
+        cond.notify_one();
+    });
+
+    let mut conn: Option<ClientConnection> = None;
+    let mut stdout = std::io::stdout().lock();
+    let (lock, cond) = &*inbox;
+    loop {
+        let item = {
+            let mut state = lock.lock().unwrap();
+            while state.queue.is_empty() && !state.closed {
+                state = cond.wait(state).unwrap();
+            }
+            let Some(item) = state.queue.pop_front() else {
+                break;
+            };
+            match item {
+                Ok(value) => {
+                    let overtaken = search_overtaken(&value, state.queue.iter().filter_map(|r| r.as_ref().ok()));
+                    Ok((value, overtaken))
+                }
+                Err(err) => Err(err),
+            }
+        };
+        let reply = match item {
+            Err(err) => json!({"error": err, "kind": "usage"}),
+            Ok((value, true)) => {
+                let id = value.get("id").cloned().unwrap_or(Value::Null);
+                json!({"id": id, "skipped": true})
+            }
+            Ok((value, false)) => {
+                let id = value.get("id").cloned().unwrap_or(Value::Null);
+                if conn.as_ref().is_some_and(ClientConnection::is_stale) {
+                    conn = None;
+                }
+                let result = if let Some(existing) = conn.as_mut() {
+                    match existing.send(&value) {
+                        Ok(reply) => Ok(reply),
+                        Err(err) => {
+                            conn = None;
+                            let retryable = matches!(
+                                value["op"].as_str(),
+                                Some("status" | "config" | "search" | "text" | "prewarm" | "release" | "capabilities")
+                            );
+                            if retryable {
+                                ClientConnection::send_fresh(&mut conn, &value)
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    }
+                } else {
+                    ClientConnection::send_fresh(&mut conn, &value)
+                };
+                match result {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        let kind = e
+                            .chain()
+                            .find_map(|cause| cause.downcast_ref::<Failure>())
+                            .map_or("failed", |f| f.kind);
+                        json!({"id": id, "error": e.to_string(), "kind": kind})
+                    }
+                }
+            }
+        };
+        write_json_line(&mut stdout, &reply)?;
+        stdout.flush()?;
+    }
+    Ok(0)
 }
 
 pub(super) fn open_hit(hit: &Value, config: &Value, reveal: bool) -> Result<()> {

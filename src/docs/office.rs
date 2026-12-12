@@ -76,14 +76,56 @@ impl Archive {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CellType {
+    Shared,
+    InlineStr,
+    Bool,
+    Error,
+    Str,
+    Other,
+}
+
 #[derive(Debug)]
 pub(super) struct Cell {
     pub(super) position: usize,
-    pub(super) col_ref: Option<String>,
-    pub(super) cell_type: Option<String>,
+    pub(super) column: Option<usize>,
+    pub(super) cell_type: CellType,
     pub(super) style: Option<usize>,
     pub(super) value: Option<String>,
     pub(super) inline: String,
+}
+
+fn parse_cell_attrs(tag: &BytesStart<'_>) -> (Option<usize>, CellType, Option<usize>) {
+    let (mut column, mut cell_type, mut style) = (None, CellType::Other, None);
+    for attr in tag.attributes().flatten() {
+        let key = attr.key.as_ref();
+        if !matches!(key, "r" | "t" | "s") {
+            continue;
+        }
+        let raw = &*attr.value;
+        let decoded = if raw.contains('&') {
+            std::borrow::Cow::Owned(super::unescape(raw))
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+        match key {
+            "r" => column = super::column_of(&decoded),
+            "t" => {
+                cell_type = match decoded.as_ref() {
+                    "s" => CellType::Shared,
+                    "inlineStr" => CellType::InlineStr,
+                    "b" => CellType::Bool,
+                    "e" => CellType::Error,
+                    "str" => CellType::Str,
+                    _ => CellType::Other,
+                };
+            }
+            "s" => style = decoded.parse().ok(),
+            _ => {}
+        }
+    }
+    (column, cell_type, style)
 }
 
 fn cell_target(cell: &mut Cell, in_v: bool, in_t: bool) -> Option<&mut String> {
@@ -140,11 +182,12 @@ impl<R: Read> Rows<R> {
                     } else {
                         row_depth += 1;
                         if row_depth == 2 && name.as_ref() == "c" {
+                            let (column, cell_type, style) = parse_cell_attrs(&tag);
                             current = Some(Cell {
                                 position: cell_pos,
-                                col_ref: attr(&tag, "r"),
-                                cell_type: attr(&tag, "t"),
-                                style: attr(&tag, "s").and_then(|s| s.parse().ok()),
+                                column,
+                                cell_type,
+                                style,
                                 value: None,
                                 inline: String::new(),
                             });
@@ -323,6 +366,11 @@ pub(super) fn text(input: impl Read, paragraph: &str, tab: &str, br: &str, space
     let mut buffer = Vec::new();
     let mut out = String::new();
     let mut skipped = 0;
+    let (p1, p2) = match paragraph.split_once('|') {
+        Some((a, b)) => (a, Some(b)),
+        None => (paragraph, None),
+    };
+    let is_para = |name: &str| name == p1 || p2 == Some(name);
     loop {
         buffer.clear();
         let event = reader.read_event_into(&mut buffer).map_err(unreadable)?;
@@ -336,10 +384,10 @@ pub(super) fn text(input: impl Read, paragraph: &str, tab: &str, br: &str, space
                 }
             }
             Event::End(_) if skipped > 0 => skipped -= 1,
-            Event::End(tag) if paragraph.split('|').any(|p| p == tag.name().as_ref()) => out.push('\n'),
+            Event::End(tag) if is_para(tag.name().as_ref()) => out.push('\n'),
             Event::Empty(tag) if skipped == 0 => {
                 let name = tag.name();
-                if paragraph.split('|').any(|p| p == name.as_ref()) || br == name.as_ref() {
+                if is_para(name.as_ref()) || br == name.as_ref() {
                     out.push('\n');
                 } else if tab == name.as_ref() {
                     out.push('\t');

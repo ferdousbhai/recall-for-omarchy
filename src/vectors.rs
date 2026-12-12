@@ -74,14 +74,96 @@ pub fn from_half(bytes: &[u8]) -> Vec<f32> {
     bytes.as_chunks::<2>().0.iter().map(|pair| f16_to_f32(u16::from_le_bytes(*pair))).collect()
 }
 
+/// Appends little-endian float16 values from `bytes` into `dst`.
+#[inline]
+pub fn extend_halves_le(dst: &mut Vec<u16>, bytes: &[u8]) {
+    let count = bytes.len() / 2;
+    if count == 0 {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        dst.reserve(count);
+        let len = dst.len();
+        // SAFETY: `count * 2 <= bytes.len()`, `dst` has spare capacity for `count` `u16` elements,
+        // `u16` allows any bit pattern, and little-endian byte order matches `u16::from_le_bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr().add(len).cast::<u8>(), count * 2);
+            dst.set_len(len + count);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        dst.extend(bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)));
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
-fn score_rows_aarch64(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [f32]) {
+fn score_rows_aarch64(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [core::mem::MaybeUninit<f32>]) {
     use core::arch::{aarch64::*, asm};
     // SAFETY: AdvSIMD (fcvtl/fcvtl2/vfmaq_f32) is baseline on all AArch64 targets.
     unsafe {
         let q = query.as_ptr();
-        for (row, score) in halves.as_chunks::<DIMENSION>().0.iter().zip(scores.iter_mut()) {
-            let p = row.as_ptr();
+        let rows = halves.as_chunks::<DIMENSION>().0;
+        let count = rows.len().min(scores.len());
+        let mut r = 0;
+        // Tile 4 rows at a time so each query vector load is reused across 4 rows while keeping 8
+        // independent FMA accumulator chains in registers (18 of 32 NEON registers, zero spills).
+        while r + 4 <= count {
+            let p0 = rows[r].as_ptr();
+            let p1 = rows[r + 1].as_ptr();
+            let p2 = rows[r + 2].as_ptr();
+            let p3 = rows[r + 3].as_ptr();
+            let (mut a0, mut b0) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let (mut a1, mut b1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let (mut a2, mut b2) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let (mut a3, mut b3) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let mut i = 0;
+            while i < DIMENSION {
+                let q0 = vld1q_f32(q.add(i));
+                let q1 = vld1q_f32(q.add(i + 4));
+                let q2 = vld1q_f32(q.add(i + 8));
+                let q3 = vld1q_f32(q.add(i + 12));
+
+                macro_rules! step_row {
+                    ($p:expr, $a:expr, $b:expr) => {{
+                        let h0 = vld1q_u16($p.add(i));
+                        let h1 = vld1q_u16($p.add(i + 8));
+                        let (f0, f1, f2, f3): (float32x4_t, float32x4_t, float32x4_t, float32x4_t);
+                        asm!(
+                            "fcvtl {f0:v}.4s, {h0:v}.4h",
+                            "fcvtl2 {f1:v}.4s, {h0:v}.8h",
+                            "fcvtl {f2:v}.4s, {h1:v}.4h",
+                            "fcvtl2 {f3:v}.4s, {h1:v}.8h",
+                            h0 = in(vreg) h0,
+                            h1 = in(vreg) h1,
+                            f0 = out(vreg) f0,
+                            f1 = out(vreg) f1,
+                            f2 = out(vreg) f2,
+                            f3 = out(vreg) f3,
+                            options(pure, nomem, nostack, preserves_flags),
+                        );
+                        $a = vfmaq_f32($a, f0, q0);
+                        $b = vfmaq_f32($b, f1, q1);
+                        $a = vfmaq_f32($a, f2, q2);
+                        $b = vfmaq_f32($b, f3, q3);
+                    }};
+                }
+
+                step_row!(p0, a0, b0);
+                step_row!(p1, a1, b1);
+                step_row!(p2, a2, b2);
+                step_row!(p3, a3, b3);
+                i += 16;
+            }
+            scores[r].write(vaddvq_f32(vaddq_f32(a0, b0)));
+            scores[r + 1].write(vaddvq_f32(vaddq_f32(a1, b1)));
+            scores[r + 2].write(vaddvq_f32(vaddq_f32(a2, b2)));
+            scores[r + 3].write(vaddvq_f32(vaddq_f32(a3, b3)));
+            r += 4;
+        }
+        while r < count {
+            let p = rows[r].as_ptr();
             let mut acc0 = vdupq_n_f32(0.0);
             let mut acc1 = vdupq_n_f32(0.0);
             let mut acc2 = vdupq_n_f32(0.0);
@@ -111,18 +193,60 @@ fn score_rows_aarch64(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [f3
                 i += 16;
             }
             let sum = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
-            *score = vaddvq_f32(sum);
+            scores[r].write(vaddvq_f32(sum));
+            r += 1;
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,f16c,fma")]
-unsafe fn score_rows_x86_fma(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [f32]) {
+unsafe fn score_rows_x86_fma(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [core::mem::MaybeUninit<f32>]) {
     use core::arch::x86_64::*;
+    let hsum = |v: __m256| -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s4 = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2));
+        _mm_cvtss_f32(s1)
+    };
     let q = query.as_ptr();
-    for (row, score) in halves.as_chunks::<DIMENSION>().0.iter().zip(scores.iter_mut()) {
-        let p = row.as_ptr();
+    let rows = halves.as_chunks::<DIMENSION>().0;
+    let count = rows.len().min(scores.len());
+    let mut r = 0;
+    // Tile 4 rows × 2 accumulators (8 YMM) + 2 query + 2 temp = 12 of 16 YMM registers.
+    while r + 4 <= count {
+        let p0 = rows[r].as_ptr();
+        let p1 = rows[r + 1].as_ptr();
+        let p2 = rows[r + 2].as_ptr();
+        let p3 = rows[r + 3].as_ptr();
+        let (mut a0, mut b0) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a1, mut b1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a2, mut b2) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a3, mut b3) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let mut i = 0;
+        while i < DIMENSION {
+            let q0 = _mm256_loadu_ps(q.add(i));
+            let q1 = _mm256_loadu_ps(q.add(i + 8));
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(p0.add(i).cast())), q0, a0);
+            b0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(p0.add(i + 8).cast())), q1, b0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(p1.add(i).cast())), q0, a1);
+            b1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(p1.add(i + 8).cast())), q1, b1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(p2.add(i).cast())), q0, a2);
+            b2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(p2.add(i + 8).cast())), q1, b2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(p3.add(i).cast())), q0, a3);
+            b3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(p3.add(i + 8).cast())), q1, b3);
+            i += 16;
+        }
+        scores[r].write(hsum(_mm256_add_ps(a0, b0)));
+        scores[r + 1].write(hsum(_mm256_add_ps(a1, b1)));
+        scores[r + 2].write(hsum(_mm256_add_ps(a2, b2)));
+        scores[r + 3].write(hsum(_mm256_add_ps(a3, b3)));
+        r += 4;
+    }
+    while r < count {
+        let p = rows[r].as_ptr();
         let mut acc0 = _mm256_setzero_ps();
         let mut acc1 = _mm256_setzero_ps();
         let mut acc2 = _mm256_setzero_ps();
@@ -139,23 +263,58 @@ unsafe fn score_rows_x86_fma(halves: &[u16], query: &[f32; DIMENSION], scores: &
             acc3 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(q.add(i + 24)), acc3);
             i += 32;
         }
-        let sum = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
-        let hi = _mm256_extractf128_ps::<1>(sum);
-        let lo = _mm256_castps256_ps128(sum);
-        let s4 = _mm_add_ps(lo, hi);
-        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
-        let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2));
-        *score = _mm_cvtss_f32(s1);
+        scores[r].write(hsum(_mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3))));
+        r += 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,f16c")]
-unsafe fn score_rows_x86_f16c(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [f32]) {
+unsafe fn score_rows_x86_f16c(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [core::mem::MaybeUninit<f32>]) {
     use core::arch::x86_64::*;
+    let hsum = |v: __m256| -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s4 = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2));
+        _mm_cvtss_f32(s1)
+    };
     let q = query.as_ptr();
-    for (row, score) in halves.as_chunks::<DIMENSION>().0.iter().zip(scores.iter_mut()) {
-        let p = row.as_ptr();
+    let rows = halves.as_chunks::<DIMENSION>().0;
+    let count = rows.len().min(scores.len());
+    let mut r = 0;
+    while r + 4 <= count {
+        let p0 = rows[r].as_ptr();
+        let p1 = rows[r + 1].as_ptr();
+        let p2 = rows[r + 2].as_ptr();
+        let p3 = rows[r + 3].as_ptr();
+        let (mut a0, mut b0) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a1, mut b1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a2, mut b2) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a3, mut b3) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let mut i = 0;
+        while i < DIMENSION {
+            let q0 = _mm256_loadu_ps(q.add(i));
+            let q1 = _mm256_loadu_ps(q.add(i + 8));
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(p0.add(i).cast())), q0));
+            b0 = _mm256_add_ps(b0, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(p0.add(i + 8).cast())), q1));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(p1.add(i).cast())), q0));
+            b1 = _mm256_add_ps(b1, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(p1.add(i + 8).cast())), q1));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(p2.add(i).cast())), q0));
+            b2 = _mm256_add_ps(b2, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(p2.add(i + 8).cast())), q1));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(p3.add(i).cast())), q0));
+            b3 = _mm256_add_ps(b3, _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(p3.add(i + 8).cast())), q1));
+            i += 16;
+        }
+        scores[r].write(hsum(_mm256_add_ps(a0, b0)));
+        scores[r + 1].write(hsum(_mm256_add_ps(a1, b1)));
+        scores[r + 2].write(hsum(_mm256_add_ps(a2, b2)));
+        scores[r + 3].write(hsum(_mm256_add_ps(a3, b3)));
+        r += 4;
+    }
+    while r < count {
+        let p = rows[r].as_ptr();
         let mut acc0 = _mm256_setzero_ps();
         let mut acc1 = _mm256_setzero_ps();
         let mut acc2 = _mm256_setzero_ps();
@@ -172,18 +331,13 @@ unsafe fn score_rows_x86_f16c(halves: &[u16], query: &[f32; DIMENSION], scores: 
             acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(f3, _mm256_loadu_ps(q.add(i + 24))));
             i += 32;
         }
-        let sum = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
-        let hi = _mm256_extractf128_ps::<1>(sum);
-        let lo = _mm256_castps256_ps128(sum);
-        let s4 = _mm_add_ps(lo, hi);
-        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
-        let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2));
-        *score = _mm_cvtss_f32(s1);
+        scores[r].write(hsum(_mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3))));
+        r += 1;
     }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn score_rows_scalar(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [f32]) {
+fn score_rows_scalar(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [core::mem::MaybeUninit<f32>]) {
     for (row, score) in halves.as_chunks::<DIMENSION>().0.iter().zip(scores.iter_mut()) {
         let mut sums = [0f32; 8];
         for (a, b) in row.as_chunks::<8>().0.iter().zip(query.as_chunks::<8>().0.iter()) {
@@ -191,9 +345,35 @@ fn score_rows_scalar(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [f32
                 sums[lane] += f16_to_f32(a[lane]) * b[lane];
             }
         }
-        *score = sums.iter().sum();
+        score.write(sums.iter().sum());
     }
 }
+
+fn score_rows_chunk(halves: &[u16], query: &[f32; DIMENSION], scores: &mut [core::mem::MaybeUninit<f32>]) {
+    #[cfg(target_arch = "aarch64")]
+    score_rows_aarch64(halves, query, scores);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("f16c") {
+            if std::arch::is_x86_feature_detected!("fma") {
+                // SAFETY: runtime-checked avx, f16c, fma.
+                unsafe { score_rows_x86_fma(halves, query, scores) };
+            } else {
+                // SAFETY: runtime-checked avx, f16c.
+                unsafe { score_rows_x86_f16c(halves, query, scores) };
+            }
+        } else {
+            score_rows_scalar(halves, query, scores);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    score_rows_scalar(halves, query, scores);
+}
+
+/// Minimum rows before fanning out across cores: below this a single-thread scan is well under 1 ms.
+const PARALLEL_MIN_ROWS: usize = 16_384;
+/// Rows per dynamic work-stealing block (~0.75 MB each, aligned to 4-row SIMD tiles).
+const PARALLEL_BLOCK_ROWS: usize = 512;
 
 /// The vectors search scores, as stored (float16): half the memory of float32 (70,000 vectors: 108 MB instead of 215).
 pub struct VectorStorage {
@@ -208,31 +388,53 @@ impl VectorStorage {
         Self { rows, halves: Vec::with_capacity(rows * DIMENSION) }
     }
 
+    /// Cosine similarity of `query` with every row (all are L2-normalized), writing into `scores`.
+    pub fn score_into(&self, query: &[f32], scores: &mut Vec<f32>) {
+        let rows = self.halves.len() / DIMENSION;
+        scores.clear();
+        let Ok(query): Result<&[f32; DIMENSION], _> = query.try_into() else {
+            scores.resize(rows, 0.0);
+            return;
+        };
+        scores.reserve(rows);
+        let out = &mut scores.spare_capacity_mut()[..rows];
+        let threads = if rows >= PARALLEL_MIN_ROWS {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+                .min(rows / (PARALLEL_BLOCK_ROWS * 4))
+        } else {
+            1
+        };
+        let halves = &self.halves[..rows * DIMENSION];
+        if threads <= 1 {
+            score_rows_chunk(halves, query, out);
+        } else {
+            // Dynamic work-stealing over small blocks avoids tail stragglers on heterogeneous P+E cores or busy machines.
+            let work = std::sync::Mutex::new(
+                halves.chunks(PARALLEL_BLOCK_ROWS * DIMENSION).zip(out.chunks_mut(PARALLEL_BLOCK_ROWS)),
+            );
+            std::thread::scope(|scope| {
+                let run = || loop {
+                    let next = work.lock().unwrap().next();
+                    let Some((h_block, s_block)) = next else { break };
+                    score_rows_chunk(h_block, query, s_block);
+                };
+                for _ in 1..threads {
+                    scope.spawn(run);
+                }
+                run();
+            });
+        }
+        // SAFETY: `score_rows_chunk` wrote every element of `out[..rows]`.
+        unsafe { scores.set_len(rows) };
+    }
+
     /// Cosine similarity of `query` with every row (all are L2-normalized), converting fp16 on the fly.
     pub fn score(&mut self, query: &[f32]) -> Vec<f32> {
-        let rows = self.halves.len() / DIMENSION;
-        let Ok(query): Result<&[f32; DIMENSION], _> = query.try_into() else {
-            return vec![0f32; rows];
-        };
-        let mut scores = vec![0f32; rows];
-        #[cfg(target_arch = "aarch64")]
-        score_rows_aarch64(&self.halves, query, &mut scores);
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("f16c") {
-                if std::arch::is_x86_feature_detected!("fma") {
-                    // SAFETY: runtime-checked avx, f16c, fma.
-                    unsafe { score_rows_x86_fma(&self.halves, query, &mut scores) };
-                } else {
-                    // SAFETY: runtime-checked avx, f16c.
-                    unsafe { score_rows_x86_f16c(&self.halves, query, &mut scores) };
-                }
-            } else {
-                score_rows_scalar(&self.halves, query, &mut scores);
-            }
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        score_rows_scalar(&self.halves, query, &mut scores);
+        let mut scores = Vec::new();
+        self.score_into(query, &mut scores);
         scores
     }
 }
@@ -299,6 +501,49 @@ mod tests {
         let got = dense.score(&query);
         for (a, b) in got.iter().zip(&expected) {
             assert!((a - b).abs() < 1e-4, "simd={a} expected={b}");
+        }
+    }
+
+    #[test]
+    fn extend_halves_and_parallel_tiled_scoring_match_scalar() {
+        // Verify extend_halves_le matches byte-by-byte decoding (including odd trailing byte ignored).
+        let vec: Vec<f32> = (0..DIMENSION).map(|i| ((i as f32 * 0.23).sin()) * 0.1).collect();
+        let mut bytes = half(&vec);
+        bytes.push(0xFF); // odd trailing byte
+        let mut loaded = Vec::new();
+        extend_halves_le(&mut loaded, &bytes);
+        let expected_u16: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes(*p)).collect();
+        assert_eq!(loaded, expected_u16);
+
+        // Verify 4-row SIMD tiling + remainder counts (1..=7) and parallel multi-block path (> PARALLEL_MIN_ROWS).
+        let query: Vec<f32> = (0..DIMENSION).map(|i| ((i as f32 * 0.11).cos()) * 0.05).collect();
+        for count in [1usize, 2, 3, 4, 5, 7, PARALLEL_MIN_ROWS + 37] {
+            let mut storage = VectorStorage::new(count);
+            let mut base = vec![0f32; DIMENSION];
+            for (i, v) in base.iter_mut().enumerate() {
+                *v = ((i as f32 * 0.17).sin()) * 0.05;
+            }
+            let base_halves: Vec<u16> = base.iter().map(|&v| f32_to_f16(v)).collect();
+            let base_dot: f32 = base_halves.iter().zip(&query).map(|(&h, &q)| f16_to_f32(h) * q).sum();
+            for r in 0..count {
+                if r == 0 || r == count - 1 || r == count / 2 {
+                    let mut special = vec![0f32; DIMENSION];
+                    special[r % DIMENSION] = 1.0;
+                    extend_halves_le(&mut storage.halves, &half(&special));
+                } else {
+                    storage.halves.extend_from_slice(&base_halves);
+                }
+            }
+            let mut scores = Vec::new();
+            storage.score_into(&query, &mut scores);
+            assert_eq!(scores.len(), count);
+            for &idx in &[0, count / 2, count - 1] {
+                let expected = f16_to_f32(f32_to_f16(1.0)) * query[idx % DIMENSION];
+                assert!((scores[idx] - expected).abs() < 1e-4, "count={count} idx={idx}");
+            }
+            if count > 3 {
+                assert!((scores[1] - base_dot).abs() < 1e-4, "count={count}");
+            }
         }
     }
 }

@@ -5,6 +5,7 @@
 //! gives an honest "nothing found". Words rescue what a vector can't hold exactly: codes, IDs and names.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use anyhow::Result;
@@ -14,7 +15,7 @@ use crate::code;
 use crate::model::{FileKind, IndexOptions, Modality, SegmentKind};
 use crate::store::{self, Info, Store};
 use crate::text;
-use crate::vectors::{VectorStorage, DIMENSION};
+use crate::vectors::{self, VectorStorage, DIMENSION};
 
 #[derive(Clone, Debug)]
 pub struct SearchHit {
@@ -53,12 +54,18 @@ pub const CODE_WORD_WEIGHT: f64 = 1.0;
 pub struct Searcher {
     pub store: Store,
     matrix: Option<VectorStorage>,
-    row_file: Vec<i64>,
+    /// Dense file index per vector row (indexes `file_ids` and `file_kinds`).
+    row_file_idx: Vec<u32>,
     row_segment: Vec<i64>,
     row_modality: Vec<Modality>,
     /// False for the vectors the later pass adds (`Indexer::finish_long_files`): scored, but they don't set the scale.
     row_sets_scale: Vec<bool>,
-    file_kind: HashMap<i64, FileKind>,
+    file_ids: Vec<i64>,
+    file_kinds: Vec<FileKind>,
+    file_idx: HashMap<i64, u32>,
+    big_pdfs: HashSet<i64>,
+    /// Reusable scratch buffer for vector dot-product scores.
+    scores_buf: Vec<f32>,
     pub vector_source: Option<String>,
     /// False after `release_vectors()` (or `load_vectors: false`): keyword search still works, and the next search with
     /// a query vector loads them again.
@@ -72,11 +79,10 @@ struct Best {
     row: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct WordMatch {
     file: i64,
     segment: i64,
-    snippet: Option<String>,
 }
 
 impl Searcher {
@@ -86,11 +92,15 @@ impl Searcher {
         let mut searcher = Self {
             store,
             matrix: None,
-            row_file: Vec::new(),
+            row_file_idx: Vec::new(),
             row_segment: Vec::new(),
             row_modality: Vec::new(),
             row_sets_scale: Vec::new(),
-            file_kind: HashMap::new(),
+            file_ids: Vec::new(),
+            file_kinds: Vec::new(),
+            file_idx: HashMap::new(),
+            big_pdfs: HashSet::new(),
+            scores_buf: Vec::new(),
             vector_source: None,
             vectors_loaded: false,
         };
@@ -103,7 +113,7 @@ impl Searcher {
     }
 
     pub fn vector_count(&self) -> usize {
-        self.row_file.len()
+        self.row_file_idx.len()
     }
 
     /// This is the code index's searcher: names are looked up as names.
@@ -115,49 +125,70 @@ impl Searcher {
     pub fn reload(&mut self) -> Result<()> {
         self.release_vectors();
         self.reload_files()?;
-        let rows: i64 =
-            self.store.db.query_row("SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL", [], |row| row.get(0))?;
-        let rows = rows as usize;
-        if rows == 0 {
-            self.vectors_loaded = true; // nothing to load
+        // `COUNT(*)` without a BLOB predicate uses the covering `segments_file` index instead of scanning every
+        // 1.5 KB vector row twice; subtracting the one `name` segment per file gives a tight capacity estimate.
+        let total_segments: i64 =
+            self.store.db.prepare_cached("SELECT COUNT(*) FROM segments")?.query_row([], |row| row.get(0))?;
+        if total_segments <= 0 {
+            self.vectors_loaded = true;
             return Ok(());
         }
-        let mut matrix = VectorStorage::new(rows);
-        self.row_file.reserve(rows);
-        self.row_segment.reserve(rows);
-        self.row_modality.reserve(rows);
-        self.row_sets_scale.reserve(rows);
+        let est = (total_segments as usize).saturating_sub(self.file_ids.len());
+        let mut matrix = VectorStorage::new(est);
+        self.row_file_idx.reserve(est);
+        self.row_segment.reserve(est);
+        self.row_modality.reserve(est);
+        self.row_sets_scale.reserve(est);
         let steps = IndexOptions::default();
-        let mut statement = self.store.db.prepare(
-            "SELECT s.id, s.file, s.modality, s.vec, s.kind, s.loc, f.kind, \
-             CAST(json_extract(f.info, '$.pages') AS INTEGER) \
-             FROM segments s JOIN files f ON f.id = s.file WHERE s.vec IS NOT NULL ORDER BY s.id",
+        let pdf_step = steps.pdf_step as i64;
+        let doc_step = steps.doc_step as i64;
+        let chunk_str = SegmentKind::Chunk.as_str();
+        // `reload_files` already read `files` (kind and big-PDF status), so this scans `segments` directly
+        // without a per-segment B-tree lookup on `files` or `json_extract` per row.
+        let mut statement = self.store.db.prepare_cached(
+            "SELECT id, file, modality, vec, kind, loc FROM segments WHERE vec IS NOT NULL ORDER BY id",
         )?;
         let mut cursor = statement.query([])?;
+        let mut last_file_id: i64 = -1;
+        let mut last_file_idx: u32 = 0;
+        let mut last_big_pdf = false;
         while let Some(row) = cursor.next()? {
+            let file_id: i64 = row.get(1)?;
+            let (file_idx, is_big_pdf) = if file_id == last_file_id {
+                (last_file_idx, last_big_pdf)
+            } else {
+                let Some(&idx) = self.file_idx.get(&file_id) else {
+                    continue;
+                };
+                let big = self.file_kinds[idx as usize] == FileKind::Pdf && self.big_pdfs.contains(&file_id);
+                last_file_id = file_id;
+                last_file_idx = idx;
+                last_big_pdf = big;
+                (idx, big)
+            };
             let blob = row.get_ref(3)?.as_blob()?;
-            if blob.len() != DIMENSION * 2 || self.row_file.len() >= rows {
+            if blob.len() != DIMENSION * 2 {
                 continue;
             }
-            matrix.halves.extend(blob.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)));
+            vectors::extend_halves_le(&mut matrix.halves, blob);
             self.row_segment.push(row.get(0)?);
-            self.row_file.push(row.get(1)?);
+            self.row_file_idx.push(file_idx);
             self.row_modality.push(Modality::parse(row.get_ref(2)?.as_str_or_null()?.unwrap_or("")));
             // Past the first step of a long PDF (its pages) or document (its chunks).
             let kind = row.get_ref(4)?.as_str_or_null()?;
             let place = row.get::<_, Option<f64>>(5)?.map_or(0, |loc| loc as i64);
-            let file_kind = row.get_ref(6)?.as_str_or_null()?;
-            let pages = row.get::<_, Option<i64>>(7)?.unwrap_or(0);
-            let chunk = kind == Some(SegmentKind::Chunk.as_str());
-            let later = if file_kind == Some("pdf") {
-                !chunk && pages > steps.big_pdf_pages as i64 && place > steps.pdf_step as i64
+            let chunk = kind == Some(chunk_str);
+            let later = if self.file_kinds[file_idx as usize] == FileKind::Pdf {
+                !chunk && is_big_pdf && place > pdf_step
             } else {
-                chunk && place > steps.doc_step as i64
+                chunk && place > doc_step
             };
             self.row_sets_scale.push(!later);
         }
-        matrix.rows = self.row_file.len();
-        self.matrix = Some(matrix);
+        matrix.rows = self.row_file_idx.len();
+        if matrix.rows > 0 {
+            self.matrix = Some(matrix);
+        }
         self.vectors_loaded = true;
         Ok(())
     }
@@ -171,21 +202,35 @@ impl Searcher {
     /// Frees the vectors' memory; keyword search keeps working.
     pub fn release_vectors(&mut self) {
         self.matrix = None;
-        self.row_file = Vec::new();
+        self.row_file_idx = Vec::new();
         self.row_segment = Vec::new();
         self.row_modality = Vec::new();
         self.row_sets_scale = Vec::new();
+        self.scores_buf = Vec::new();
         self.vectors_loaded = false;
     }
 
     fn reload_files(&mut self) -> Result<()> {
-        self.file_kind.clear();
-        let mut statement = self.store.db.prepare_cached("SELECT id, kind FROM files")?;
+        self.file_ids.clear();
+        self.file_kinds.clear();
+        self.file_idx.clear();
+        self.big_pdfs.clear();
+        let big_pdf_pages = IndexOptions::default().big_pdf_pages as i64;
+        let mut statement = self.store.db.prepare_cached(
+            "SELECT id, kind, CASE WHEN kind = 'pdf' THEN CAST(json_extract(info, '$.pages') AS INTEGER) ELSE 0 END \
+             FROM files",
+        )?;
         let mut cursor = statement.query([])?;
         while let Some(row) = cursor.next()? {
             let id: i64 = row.get(0)?;
             if let Some(kind) = FileKind::parse(row.get_ref(1)?.as_str()?) {
-                self.file_kind.insert(id, kind);
+                let idx = self.file_ids.len() as u32;
+                self.file_ids.push(id);
+                self.file_kinds.push(kind);
+                self.file_idx.insert(id, idx);
+                if kind == FileKind::Pdf && row.get::<_, Option<i64>>(2)?.unwrap_or(0) > big_pdf_pages {
+                    self.big_pdfs.insert(id);
+                }
             }
         }
         drop(cursor);
@@ -202,33 +247,15 @@ impl Searcher {
         if query_vector.is_some() && !self.vectors_loaded {
             self.reload()?;
         }
-        let file_kind = &self.file_kind;
-        let allowed = |file: i64| match kinds {
-            None => true,
-            Some(kinds) => file_kind.get(&file).is_some_and(|kind| kinds.contains(kind)),
+        let allowed_mask: u8 = match kinds {
+            None => u8::MAX,
+            Some(kinds) => kinds.iter().fold(0u8, |mask, &kind| mask | (1u8 << (kind as u8))),
         };
+        let kind_allowed = |kind: FileKind| (allowed_mask & (1u8 << (kind as u8))) != 0;
 
-        // Meaning: score every vector on this query's scale (`meaning`), keep each file's best segment.
-        let mut best: HashMap<i64, Best> = HashMap::new();
-        if let (Some(query), Some(matrix)) = (query_vector, &mut self.matrix) {
-            if query.len() == DIMENSION && !self.row_file.is_empty() {
-                let scores = matrix.score(query);
-                let meaning = meaning(&scores, &self.row_modality, Some(&self.row_sets_scale));
-                for row in 0..scores.len() {
-                    let file = self.row_file[row];
-                    if !allowed(file) {
-                        continue;
-                    }
-                    let z = meaning[row];
-                    if z > best.get(&file).map_or(f64::NEG_INFINITY, |best| best.z) {
-                        best.insert(file, Best { z, cosine: f64::from(scores[row]), row });
-                    }
-                }
-            }
-        }
-
-        // Words: FTS5 with Porter stemming over file names, folder names, OCR, page and document text. A name from code
-        // ("quantize_row_q8_0_ref") is matched as one phrase, as it's written.
+        // Words first: FTS5 with Porter stemming over file names, folder names, OCR, page and document text. A name
+        // from code ("quantize_row_q8_0_ref") is matched as one phrase, as it's written. Snippets are fetched later
+        // only for the final hits that actually display them, avoiding snippet work across every FTS candidate row.
         let query_words = words_of(text);
         let terms = terms_from_words(&query_words);
         let identifier = if is_code { code::identifier(text) } else { None };
@@ -238,41 +265,153 @@ impl Searcher {
             Some(identifier) => vec![code::phrase(identifier)],
             None => patterns(&terms, prefix_last),
         };
+        let fts_expr = if patterns.is_empty() { String::new() } else { patterns.join(" OR ") };
         if !patterns.is_empty() {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::with_capacity(128);
+            // Rank the top 1000 FTS hits before probing `segments` (whose pages hold 1.5 KB vector blobs),
+            // so rows past the top 1000 (and past our 100 unique files) never touch `segments`.
             let mut statement = self.store.db.prepare_cached(
-                "SELECT s.file, s.id, snippet(fts, 1, '«', '»', '…', 12), fts.original FROM fts \
-                 JOIN segments s ON s.id = fts.rowid \
-                 WHERE fts MATCH ? ORDER BY bm25(fts, 3.0, 1.0) LIMIT 1000",
+                "SELECT s.file, top.id FROM \
+                 (SELECT rowid AS id, bm25(fts, 3.0, 1.0) AS r FROM fts WHERE fts MATCH ? ORDER BY r LIMIT 1000) top \
+                 JOIN segments s ON s.id = top.id ORDER BY top.r",
             )?;
-            let mut cursor = statement.query([patterns.join(" OR ")])?;
+            let mut cursor = statement.query([&fts_expr])?;
             while let Some(row) = cursor.next()? {
                 let file: i64 = row.get(0)?;
-                if words.len() >= 100 || !allowed(file) || !seen.insert(file) {
+                let allowed = allowed_mask == u8::MAX
+                    || self.file_idx.get(&file).is_some_and(|&idx| kind_allowed(self.file_kinds[idx as usize]));
+                if !allowed || !seen.insert(file) {
                     continue;
                 }
-                // Text that normalizing changed is quoted as it's written (with its hamza, harakat, joiners).
-                let original: Option<String> = row.get(3)?;
-                let snippet = original
-                    .and_then(|original| text::snippet(&original, &terms, 12))
-                    .or(row.get::<_, Option<String>>(2)?);
-                words.push(WordMatch { file, segment: row.get(1)?, snippet });
+                words.push(WordMatch { file, segment: row.get(1)? });
+                if words.len() >= 100 {
+                    break;
+                }
             }
             drop(cursor);
             drop(statement);
             if !words.is_empty() {
-                let files: Vec<String> = words.iter().map(|word| word.file.to_string()).collect();
-                let sql = format!(
-                    "SELECT DISTINCT s.file FROM fts JOIN segments s ON s.id = fts.rowid \
-                     WHERE fts MATCH ? AND s.file IN ({})",
-                    files.join(",")
-                );
-                let mut statement = self.store.db.prepare(&sql)?;
-                for pattern in &patterns {
-                    let found = statement.query_map([pattern], |row| row.get::<_, i64>(0))?;
-                    for file in found {
-                        *coverage.entry(file?).or_insert(0.0) += 1.0 / patterns.len() as f64;
+                if patterns.len() == 1 {
+                    coverage.reserve(words.len());
+                    for word in &words {
+                        coverage.insert(word.file, 1.0);
                     }
+                } else {
+                    // Resolve segment -> word index for the <= 100 matched files once via the covering `segments_file`
+                    // index, then scan each pattern's FTS rowids without touching the vector-heavy `segments` table.
+                    let mut file_to_slot: HashMap<i64, u16> = HashMap::with_capacity(words.len());
+                    let mut seg_sql = String::with_capacity(48 + words.len() * 8);
+                    seg_sql.push_str("SELECT id, file FROM segments WHERE file IN (");
+                    for (i, word) in words.iter().enumerate() {
+                        file_to_slot.insert(word.file, i as u16);
+                        if i > 0 {
+                            seg_sql.push(',');
+                        }
+                        let _ = write!(seg_sql, "{}", word.file);
+                    }
+                    seg_sql.push(')');
+                    let mut seg_to_slot: HashMap<i64, u16> = HashMap::with_capacity(words.len() * 8);
+                    let mut min_seg = i64::MAX;
+                    let mut max_seg = i64::MIN;
+                    {
+                        let mut seg_stmt = self.store.db.prepare(&seg_sql)?;
+                        let mut seg_rows = seg_stmt.query([])?;
+                        while let Some(row) = seg_rows.next()? {
+                            let seg_id: i64 = row.get(0)?;
+                            let file_id: i64 = row.get(1)?;
+                            if let Some(&slot) = file_to_slot.get(&file_id) {
+                                seg_to_slot.insert(seg_id, slot);
+                                min_seg = min_seg.min(seg_id);
+                                max_seg = max_seg.max(seg_id);
+                            }
+                        }
+                    }
+                    let mut fts_stmt = self.store.db.prepare_cached("SELECT rowid FROM fts WHERE fts MATCH ?")?;
+                    let mut hit_counts = vec![0u16; words.len()];
+                    let mut seen_slot = vec![0u16; words.len()];
+                    for (gen_idx, pattern) in patterns.iter().enumerate() {
+                        let stamp = (gen_idx + 1) as u16;
+                        let mut matched = 0usize;
+                        let mut rows = fts_stmt.query([pattern])?;
+                        while let Some(row) = rows.next()? {
+                            let seg_id: i64 = row.get(0)?;
+                            if seg_id < min_seg || seg_id > max_seg {
+                                continue;
+                            }
+                            if let Some(&slot) = seg_to_slot.get(&seg_id) {
+                                let s = slot as usize;
+                                if seen_slot[s] != stamp {
+                                    seen_slot[s] = stamp;
+                                    hit_counts[s] += 1;
+                                    matched += 1;
+                                    if matched == words.len() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let denom = patterns.len() as f64;
+                    coverage.reserve(words.len());
+                    for (word, &hits) in words.iter().zip(&hit_counts) {
+                        if hits > 0 {
+                            coverage.insert(word.file, f64::from(hits) / denom);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Meaning: score every vector on this query's scale (`meaning`), keep each file's best segment.
+        // Only files reaching `z_gate` or matched by keywords can enter `candidates`, so rows below a conservative
+        // per-modality threshold for non-keyword files are skipped with one float compare and zero hashing.
+        let mut best: HashMap<i64, Best> = HashMap::new();
+        if let (Some(query), Some(matrix)) = (query_vector, &self.matrix) {
+            if query.len() == DIMENSION && !self.row_file_idx.is_empty() {
+                matrix.score_into(query, &mut self.scores_buf);
+                let scores = &self.scores_buf;
+                let (offsets, deviation) = meaning_scale(scores, &self.row_modality, Some(&self.row_sets_scale));
+                let inv_deviation = 1.0 / deviation;
+                let gate_f32 = if z_gate.is_finite() {
+                    [
+                        (offsets[0] + z_gate * deviation - 1e-4) as f32,
+                        (offsets[1] + z_gate * deviation - 1e-4) as f32,
+                        (offsets[2] + z_gate * deviation - 1e-4) as f32,
+                        (offsets[3] + z_gate * deviation - 1e-4) as f32,
+                    ]
+                } else {
+                    [f32::NEG_INFINITY; 4]
+                };
+                let mut word_bits: Vec<u64> = Vec::new();
+                if !words.is_empty() {
+                    word_bits.resize(self.file_ids.len().div_ceil(64), 0);
+                    for word in &words {
+                        if let Some(&idx) = self.file_idx.get(&word.file) {
+                            word_bits[(idx as usize) >> 6] |= 1u64 << (idx & 63);
+                        }
+                    }
+                }
+                let has_words = !word_bits.is_empty();
+                let file_ids = &self.file_ids;
+                let file_kinds = &self.file_kinds;
+                for (row, &score) in scores.iter().enumerate() {
+                    let m = self.row_modality[row] as usize;
+                    let fidx = self.row_file_idx[row] as usize;
+                    if score < gate_f32[m] && (!has_words || (word_bits[fidx >> 6] & (1u64 << (fidx & 63))) == 0) {
+                        continue;
+                    }
+                    if allowed_mask != u8::MAX && !kind_allowed(file_kinds[fidx]) {
+                        continue;
+                    }
+                    let z = (f64::from(score) - offsets[m]) * inv_deviation;
+                    let file = file_ids[fidx];
+                    best.entry(file)
+                        .and_modify(|entry| {
+                            if z > entry.z {
+                                *entry = Best { z, cosine: f64::from(score), row };
+                            }
+                        })
+                        .or_insert(Best { z, cosine: f64::from(score), row });
                 }
             }
         }
@@ -296,7 +435,9 @@ impl Searcher {
                 let z = best.get(&file).map_or(0.0, |best| best.z).max(0.0);
                 let mut score =
                     meaning_weight * z + words_weight * coverage.get(&file).copied().unwrap_or(0.0).powf(1.5);
-                if file_kind.get(&file).is_some_and(|kind| hinted.contains(kind)) {
+                if !hinted.is_empty()
+                    && self.file_idx.get(&file).is_some_and(|&idx| hinted.contains(&self.file_kinds[idx as usize]))
+                {
                     score += 1.0;
                 }
                 (file, score)
@@ -309,11 +450,11 @@ impl Searcher {
         }
         scored.sort_unstable_by(compare);
 
-        let mut word_rank: HashMap<i64, (usize, WordMatch)> = HashMap::new();
+        let mut word_rank: HashMap<i64, (usize, WordMatch)> = HashMap::with_capacity(words.len());
         for (offset, word) in words.iter().enumerate() {
-            word_rank.entry(word.file).or_insert((offset + 1, word.clone()));
+            word_rank.entry(word.file).or_insert((offset + 1, *word));
         }
-        let mut hits = Vec::new();
+        let mut hits = Vec::with_capacity(scored.len().min(limit));
         for (file, score) in scored.into_iter().take(limit) {
             let rank = hits.len();
             let semantic = best.get(&file).copied();
@@ -370,23 +511,21 @@ impl Searcher {
             // Quote the matched words only when they come from the segment we point at, so a PDF hit on page 5 never
             // shows page 2's words. A segment with no place and no text of its own (a screenshot's image vector) can
             // borrow them from its file's OCR text, which describes the same picture.
-            let mut snippet = keyword
-                .filter(|(_, word)| word.segment == segment_id)
-                .and_then(|(_, word)| word.snippet.as_deref())
-                .filter(|snippet| snippet.contains('«'))
-                .map(|snippet| text::excerpt(snippet, 400));
+            let mut snippet = if let Some((_, matched)) = keyword.filter(|(_, word)| word.segment == segment_id) {
+                self.keyword_snippet(&fts_expr, matched.segment, &terms)?
+            } else {
+                None
+            };
             if snippet.is_none() && stored_excerpt.is_none() && loc.is_none() {
-                if let Some((_, matched)) = keyword {
-                    if let Some(found) = matched.snippet.as_deref().filter(|snippet| snippet.contains('«')) {
-                        let matched_kind: Option<String> = self
-                            .store
-                            .db
-                            .prepare_cached("SELECT kind FROM segments WHERE id = ?")?
-                            .query_row([matched.segment], |row| row.get(0))
-                            .optional()?;
-                        if matched_kind.as_deref() != Some(SegmentKind::Name.as_str()) {
-                            snippet = Some(text::excerpt(found, 400));
-                        }
+                if let Some((_, matched)) = keyword.filter(|(_, word)| word.segment != segment_id) {
+                    let matched_kind: Option<String> = self
+                        .store
+                        .db
+                        .prepare_cached("SELECT kind FROM segments WHERE id = ?")?
+                        .query_row([matched.segment], |row| row.get(0))
+                        .optional()?;
+                    if matched_kind.as_deref() != Some(SegmentKind::Name.as_str()) {
+                        snippet = self.keyword_snippet(&fts_expr, matched.segment, &terms)?;
                     }
                 }
             }
@@ -409,6 +548,28 @@ impl Searcher {
             });
         }
         Ok(hits)
+    }
+
+    /// Snippet for one matched segment, using the text as written when normalization changed it.
+    fn keyword_snippet(&self, fts_expr: &str, segment_id: i64, terms: &[String]) -> Result<Option<String>> {
+        if fts_expr.is_empty() {
+            return Ok(None);
+        }
+        let row: Option<(Option<String>, Option<String>)> = self
+            .store
+            .db
+            .prepare_cached(
+                "SELECT snippet(fts, 1, '«', '»', '…', 12), fts.original FROM fts WHERE fts MATCH ? AND fts.rowid = ?",
+            )?
+            .query_row(params![fts_expr, segment_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((sql_snippet, original)) = row else {
+            return Ok(None);
+        };
+        let snippet = original
+            .and_then(|original| text::snippet(&original, terms, 12))
+            .or(sql_snippet);
+        Ok(snippet.filter(|s| s.contains('«')).map(|s| text::excerpt(&s, 400)))
     }
 
     /// Code: the stretch to point at, and the line in it to open at. A name looked up points at the stretch that
@@ -502,39 +663,21 @@ pub fn strong_count(hits: &[SearchHit], ratio: f64) -> usize {
 ///
 /// The scale (the averages and the deviation) comes from the vectors in `sets_scale` (all by default): `search` leaves
 /// out the later pages of long files, which are scored on it but don't move it.
-pub fn meaning(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> Vec<f64> {
-    let counts = |row: usize| sets_scale.is_none_or(|sets| sets[row]);
-    let means = modality_mean_array(scores, modality, sets_scale);
-    let centered: Vec<f64> = scores
-        .iter()
-        .zip(modality)
-        .map(|(score, &modality)| f64::from(*score) - means[modality as usize])
-        .collect();
-    let (mut count, mut sum) = (0.0, 0.0);
-    for (row, value) in centered.iter().enumerate() {
-        if counts(row) {
-            count += 1.0;
-            sum += value;
-        }
-    }
-    let mean = sum / f64::max(count, 1.0);
-    let mut squares = 0.0;
-    for (row, value) in centered.iter().enumerate() {
-        if counts(row) {
-            squares += (value - mean) * (value - mean);
-        }
-    }
-    let deviation = (squares / f64::max(count, 1.0)).sqrt().max(0.02);
-    centered.iter().map(|value| (value - mean) / deviation).collect()
-}
-
-fn modality_mean_array(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> [f64; 4] {
+fn modality_stats(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> ([f64; 4], [usize; 4], [f64; 4]) {
     let mut sum = [0.0f64; 4];
     let mut count = [0usize; 4];
-    for row in 0..scores.len() {
-        if sets_scale.is_none_or(|sets| sets[row]) {
-            let idx = modality[row] as usize;
-            sum[idx] += f64::from(scores[row]);
+    if let Some(sets) = sets_scale {
+        for ((&score, &m), &in_scale) in scores.iter().zip(modality).zip(sets) {
+            if in_scale {
+                let idx = m as usize;
+                sum[idx] += f64::from(score);
+                count[idx] += 1;
+            }
+        }
+    } else {
+        for (&score, &m) in scores.iter().zip(modality) {
+            let idx = m as usize;
+            sum[idx] += f64::from(score);
             count[idx] += 1;
         }
     }
@@ -546,12 +689,47 @@ fn modality_mean_array(scores: &[f32], modality: &[Modality], sets_scale: Option
             means[idx] = sum[idx] / count[idx] as f64;
         }
     }
-    means
+    (sum, count, means)
+}
+
+/// Computes per-modality offsets (`means[m] + mean`) and the shared standard deviation over `sets_scale`.
+fn meaning_scale(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> ([f64; 4], f64) {
+    let (sum, count, means) = modality_stats(scores, modality, sets_scale);
+    let total: usize = count.iter().sum();
+    let centered_sum: f64 = (0..4).map(|idx| sum[idx] - count[idx] as f64 * means[idx]).sum();
+    let mean = centered_sum / total.max(1) as f64;
+    let offsets = [means[0] + mean, means[1] + mean, means[2] + mean, means[3] + mean];
+    let mut squares = 0.0f64;
+    if let Some(sets) = sets_scale {
+        for ((&score, &m), &in_scale) in scores.iter().zip(modality).zip(sets) {
+            if in_scale {
+                let d = f64::from(score) - offsets[m as usize];
+                squares += d * d;
+            }
+        }
+    } else {
+        for (&score, &m) in scores.iter().zip(modality) {
+            let d = f64::from(score) - offsets[m as usize];
+            squares += d * d;
+        }
+    }
+    let deviation = (squares / total.max(1) as f64).sqrt().max(0.02);
+    (offsets, deviation)
+}
+
+pub fn meaning(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> Vec<f64> {
+    let (offsets, deviation) = meaning_scale(scores, modality, sets_scale);
+    let inv_deviation = 1.0 / deviation;
+    scores
+        .iter()
+        .zip(modality)
+        .map(|(&score, &m)| (f64::from(score) - offsets[m as usize]) * inv_deviation)
+        .collect()
 }
 
 /// The average score of each modality for this query. Small groups (< 20 vectors) take the average of all.
 pub fn modality_means(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> HashMap<Modality, f64> {
-    let means = modality_mean_array(scores, modality, sets_scale);
+    let (_, _, means) = modality_stats(scores, modality, sets_scale);
     Modality::ALL.into_iter().map(|modality| (modality, means[modality as usize])).collect()
 }
 
@@ -629,15 +807,22 @@ static KIND_WORDS: LazyLock<Vec<(&'static str, FileKind)>> = LazyLock::new(|| {
     ]
 });
 
+static KIND_EXACT: LazyLock<HashMap<&'static str, FileKind>> = LazyLock::new(|| {
+    KIND_WORDS.iter().copied().collect()
+});
+
+static KIND_PREFIXES: LazyLock<Vec<(&'static str, FileKind)>> = LazyLock::new(|| {
+    KIND_WORDS.iter().copied().filter(|(key, _)| text::inflects(key) && key.chars().count() >= 3).collect()
+});
+
 fn kind_hints_from_words(words: &[String]) -> HashSet<FileKind> {
     words
         .iter()
         .filter_map(|word| {
-            KIND_WORDS.iter().find(|(key, _)| *key == word).map(|(_, kind)| *kind).or_else(|| {
-                KIND_WORDS
-                    .iter()
-                    .find(|(key, _)| text::inflects(key) && key.chars().count() >= 3 && word.starts_with(key))
-                    .map(|(_, kind)| *kind)
+            KIND_EXACT.get(word.as_str()).copied().or_else(|| {
+                text::inflects(word)
+                    .then(|| KIND_PREFIXES.iter().find(|(key, _)| word.starts_with(key)).map(|(_, kind)| *kind))
+                    .flatten()
             })
         })
         .collect()
@@ -783,5 +968,96 @@ mod tests {
         writer.delete(doomed.id).unwrap();
         let hits = searcher.search("", Some(&target), None, 5, 2.0, None, false).unwrap();
         assert!(hits.iter().all(|h| h.path != "/d/f0.txt"));
+    }
+
+    #[test]
+    fn deferred_snippets_and_multiword_coverage_preserve_original_and_ocr_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let mut target = vec![0f32; DIMENSION];
+        target[0] = 1.0;
+        let mut bg = vec![0f32; DIMENSION];
+        bg[1] = 1.0;
+        // 1. Arabic doc where normalized != original (must quote diacritics via text::snippet).
+        let ar = store
+            .insert(&crate::crawler::Candidate {
+                path: "/d/arabic.txt".into(),
+                kind: FileKind::Doc,
+                size: 50,
+                mtime: 1.0,
+                inode: 1,
+                device: 1,
+            })
+            .unwrap();
+        store
+            .add_segment(
+                ar,
+                SegmentKind::Chunk,
+                Modality::Text,
+                Some(1.0),
+                None,
+                None,
+                Some("إِنَّ الْمَكْتَبَةَ الْعَامَّةَ تُغْلَقُ مَسَاءً"),
+                Some(&bg),
+            )
+            .unwrap();
+        // 2. Screenshot whose image vector wins meaning while OCR segment supplies snippet fallback.
+        let shot = store
+            .insert(&crate::crawler::Candidate {
+                path: "/d/shot.png".into(),
+                kind: FileKind::Screenshot,
+                size: 50,
+                mtime: 2.0,
+                inode: 2,
+                device: 1,
+            })
+            .unwrap();
+        store.add_segment(shot, SegmentKind::Image, Modality::Image, None, None, None, None, Some(&target)).unwrap();
+        store
+            .add_segment(
+                shot,
+                SegmentKind::Ocr,
+                Modality::Text,
+                None,
+                None,
+                None,
+                Some("Payment gateway error code TRX50"),
+                None,
+            )
+            .unwrap();
+        // 3. Background files so z-score scale is well-formed.
+        for i in 0..25i64 {
+            let id = store
+                .insert(&crate::crawler::Candidate {
+                    path: format!("/d/bg_{i}.txt"),
+                    kind: FileKind::Doc,
+                    size: 10,
+                    mtime: 1.0,
+                    inode: (i + 10) as u64,
+                    device: 1,
+                })
+                .unwrap();
+            store
+                .add_segment(
+                    id,
+                    SegmentKind::Chunk,
+                    Modality::Text,
+                    Some(1.0),
+                    None,
+                    None,
+                    Some("routine background note payment"),
+                    Some(&bg),
+                )
+                .unwrap();
+        }
+        let mut searcher = Searcher::new(store, true).unwrap();
+        let ar_hits = searcher.search("المكتبة", None, None, 5, 2.0, None, false).unwrap();
+        assert_eq!(ar_hits.len(), 1);
+        assert!(ar_hits[0].excerpt.as_deref().unwrap_or("").contains("«الْمَكْتَبَةَ»"));
+
+        let shot_hits = searcher.search("payment error", Some(&target), None, 5, 2.0, None, false).unwrap();
+        let shot_hit = shot_hits.iter().find(|h| h.path == "/d/shot.png").unwrap();
+        assert_eq!(shot_hit.segment, SegmentKind::Image);
+        assert!(shot_hit.excerpt.as_deref().unwrap_or("").contains("«error»"));
     }
 }

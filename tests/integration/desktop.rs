@@ -976,3 +976,58 @@ fn resuming_starts_the_indexer_at_once() {
     assert_eq!(f.rpc(json!({"op":"pause","paused":false}))["ok"], true);
     wait_for(&|at| at.is_some_and(|at| at > before), "resuming did not start the indexer");
 }
+
+#[test]
+fn the_client_reuses_its_connection_coalesces_stale_searches_and_reconnects() {
+    let mut f = Fixture::new();
+    f.start();
+    // Persistent connection handles many requests in a row and skips superseded queued searches.
+    let mut requests = vec![json!({"op":"status","id":1})];
+    for i in 0..8 {
+        requests.push(json!({"op":"search","query":format!("draft {i}"),"meaning":false,"id":10 + i}));
+    }
+    requests.push(json!({"op":"status","id":99}));
+    let (replies, stderr) = through_client(&f, &requests);
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(replies.len(), requests.len());
+    assert!(replies[0].get("line").is_some());
+    assert!(replies.last().unwrap().get("line").is_some());
+    let final_search = replies.iter().find(|r| r["id"] == 17).unwrap();
+    assert!(final_search.get("skipped").is_none(), "latest search must run: {final_search}");
+    assert!(final_search["hits"].is_array());
+    assert!(
+        replies.iter().any(|r| r["skipped"] == true),
+        "superseded searches in a burst should be skipped: {replies:?}"
+    );
+
+    // Transparent reconnect when the daemon restarts while `recall client` stays open.
+    let mut child =
+        f.command().arg("client").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(stdin, "{}", json!({"op":"status","id":1})).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let first: Value = serde_json::from_str(&line).unwrap();
+    assert!(first.get("line").is_some(), "{first}");
+
+    // Restart the daemon cleanly.
+    if let Some(c) = &mut f.daemon {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    f.daemon = None;
+    let _ = fs::remove_file(f.dir.path().join("recall-for-omarchy.sock"));
+    f.start();
+
+    writeln!(stdin, "{}", json!({"op":"status","id":2})).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let second: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(second["id"], 2);
+    assert!(second.get("line").is_some(), "client should reconnect seamlessly: {second}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

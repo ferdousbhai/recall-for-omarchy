@@ -101,22 +101,37 @@ pub fn name(path: &Path) -> &str {
     path.file_name().and_then(|name| name.to_str()).unwrap_or("")
 }
 
+pub(crate) fn lowercase_cow(text: &str) -> Cow<'_, str> {
+    if text.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    }
+}
+
+pub(crate) fn extension_cow(path: &Path) -> Cow<'_, str> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) => lowercase_cow(ext),
+        None => Cow::Borrowed(""),
+    }
+}
+
 pub fn extension(path: &Path) -> String {
-    path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_lowercase()
+    extension_cow(path).into_owned()
 }
 
 /// What code search reads in the code folders: source files, a repo's docs and settings, and notebooks. Never data
 /// (json, csv, lockfiles, logs), minified bundles, licenses, or anything that looks like a key or a password file.
 pub fn classify_code(path: &Path, options: &IndexOptions) -> Classification {
     let name = name(path);
-    let ext = extension(path);
-    if options.excluded_extensions.contains(&ext) {
+    let ext = extension_cow(path);
+    if !options.excluded_extensions.is_empty() && options.excluded_extensions.contains(ext.as_ref()) {
         return Classification::Skip("excluded type".into());
     }
-    if is_secret(name) {
+    let lower = lowercase_cow(name);
+    if is_secret_lower(lower.as_ref(), ext.as_ref()) {
         return Classification::Skip("key or password file".into());
     }
-    let lower = name.to_lowercase();
     if lower.ends_with(".min.js") || lower.ends_with(".min.mjs") || lower.ends_with(".min.css") {
         return Classification::Skip("minified".into());
     }
@@ -126,29 +141,25 @@ pub fn classify_code(path: &Path, options: &IndexOptions) -> Classification {
     if (ext == "ts" || ext == "mts") && is_mpeg_transport_stream(path) {
         return Classification::Ignore; // a video
     }
-    if SOURCE_EXTENSIONS.contains(ext.as_str())
-        || CODE_TEXT_EXTENSIONS.contains(ext.as_str())
+    if SOURCE_EXTENSIONS.contains(ext.as_ref())
+        || CODE_TEXT_EXTENSIONS.contains(ext.as_ref())
         || ext == "ipynb"
         || CODE_FILE_NAMES.contains(name)
         || name.starts_with("Dockerfile")
     {
         return Classification::Index(FileKind::Code);
     }
-    if CODE_EXTENSIONS.contains(ext.as_str()) {
+    if CODE_EXTENSIONS.contains(ext.as_ref()) {
         return Classification::Skip("data file".into()); // json, csv, lockfiles, logs
     }
     Classification::Ignore
 }
 
-/// Keys, certificates, password and credential files: never read, wherever they are.
-pub fn is_secret(name: &str) -> bool {
-    let lower = name.to_lowercase();
+fn is_secret_lower(lower: &str, ext: &str) -> bool {
     const TYPES: [&str; 15] =
         ["pem", "key", "p12", "pfx", "keystore", "jks", "ppk", "kdbx", "gpg", "asc", "crt", "cer", "der", "p8", "mobileprovision"];
-    if let Some(ext) = Path::new(&lower).extension().and_then(|e| e.to_str()) {
-        if TYPES.contains(&ext) {
-            return true;
-        }
+    if !ext.is_empty() && TYPES.contains(&ext) {
+        return true;
     }
     [
         "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env", "secret", "credential", ".netrc", ".npmrc", ".pypirc",
@@ -158,9 +169,20 @@ pub fn is_secret(name: &str) -> bool {
     .any(|prefix| lower.starts_with(prefix))
 }
 
+/// Keys, certificates, password and credential files: never read, wherever they are.
+pub fn is_secret(name: &str) -> bool {
+    let lower = lowercase_cow(name);
+    let ext = Path::new(lower.as_ref()).extension().and_then(|e| e.to_str()).unwrap_or("");
+    is_secret_lower(lower.as_ref(), ext)
+}
+
+pub(crate) fn is_code_skipped_folder_name(folder: &Path) -> bool {
+    CODE_SKIPPED_FOLDER_NAMES.contains(name(folder))
+}
+
 /// Why code search doesn't go into a folder, or None.
 pub fn code_skip_reason(folder: &Path) -> Option<&'static str> {
-    if CODE_SKIPPED_FOLDER_NAMES.contains(name(folder)) {
+    if is_code_skipped_folder_name(folder) {
         return Some("vendored or built code");
     }
     // A submodule or a worktree (".git" is a file there): someone else's code, or a copy of a repo's own.
@@ -205,8 +227,8 @@ impl MediaType {
 }
 
 pub fn classify(path: &Path, options: &IndexOptions) -> Classification {
-    let ext = extension(path);
-    if options.excluded_extensions.contains(&ext) {
+    let ext = extension_cow(path);
+    if !options.excluded_extensions.is_empty() && options.excluded_extensions.contains(ext.as_ref()) {
         return Classification::Skip("excluded type".into());
     }
     let code = || {
@@ -220,13 +242,13 @@ pub fn classify(path: &Path, options: &IndexOptions) -> Classification {
     if ext == "ts" || ext == "mts" || ext == "m2ts" {
         return if is_mpeg_transport_stream(path) { Classification::Index(FileKind::Video) } else { code() };
     }
-    if DOC_EXTENSIONS.contains(ext.as_str()) {
+    if DOC_EXTENSIONS.contains(ext.as_ref()) {
         return Classification::Index(FileKind::Doc);
     }
-    if CODE_EXTENSIONS.contains(ext.as_str()) {
+    if CODE_EXTENSIONS.contains(ext.as_ref()) {
         return code();
     }
-    match MediaType::from_extension(&ext) {
+    match MediaType::from_extension(ext.as_ref()) {
         Some(MediaType::SourceCode) => code(),
         Some(MediaType::Pdf) => Classification::Index(FileKind::Pdf),
         Some(MediaType::Image) => {
@@ -273,11 +295,17 @@ pub fn skip_reason(folder: &Path, excluded: &[String]) -> Option<&'static str> {
     if name.ends_with(".noindex") {
         return Some(".noindex folder");
     }
-    let path = folder.to_string_lossy();
-    if excluded.iter().any(|skip| path == skip.as_str() || folders::is_inside(&path, skip)) {
-        return Some("excluded folder");
+    if !excluded.is_empty() {
+        let path = folder.to_string_lossy();
+        if excluded.iter().any(|skip| path == skip.as_str() || folders::is_inside(&path, skip)) {
+            return Some("excluded folder");
+        }
     }
     None
+}
+
+pub(crate) fn is_project_marker(name: &str) -> bool {
+    PROJECT_MARKERS.contains(&name)
 }
 
 pub fn is_project_root(folder: &Path) -> bool {
@@ -326,11 +354,11 @@ fn is_numbered_name(name: &str) -> bool {
 
 /// Machine-made names like "clip_000123", "frame-0042" or "3f9a1c0e-…", but not camera names like "IMG_1234".
 pub fn looks_machine_named(stem: &str) -> bool {
-    let name = stem.to_lowercase();
+    let name = lowercase_cow(stem);
     if CAMERA_PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
         return false;
     }
-    is_hex_name(&name) || is_numbered_name(&name)
+    is_hex_name(name.as_ref()) || is_numbered_name(name.as_ref())
 }
 
 /// Folders with hundreds of same-kind, machine-named media files: training data, not someone's own things. They're

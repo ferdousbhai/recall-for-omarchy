@@ -1,6 +1,7 @@
 //! Text the way keyword search keeps it and matches it, so that a word is found however it was typed or extracted;
 //! and what can go wrong with the text read from a PDF page.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use unicode_normalization::char::is_combining_mark;
@@ -10,10 +11,11 @@ use unicode_normalization::UnicodeNormalization;
 pub const INDIC: Range<u32> = 0x0900..0x0E00;
 pub const ARABIC: Range<u32> = 0x0600..0x0700;
 
-/// NFKC (Arabic presentation forms and ligatures become plain letters, full-width becomes ASCII, and Bengali's two
-/// spellings of "ো" become one), invisible formatting characters dropped (Bengali's zero-width joiners, direction
-/// marks), and Arabic the way people type it: no tatweel, no short-vowel marks, one alef.
-pub fn normalized(text: &str) -> String {
+/// Zero-allocation version of [`normalized`] for pure ASCII inputs (NFKC and all stripped codepoints are non-ASCII).
+pub fn normalized_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     for ch in text.nfkc() {
         match ch as u32 {
@@ -24,7 +26,14 @@ pub fn normalized(text: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// NFKC (Arabic presentation forms and ligatures become plain letters, full-width becomes ASCII, and Bengali's two
+/// spellings of "ো" become one), invisible formatting characters dropped (Bengali's zero-width joiners, direction
+/// marks), and Arabic the way people type it: no tatweel, no short-vowel marks, one alef.
+pub fn normalized(text: &str) -> String {
+    normalized_cow(text).into_owned()
 }
 
 /// True for words of scripts that attach endings to words (Bengali, Hindi, Arabic): keyword search matches them as
@@ -47,6 +56,19 @@ pub fn is_word_char(ch: char) -> bool {
 /// digits matches nothing anyone would describe.
 pub fn has_words(text: &str) -> bool {
     let (mut letters, mut others) = (0usize, 0usize);
+    if text.is_ascii() {
+        for &b in text.as_bytes() {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if b.is_ascii_alphabetic() {
+                letters += 1;
+            } else {
+                others += 1;
+            }
+        }
+        return letters > 0 && letters * 4 >= others;
+    }
     for ch in text.chars().filter(|ch| !ch.is_whitespace()) {
         if is_letter_or_mark(ch) {
             letters += 1;
@@ -77,7 +99,27 @@ fn push_folded(ch: char, out: &mut Vec<char>) {
         out.push(ch.to_ascii_lowercase());
         return;
     }
+    let code = ch as u32;
+    // Fast path for plain Arabic letters and dropped Arabic marks (all already NFKC-normal, caseless, and >= 0x0530).
+    match code {
+        0x0640 | 0x064B..=0x065F | 0x0670 => return,
+        0x0622 | 0x0623 | 0x0625 | 0x0671 => {
+            out.push('\u{0627}');
+            return;
+        }
+        0x0621 | 0x0624 | 0x0626..=0x063A | 0x0641..=0x064A => {
+            out.push(ch);
+            return;
+        }
+        _ => {}
+    }
     normalize_char(ch, |norm| {
+        let nc = norm as u32;
+        // Caseless scripts in [0x0590, 0x109F) (Hebrew, Arabic, Indic, Thai, …) never decompose below 0x0530.
+        if (0x0590..0x10A0).contains(&nc) {
+            out.push(norm);
+            return;
+        }
         for piece in norm.to_lowercase() {
             let mut nfd = std::iter::once(piece).nfd();
             if let Some(first) = nfd.next() {
@@ -186,30 +228,40 @@ pub fn snippet(text: &str, terms: &[String], words: usize) -> Option<String> {
     let mut marks: Vec<Range<usize>> = terms.iter().flat_map(|term| matches_in_folded(term, text, &folded)).collect();
     marks.sort_by_key(|mark| mark.start);
     let first = marks.first()?.clone();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let index_of = |byte: usize| chars.iter().position(|(at, _)| *at >= byte).unwrap_or(chars.len());
-    // About `words` words, starting a few before the first match.
-    let (mut start, mut before) = (index_of(first.start), 0);
-    let first_char = start;
-    while start > 0 && before < words / 3 {
-        start -= 1;
-        if chars[start].1.is_whitespace() && start < first_char && !chars[start + 1].1.is_whitespace() {
+    // About `words` words, starting a few before the first match, walking byte indices directly without
+    // collecting every character of `text`.
+    let mut start_byte = first.start;
+    let mut before = 0usize;
+    let mut next_is_ws = text[first.start..].chars().next().is_some_and(char::is_whitespace);
+    for (at, ch) in text[..first.start].char_indices().rev() {
+        if before >= words / 3 {
+            break;
+        }
+        start_byte = at;
+        let ws = ch.is_whitespace();
+        if ws && !next_is_ws {
             before += 1;
         }
+        next_is_ws = ws;
     }
-    if start > 0 || chars.get(start).is_some_and(|(_, ch)| ch.is_whitespace()) {
-        start += 1;
+    if start_byte > 0 || text[start_byte..].chars().next().is_some_and(char::is_whitespace) {
+        if let Some(ch) = text[start_byte..].chars().next() {
+            start_byte += ch.len_utf8();
+        }
     }
-    let (mut end, mut after) = (index_of(first.end), 0);
-    while end < chars.len() && after < words - before {
-        if chars[end].1.is_whitespace() {
+    let mut end_byte = first.end;
+    let mut after = 0usize;
+    let after_limit = words.saturating_sub(before);
+    for (rel, ch) in text[first.end..].char_indices() {
+        if after >= after_limit {
+            break;
+        }
+        if ch.is_whitespace() {
             after += 1;
         }
-        end += 1;
+        end_byte = first.end + rel + ch.len_utf8();
     }
-    let byte = |index: usize| chars.get(index).map(|(at, _)| *at).unwrap_or(text.len());
-    let (start_byte, end_byte) = (byte(start), byte(end));
-    let mut out = if start > 0 { "…".to_string() } else { String::new() };
+    let mut out = if start_byte > 0 { "…".to_string() } else { String::new() };
     let mut cursor = start_byte;
     for mark in &marks {
         if mark.start < start_byte || mark.end > end_byte || mark.start < cursor {
@@ -222,7 +274,7 @@ pub fn snippet(text: &str, terms: &[String], words: usize) -> Option<String> {
         cursor = mark.end;
     }
     out.push_str(&text[cursor..end_byte]);
-    if end < chars.len() {
+    if end_byte < text.len() {
         out.push('…');
     }
     Some(collapse_whitespace(&out))
@@ -243,6 +295,10 @@ pub enum PageTextProblem {
 
 impl PageTextProblem {
     pub fn check(text: &str) -> Option<Self> {
+        // Indic vowel signs and Arabic letters are all non-ASCII.
+        if text.is_ascii() {
+            return None;
+        }
         let (mut vowel_signs, mut misplaced, mut lost) = (0usize, 0usize, 0usize);
         let (mut previous, mut before_previous) = (' ', ' ');
         for ch in text.nfc() {
@@ -282,22 +338,37 @@ fn is_indic_consonant_or_nukta(value: u32) -> bool {
 
 /// How long text is, in characters as people see them (a letter with its marks is one).
 pub fn length_chars(text: &str) -> usize {
+    if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
+        return text.len();
+    }
     use unicode_segmentation::UnicodeSegmentation;
     text.graphemes(true).count()
 }
 
 /// One line, at most `limit` characters: for result lists.
 pub fn excerpt(text: &str, limit: usize) -> String {
-    let line = collapse_whitespace(text);
-    if length_chars(&line) > limit {
-        prefix(&line, limit).to_string() + "…"
-    } else {
-        line
+    let mut line = collapse_whitespace(text);
+    if line.is_ascii() {
+        // `collapse_whitespace` replaces all whitespace (including `\r`) with `' '`, so every byte is one grapheme.
+        if line.len() > limit {
+            line.truncate(limit);
+            line.push('…');
+        }
+        return line;
     }
+    use unicode_segmentation::UnicodeSegmentation;
+    if let Some((at, _)) = line.grapheme_indices(true).nth(limit) {
+        line.truncate(at);
+        line.push('…');
+    }
+    line
 }
 
 /// The first `limit` characters of `text`, as people see them.
 pub fn prefix(text: &str, limit: usize) -> &str {
+    if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
+        return &text[..limit.min(text.len())];
+    }
     use unicode_segmentation::UnicodeSegmentation;
     match text.grapheme_indices(true).nth(limit) {
         Some((at, _)) => &text[..at],
@@ -367,5 +438,46 @@ mod tests {
         assert!(has_words("The tenant may keep one cat."));
         assert!(has_words("বাড়ি ভাড়ার চুক্তিপত্র"));
         assert!(!has_words("12.5, 13.1, 14.0, 15.2, 16.8, 17.3, 18.9"));
+    }
+
+    #[test]
+    fn ascii_fast_paths_and_folded_ranges_match_unicode_rules() {
+        // ASCII fast path for normalized_cow borrows without allocating.
+        assert!(matches!(normalized_cow("plain ASCII 123!"), Cow::Borrowed("plain ASCII 123!")));
+        assert_eq!(normalized_cow("café").as_ref(), "café");
+        // `\r\n` is a single UAX #29 grapheme cluster; verify fast path delegates cleanly when `\r` is present.
+        assert_eq!(length_chars("a\r\nb"), 3);
+        assert_eq!(prefix("a\r\nb", 2), "a\r\n");
+        assert_eq!(excerpt("hello\r\n  world   from\trecall", 11), "hello world…");
+        assert_eq!(snippet("cat jumps over fence", &["cat".into()], 12).as_deref(), Some("«cat» jumps over fence"));
+        assert_eq!(snippet("  cat", &["cat".into()], 12).as_deref(), Some("… «cat»"));
+
+        // Verify push_folded's fast paths match the general NFKC + lowercase + NFD rule across every BMP codepoint.
+        for cp in 0x0530u32..=0x109Fu32 {
+            let Some(ch) = char::from_u32(cp) else { continue };
+            let mut fast = Vec::new();
+            push_folded(ch, &mut fast);
+            let mut slow = Vec::new();
+            normalize_char(ch, |norm| {
+                for piece in norm.to_lowercase() {
+                    let mut nfd = std::iter::once(piece).nfd();
+                    if let Some(first) = nfd.next() {
+                        if (first as u32) < 0x0530 {
+                            if !is_combining_mark(first) {
+                                slow.push(first);
+                            }
+                            for c in nfd {
+                                if !is_combining_mark(c) {
+                                    slow.push(c);
+                                }
+                            }
+                        } else {
+                            slow.push(piece);
+                        }
+                    }
+                }
+            });
+            assert_eq!(fast, slow, "mismatch at U+{cp:04X}");
+        }
     }
 }

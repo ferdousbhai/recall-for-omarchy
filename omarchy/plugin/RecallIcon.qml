@@ -16,11 +16,16 @@ Canvas {
     origin.x: icon.width / 2
     xScale: icon.directional && icon.LayoutMirroring.enabled ? -1 : 1
   }
-  onNameChanged: requestPaint()
-  onInkChanged: requestPaint()
-  onWidthChanged: requestPaint()
-  onHeightChanged: requestPaint()
+  function repaintIfVisible() {
+    if (visible && width > 0 && height > 0) requestPaint()
+  }
+  onNameChanged: repaintIfVisible()
+  onInkChanged: repaintIfVisible()
+  onWidthChanged: repaintIfVisible()
+  onHeightChanged: repaintIfVisible()
+  onVisibleChanged: repaintIfVisible()
   onPaint: {
+    if (!visible || width <= 0 || height <= 0) return
     var c = getContext("2d")
     c.reset()
     c.scale(width / 24, height / 24)

@@ -40,32 +40,45 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
     let mut report = CrawlReport::default();
     let mut project_roots: HashSet<String> = HashSet::new();
     let mut repos = GitRepos::default();
-    let mut found: Vec<Candidate> = Vec::new();
+    let mut found: Vec<(Candidate, bool)> = Vec::new();
     let mut found_paths: HashSet<String> = HashSet::new(); // a folder inside another root would be walked twice
     let root_paths: HashSet<String> = roots.iter().map(|root| root.to_string_lossy().into_owned()).collect();
 
     for root in roots {
         let root_text = root.to_string_lossy().into_owned();
-        if options.code {
-            repos.enter_root(&root_text);
-        } else if rules::is_project_root(root) {
-            project_roots.insert(root_text.clone());
-        }
+        let initial_repo = if options.code { repos.enter_root(&root_text) } else { None };
         // A skip applies inside the chosen folders that contain it: a folder chosen inside a skipped one is walked
         // whole. The walk reports real paths (where a root goes through a symlink).
-        let real = folders::real_path(&root_text);
-        let skips: Vec<String> = options
-            .excluded_folders
-            .iter()
-            .filter(|skip| folders::is_inside(skip, &root_text) || folders::is_inside(skip, &real))
-            .flat_map(|skip| [skip.clone(), folders::real_path(skip)])
-            .collect();
-        let mut stack = vec![root.clone()];
-        while let Some(folder) = stack.pop() {
+        let skips: Vec<String> = if options.excluded_folders.is_empty() {
+            Vec::new()
+        } else {
+            let real = folders::real_path(&root_text);
+            options
+                .excluded_folders
+                .iter()
+                .filter(|skip| folders::is_inside(skip, &root_text) || folders::is_inside(skip, &real))
+                .flat_map(|skip| [skip.clone(), folders::real_path(skip)])
+                .collect()
+        };
+        let mut stack: Vec<(PathBuf, bool, Option<String>)> = vec![(root.clone(), false, initial_repo)];
+        while let Some((folder, mut in_project, current_repo)) = stack.pop() {
             let Ok(entries) = fs::read_dir(&folder) else { continue };
             let mut children: Vec<_> = entries.flatten().collect();
+            // Detect project roots straight from the directory entries we already read instead of issuing 14 `stat()`
+            // syscalls per folder; skip completely once an ancestor is already known to be a project root.
+            if !options.code && !in_project {
+                let is_proj = children.iter().any(|entry| {
+                    let fname = entry.file_name();
+                    fname.to_str().is_some_and(rules::is_project_marker)
+                        && (entry.file_type().is_ok_and(|ft| !ft.is_symlink()) || entry.path().exists())
+                });
+                if is_proj {
+                    in_project = true;
+                    project_roots.insert(folder.to_string_lossy().into_owned());
+                }
+            }
             children.sort_by_key(|entry| entry.file_name());
-            let mut subfolders = Vec::new();
+            let mut subfolders: Vec<(PathBuf, bool, Option<String>)> = Vec::new();
             for entry in children {
                 let name = entry.file_name();
                 if name.to_string_lossy().starts_with('.') {
@@ -74,19 +87,29 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
                 let path = entry.path();
                 let Ok(file_type) = entry.file_type() else { continue };
                 if file_type.is_dir() {
-                    let reason = rules::skip_reason(&path, &skips)
-                        .or_else(|| if options.code { rules::code_skip_reason(&path) } else { None });
-                    if let Some(reason) = reason {
+                    if let Some(reason) = rules::skip_reason(&path, &skips) {
                         *report.skipped_folders.entry(reason.into()).or_default() += 1;
                         continue;
                     }
-                    let text = path.to_string_lossy().into_owned();
+                    let mut child_repo = current_repo.clone();
                     if options.code {
-                        repos.enter(&text);
-                    } else if rules::is_project_root(&path) {
-                        project_roots.insert(text);
+                        if rules::is_code_skipped_folder_name(&path) {
+                            *report.skipped_folders.entry("vendored or built code".into()).or_default() += 1;
+                            continue;
+                        }
+                        if let Ok(git_meta) = fs::metadata(path.join(".git")) {
+                            if git_meta.is_file() {
+                                *report.skipped_folders.entry("submodule or worktree".into()).or_default() += 1;
+                                continue;
+                            }
+                            if git_meta.is_dir() {
+                                let text = path.to_string_lossy().into_owned();
+                                repos.enter_dir(&text);
+                                child_repo = Some(text);
+                            }
+                        }
                     }
-                    subfolders.push(path);
+                    subfolders.push((path, in_project, child_repo));
                     continue;
                 }
                 let classification =
@@ -110,7 +133,7 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
                 let text = path.to_string_lossy().into_owned();
                 if options.code {
                     // Too big to be written by hand; a notebook's file holds its outputs too.
-                    let limit = if rules::extension(&path) == "ipynb" {
+                    let limit = if rules::extension_cow(&path) == "ipynb" {
                         options.max_notebook_bytes
                     } else {
                         options.max_code_bytes
@@ -119,7 +142,7 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
                         *report.skipped.entry("too big to be written by hand".into()).or_default() += 1;
                         continue;
                     }
-                    if repos.ignores(&text) {
+                    if repos.ignores_in(current_repo.as_deref(), &text) {
                         *report.skipped.entry("ignored by git".into()).or_default() += 1;
                         continue;
                     }
@@ -127,14 +150,17 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
                 if !found_paths.insert(text.clone()) {
                     continue;
                 }
-                found.push(Candidate {
-                    path: text,
-                    kind,
-                    size: info.len() as i64,
-                    mtime: info.mtime() as f64 + info.mtime_nsec() as f64 / 1e9,
-                    inode: info.ino(),
-                    device: info.dev(),
-                });
+                found.push((
+                    Candidate {
+                        path: text,
+                        kind,
+                        size: info.len() as i64,
+                        mtime: info.mtime() as f64 + info.mtime_nsec() as f64 / 1e9,
+                        inode: info.ino(),
+                        device: info.dev(),
+                    },
+                    in_project,
+                ));
             }
             // Depth first, in name order.
             stack.extend(subfolders.into_iter().rev());
@@ -142,7 +168,8 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
     }
 
     // Inside a code project only screenshots count (assets, fixtures and datasets don't).
-    let mut in_project: HashMap<String, bool> = HashMap::new();
+    // When multiple overlapping roots are given, a later root can reveal a project root above an earlier root's files.
+    let mut in_project_memo: HashMap<String, bool> = HashMap::new();
     fn is_in_project(folder: &str, roots: &HashSet<String>, memo: &mut HashMap<String, bool>) -> bool {
         if let Some(known) = memo.get(folder) {
             return *known;
@@ -152,12 +179,13 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
         memo.insert(folder.to_string(), answer);
         answer
     }
-    let mut kept = Vec::new();
-    for file in found {
-        if !options.code
+    let check_cross_roots = !options.code && roots.len() > 1 && !project_roots.is_empty();
+    let mut kept = Vec::with_capacity(found.len());
+    for (file, in_proj) in found {
+        let inside_project = !options.code
             && file.kind != FileKind::Screenshot
-            && is_in_project(folders::parent(&file.path), &project_roots, &mut in_project)
-        {
+            && (in_proj || (check_cross_roots && is_in_project(folders::parent(&file.path), &project_roots, &mut in_project_memo)));
+        if inside_project {
             *report.skipped.entry("inside a code project".into()).or_default() += 1;
         } else {
             kept.push(file);
@@ -167,23 +195,30 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
     if !options.include_datasets && !options.code {
         let files: Vec<(String, String, FileKind)> = kept
             .iter()
-            .map(|file| {
+            .filter(|file| matches!(file.kind, FileKind::Image | FileKind::Audio | FileKind::Video))
+            .filter_map(|file| {
+                let parent = folders::parent(&file.path);
+                if root_paths.contains(parent) {
+                    return None;
+                }
                 let path = Path::new(&file.path);
                 let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                (folders::parent(&file.path).to_string(), stem, file.kind)
+                Some((parent.to_string(), stem, file.kind))
             })
             .collect();
-        let datasets = rules::dataset_folders(&files, &root_paths, 300);
-        if !datasets.is_empty() {
-            kept.retain(|file| {
-                let skip = datasets.contains_key(folders::parent(&file.path))
-                    && matches!(file.kind, FileKind::Image | FileKind::Audio | FileKind::Video);
-                if skip {
-                    *report.skipped.entry("dataset".into()).or_default() += 1;
-                }
-                !skip
-            });
-            report.datasets = datasets.into_iter().collect();
+        if !files.is_empty() {
+            let datasets = rules::dataset_folders(&files, &root_paths, 300);
+            if !datasets.is_empty() {
+                kept.retain(|file| {
+                    let skip = datasets.contains_key(folders::parent(&file.path))
+                        && matches!(file.kind, FileKind::Image | FileKind::Audio | FileKind::Video);
+                    if skip {
+                        *report.skipped.entry("dataset".into()).or_default() += 1;
+                    }
+                    !skip
+                });
+                report.datasets = datasets.into_iter().collect();
+            }
         }
     }
     report.candidates = kept;
@@ -197,19 +232,16 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
 struct GitRepos {
     /// Repo folder → the files git keeps in it (paths relative to it), or None when git couldn't say.
     files: HashMap<String, Option<HashSet<String>>>,
-    /// Folder → the repo it's in (None: none), as the walk found them.
-    repo_of: HashMap<String, Option<String>>,
 }
 
 impl GitRepos {
     /// A chosen folder: a repo itself, or inside one (a repo's subfolder chosen on its own).
-    fn enter_root(&mut self, path: &str) {
+    fn enter_root(&mut self, path: &str) -> Option<String> {
         let mut folder = path.to_string();
         loop {
             if Path::new(&folder).join(".git").exists() {
-                self.files.insert(folder.clone(), git_files(&folder));
-                self.repo_of.insert(path.to_string(), Some(folder));
-                return;
+                self.files.entry(folder.clone()).or_insert_with(|| git_files(&folder));
+                return Some(folder);
             }
             let parent = folders::parent(&folder).to_string();
             if parent == folder || parent.len() <= 1 {
@@ -217,32 +249,18 @@ impl GitRepos {
             }
             folder = parent;
         }
-        self.repo_of.insert(path.to_string(), None);
+        None
     }
 
-    /// A folder the walk goes into: a repo of its own when it has a .git folder.
-    fn enter(&mut self, path: &str) {
-        if Path::new(path).join(".git").is_dir() {
-            self.files.insert(path.to_string(), git_files(path));
-            self.repo_of.insert(path.to_string(), Some(path.to_string()));
-        }
+    /// Records a nested git repo directory discovered during the walk.
+    fn enter_dir(&mut self, path: &str) {
+        self.files.entry(path.to_string()).or_insert_with(|| git_files(path));
     }
 
-    /// The repo `folder` is in, from the closest folder the walk has seen.
-    fn repo(&mut self, folder: &str) -> Option<String> {
-        if let Some(known) = self.repo_of.get(folder) {
-            return known.clone();
-        }
-        let parent = folders::parent(folder).to_string();
-        let answer = if parent != folder && parent.len() > 1 { self.repo(&parent) } else { None };
-        self.repo_of.insert(folder.to_string(), answer.clone());
-        answer
-    }
-
-    /// Whether git ignores the file at `path` (in a repo whose files git listed).
-    fn ignores(&mut self, path: &str) -> bool {
-        let Some(repo) = self.repo(folders::parent(path)) else { return false };
-        let Some(Some(kept)) = self.files.get(&repo) else { return false };
+    /// Whether git ignores the file at `path` inside `repo`.
+    fn ignores_in(&self, repo: Option<&str>, path: &str) -> bool {
+        let Some(repo) = repo else { return false };
+        let Some(Some(kept)) = self.files.get(repo) else { return false };
         let prefix = if repo.ends_with('/') { repo.len() } else { repo.len() + 1 };
         path.get(prefix..).is_none_or(|rel| !kept.contains(rel))
     }

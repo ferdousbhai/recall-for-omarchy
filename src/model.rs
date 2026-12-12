@@ -33,7 +33,16 @@ impl FileKind {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
+        match text {
+            "screenshot" => Some(Self::Screenshot),
+            "image" => Some(Self::Image),
+            "pdf" => Some(Self::Pdf),
+            "doc" => Some(Self::Doc),
+            "audio" => Some(Self::Audio),
+            "video" => Some(Self::Video),
+            "code" => Some(Self::Code),
+            _ => None,
+        }
     }
 
     /// The order of the first indexing pass: what people look for most comes first.
@@ -94,7 +103,19 @@ impl SegmentKind {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
+        match text {
+            "name" => Some(Self::Name),
+            "image" => Some(Self::Image),
+            "ocr" => Some(Self::Ocr),
+            "page" => Some(Self::Page),
+            "page_image" => Some(Self::PageImage),
+            "chunk" => Some(Self::Chunk),
+            "audio" => Some(Self::Audio),
+            "frame" => Some(Self::Frame),
+            "lines" => Some(Self::Lines),
+            "cells" => Some(Self::Cells),
+            _ => None,
+        }
     }
 }
 
@@ -121,7 +142,12 @@ impl Modality {
     }
 
     pub fn parse(text: &str) -> Self {
-        Self::ALL.into_iter().find(|modality| modality.as_str() == text).unwrap_or(Self::None)
+        match text {
+            "text" => Self::Text,
+            "image" => Self::Image,
+            "audio" => Self::Audio,
+            _ => Self::None,
+        }
     }
 }
 

@@ -24,9 +24,11 @@ ScrollView {
     index_on_battery: battery.checked,
     encoder_idle_seconds: idle.value
   })
+  // Cached snapshot of the saved config so typing does not re-serialize `config` on every keystroke.
+  readonly property string storedSnapshot: JSON.stringify(form.stored(config))
   // Unsaved means the content differs from what was saved, not that something was typed: editing a field back to
   // its saved value is clean again, and so is whitespace the daemon would never see.
-  readonly property bool dirty: loaded && JSON.stringify(edited) !== JSON.stringify(form.stored(config))
+  readonly property bool dirty: loaded && JSON.stringify(edited) !== storedSnapshot
 
   function stored(settings: var): var {
     var s = settings || {}

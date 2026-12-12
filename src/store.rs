@@ -309,11 +309,12 @@ impl Store {
     pub fn requeue_as(&self, id: i64, file: &Candidate) -> Result<()> {
         self.keep_vectors(id)?;
         self.delete_segments(id, true)?;
-        self.db.execute(
-            "UPDATE files SET kind = ?, size = ?, mtime = ?, inode = ?, device = ?, state = 'pending', detail = NULL, \
-             info = NULL, indexed_at = NULL WHERE id = ?",
-            params![file.kind.as_str(), file.size, file.mtime, file.inode as i64, file.device as i64, id],
-        )?;
+        self.db
+            .prepare_cached(
+                "UPDATE files SET kind = ?, size = ?, mtime = ?, inode = ?, device = ?, state = 'pending', \
+                 detail = NULL, info = NULL, indexed_at = NULL WHERE id = ?",
+            )?
+            .execute(params![file.kind.as_str(), file.size, file.mtime, file.inode as i64, file.device as i64, id])?;
         Ok(())
     }
 
@@ -351,9 +352,11 @@ impl Store {
     /// Same inode, size and date at a new path: a move or rename. Only the path changes; nothing is re-embedded.
     pub fn move_to(&self, id: i64, path: &str) -> Result<()> {
         self.db.prepare_cached("UPDATE files SET path = ? WHERE id = ?")?.execute(params![path, id])?;
+        let name = name_text(path);
+        let folder = folder_text(path);
         self.db.prepare_cached(
             "UPDATE fts SET name = ?, body = ? WHERE rowid IN (SELECT id FROM segments WHERE file = ? AND kind = 'name')",
-        )?.execute(params![text::normalized(&name_text(path)), text::normalized(&folder_text(path)), id])?;
+        )?.execute(params![text::normalized_cow(&name).as_ref(), text::normalized_cow(&folder).as_ref(), id])?;
         Ok(())
     }
 
@@ -491,29 +494,39 @@ impl Store {
             "INSERT INTO segments(file, kind, modality, loc, loc_end, excerpt, vec) VALUES(?, ?, ?, ?, ?, ?, ?)",
         )?.execute(params![file, kind.as_str(), modality.as_str(), loc, loc_end, excerpt, blob])?;
         if let Some(text) = text.filter(|text| !text.is_empty()) {
-            let (body, original) = keyword_text(text);
+            let body = text::normalized_cow(text);
+            let original = (body.as_ref() != text).then_some(text);
             self.db.prepare_cached(
                 "INSERT INTO fts(rowid, name, body, original) VALUES(?, '', ?, ?)",
-            )?.execute(params![self.db.last_insert_rowid(), body, original])?;
+            )?.execute(params![self.db.last_insert_rowid(), body.as_ref(), original])?;
         }
         Ok(())
     }
 
     fn add_name_row(&self, file: i64, path: &str) -> Result<()> {
         self.db.prepare_cached("INSERT INTO segments(file, kind, modality) VALUES(?, 'name', 'none')")?.execute([file])?;
+        let name = name_text(path);
+        let folder = folder_text(path);
         self.db.prepare_cached("INSERT INTO fts(rowid, name, body) VALUES(?, ?, ?)")?.execute(params![
             self.db.last_insert_rowid(),
-            text::normalized(&name_text(path)),
-            text::normalized(&folder_text(path)),
+            text::normalized_cow(&name).as_ref(),
+            text::normalized_cow(&folder).as_ref(),
         ])?;
         Ok(())
     }
 
     fn delete_segments(&self, file: i64, keeping_name: bool) -> Result<()> {
-        let filter = if keeping_name { "AND kind != 'name'" } else { "" };
-        self.db
-            .execute(&format!("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ? {filter})"), [file])?;
-        self.db.execute(&format!("DELETE FROM segments WHERE file = ? {filter}"), [file])?;
+        if keeping_name {
+            self.db
+                .prepare_cached("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ? AND kind != 'name')")?
+                .execute([file])?;
+            self.db.prepare_cached("DELETE FROM segments WHERE file = ? AND kind != 'name'")?.execute([file])?;
+        } else {
+            self.db
+                .prepare_cached("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ?)")?
+                .execute([file])?;
+            self.db.prepare_cached("DELETE FROM segments WHERE file = ?")?.execute([file])?;
+        }
         Ok(())
     }
 
