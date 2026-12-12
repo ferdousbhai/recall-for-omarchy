@@ -1,36 +1,18 @@
-# Keys the build trusts
+# Bootstrap signing keys
 
-`bin/arch-run` builds and verifies the packages in a fresh Arch root unpacked
-from a tarball it downloads. Before unpacking, `bin/verify-bootstrap` checks
-the tarball's detached signature (`<tarball>.sig`, beside it on the mirror)
-against the one key pinned here for that architecture, in a keyring made for
-the check. No signature, a bad one, or another key: nothing is unpacked.
+`bin/arch-run` builds and verifies packages in a fresh Arch root tarball. Before unpacking, `bin/verify-bootstrap` checks `<tarball>.sig` in an isolated keyring against the architecture's pinned key below; missing, invalid, or mismatched signatures abort unpack.
 
 | File | Signs | Primary key fingerprint | Owner |
 | --- | --- | --- | --- |
-| `archlinux-release.asc` | `archlinux-bootstrap-x86_64.tar.zst` (x86_64) | `3E80CA1A8B89F69CBA57D98A76A5EF9054449A5C` | Pierre Schmitz <pierre@archlinux.org>, Arch Linux's release engineer |
-| `archlinuxarm-build.asc` | `ArchLinuxARM-aarch64-latest.tar.gz` (aarch64) | `68B3537F39A313B3E574D06777193F152BDBE6A6` | Arch Linux ARM Build System <builder@archlinuxarm.org> |
+| `archlinux-release.asc` | `archlinux-bootstrap-x86_64.tar.zst` | `3E80CA1A8B89F69CBA57D98A76A5EF9054449A5C` | Pierre Schmitz `<pierre@archlinux.org>` |
+| `archlinuxarm-build.asc` | `ArchLinuxARM-aarch64-latest.tar.gz` | `68B3537F39A313B3E574D06777193F152BDBE6A6` | Arch Linux ARM Build System `<builder@archlinuxarm.org>` |
 
-The fingerprints are also written in `bin/arch-run`; `tests/release_security_test.py`
-fails when the files, this table, and the script disagree.
+`tests/release_security_test.py` enforces agreement between these `.asc` files, this table, and `bin/arch-run`.
 
-## Where they came from (2026-12-11)
+## Provenance (2026-12-11) and rotation
 
-Each file is a minimal export (`gpg --export-options export-minimal --armor
---export <fingerprint>`) of the key as the distribution's own keyring package
-ships it (`archlinux-keyring` and `archlinuxarm-keyring`), compared with
-independent sources:
+Exported minimal (`gpg --export-options export-minimal --armor --export <fingerprint>`) from `archlinux-keyring` / `archlinuxarm-keyring` and cross-checked against:
+- Arch Linux: <https://archlinux.org/download/>, WKD for `pierre@archlinux.org`, <https://keys.openpgp.org>
+- Arch Linux ARM: <https://archlinuxarm.org/about/package-signing>, <https://keyserver.ubuntu.com>
 
-- Arch Linux: the fingerprint printed on <https://archlinux.org/download/>
-  ("PGP fingerprint"), Arch's Web Key Directory for `pierre@archlinux.org`, and
-  <https://keys.openpgp.org>.
-- Arch Linux ARM: the build system key's fingerprint printed on
-  <https://archlinuxarm.org/about/package-signing> and
-  <https://keyserver.ubuntu.com>.
-
-## When a check starts failing
-
-A project that changes its release key says so on the pages above. Replace
-the file from the new keyring package, check the fingerprint against two of
-those sources again, and update the table, `bin/arch-run`, and the date here
-in one commit.
+On key rotation: export the new key from its keyring package, verify against two independent sources above, and update the `.asc` file, this table, `bin/arch-run`, and the date in one commit.

@@ -1,31 +1,26 @@
 # Optional shared inference API
 
-Recall owns one lazy inference worker and keeps the pinned model files present. Text requests need only the text model. Media upgrades replace the text-only worker. Idle inference unloads according to `encoder_idle_seconds`.
+Recall owns one lazy inference worker shared by file/code indexing and external local apps. Text queries load only the text model; media requests upgrade the worker. Idle workers unload after `encoder_idle_seconds`.
 
 ## Model files
 
-By default the weights are in the standard Hugging Face hub cache: `$HF_HUB_CACHE`, then `$HUGGINGFACE_HUB_CACHE`, `$HF_HOME/hub`, `$XDG_CACHE_HOME/huggingface/hub` and `~/.cache/huggingface/hub`, the order llama.cpp uses. The service reads these from its own environment, which is the systemd user manager's rather than your shell's; set them in `~/.config/environment.d/` if you move the cache. `recall config` and `recall capabilities` show the resulting `models_directory`.
+- **Cache resolution order** (matches llama.cpp): `$HF_HUB_CACHE`, `$HUGGINGFACE_HUB_CACHE`, `$HF_HOME/hub`, `$XDG_CACHE_HOME/huggingface/hub`, `~/.cache/huggingface/hub`.
+  - **Systemd env gotcha**: The daemon reads these from the systemd user manager, not your interactive shell. Set overrides in `~/.config/environment.d/`. Check the resolved path with `recall config` or `recall capabilities`.
+- **Layout (`models--ggml-org--embeddinggemma-2-GGUF/`)**: `blobs/<sha256>`, relative symlinks in `snapshots/<revision>/<file>`, and `refs/main`. Downloads stage to `blobs/<sha256>.incomplete` under `.locks/` and verify SHA-256 before moving into place. `refs/main` is written only if absent (llama.cpp reads it; Recall never does).
+- **Revision pinning (`src/model_files.rs`)**: Recall loads only its pinned `snapshots/<revision>`, never `main` (changing weights invalidates existing vector indexes). At startup it checksums the snapshot; bad symlinks are removed (blobs kept), bad regular files are renamed `<file>.invalid`, and correct files re-download. Uninstalling leaves the HF cache untouched.
+- **Custom `models_directory`**: Default is not persisted in `settings.json` (legacy `~/.local/share/recall/Models` and any HF cache snapshot of this model resolve as default; legacy files migrate via verify + hardlink/copy on startup before deleting old names). Any other path is treated as a plain folder (hard-linked from HF cache if present, else downloaded there). Reset with `recall config set models_directory null`.
 
-The layout is the one `hf` writes, in `models--ggml-org--embeddinggemma-2-GGUF/`: `blobs/<sha256>`, `snapshots/<revision>/<file>` as relative symlinks, and `refs/main`. Downloads go to `blobs/<sha256>.incomplete` under `hf`'s lock in `.locks/`, and are SHA-256 verified before the blob and then the symlink appear. `refs/main` is written only if no tool has written it, because llama.cpp finds a cached repository through its refs; Recall itself never reads refs.
+## External app rules
 
-Recall uses only `snapshots/<revision>` at the revision pinned in `src/model_files.rs`, never `main`: upstream's `main` already differs from the pinned media file, and other weights would invalidate indexes. The service checksums what's in the snapshot when it starts, since any tool can write there. A wrong link is removed (its blob stays) and a wrong regular file is renamed to `<file>.invalid`; the right file is then downloaded. Recall deletes nothing else in the cache, and uninstalling leaves it alone. Deleting the repository with `hf` or by hand makes the service download it again while folders are selected.
+- Every consuming app must work without Recall: request meaning search explicitly with a bounded background timeout and fall back to native text search whenever Recall is missing, busy, warming up, incompatible, or errors.
+- Hosted/remote apps are out of scope. Other local apps may read cached model files read-only; use this socket API to share Recall's worker and vector cache.
 
-`models_directory` isn't saved while it follows the default. These saved values also mean the default: the old `~/.local/share/recall/Models`, and a snapshot of this model at any revision in the current cache. A snapshot in another hub cache follows the pinned revision there. Any other folder is honoured as a plain folder of files: nothing else is searched when one is missing, a copy in the cache is hard-linked into it when possible, and otherwise it is downloaded there. `recall config set models_directory null` returns to the default.
+## Socket API (`src/desktop/shared.rs`)
 
-An earlier default install moves over when the service starts: each file in the old folder is verified and linked (or, across filesystems, copied) into the cache, and the old names go only once all are in, so one complete folder is in use throughout. If the cache can't be written the old folder stays in use and the move is tried again at the next start. A file that fails its checksum is renamed to `<file>.invalid` and downloaded afresh.
+Owner-only Unix socket: `$XDG_RUNTIME_DIR/recall-for-omarchy.sock` (fallback `/run/user/UID/recall-for-omarchy.sock`). Newline-delimited JSON; external calls send `api: 1` (reject incompatible versions). `recall capabilities` reports supported ops, `model_repository`, `model_revision`, and `models_directory`.
 
-## Other applications
-
-Other applications must remain usable without Recall. They request meaning search explicitly, use a bounded background wait, and retain their native text search when the service is missing, incompatible, busy, warming up, or fails. They can load the cached files with their own runtime, read-only; to share Recall's worker and vectors, use this API.
-
-## API
-
-The owner-only Unix socket is `$XDG_RUNTIME_DIR/recall-for-omarchy.sock` (fallback `/run/user/UID/recall-for-omarchy.sock`). Requests and responses are newline-delimited JSON. External requests include `api: 1`; reject incompatible versions. `recall capabilities` reports supported operations, the pinned model source, `model_repository`, `model_revision` and `models_directory`.
-
-`records.search` accepts `collection`, `query`, `records`, and `limit` (at most 32). Each record has a unique string `id`, `title`, and `text`; optional `kind: image|audio` requires an absolute local `path`. Each batch contains at most 32 records. Responses contain `api`, `meaning: true`, `source`, and scored `hits` with IDs. Errors contain `error` and must cause fallback. Clients merge chunk scores and validate every returned ID against the supplied records.
-
-Supply a fresh, authorized record set for every query; only those IDs can be returned, so account, list, album, and period filtering stay with the caller. Collection names isolate app caches (ASCII letters, digits, and `-_.:`, up to 128 characters). The cache stores vectors, IDs, source fingerprints, and content digests rather than record plaintext. Cached vectors recompute when content, media file metadata, or the model source changes.
-
-`records.forget` removes a collection's cached vectors, optionally just supplied `ids` (up to 256 per request). `recall forget COLLECTION` clears a collection. `recall rank COLLECTION QUERY` reads a JSON record array on stdin (32 MiB maximum), batches requests, and returns the top 100 hits on demand without indexing files.
-
-Internal Recall file/code indexing also delegates embeddings through this socket, so indexing and app search share the worker. Standalone engine commands remain supported. Hosted applications are outside this integration.
+- **`records.search`**: `{api: 1, op: "records.search", collection, query, records, limit}` (max 32 records/batch, max 32 limit). Each record needs unique string `id`, `title`, `text`, plus optional `kind: "image"|"audio"` with absolute local `path`. Returns `{api, meaning: true, source, hits}` or `{error}` (trigger fallback).
+  - **Authorization boundary**: Always pass the caller's fresh authorized record set; Recall only scores and returns supplied IDs, keeping account/album/date filtering in the caller. Validate returned IDs against the supplied set.
+  - **Cache**: Keyed by `collection` (`[A-Za-z0-9-_.:]`, <=128 chars). Stores vectors, IDs, source fingerprints, and content digests (never plaintext). Recomputes automatically when content, media metadata, or model changes.
+- **`records.forget`**: Clears cached vectors for `collection`, or only specified `ids` (max 256/request). CLI equivalent: `recall forget COLLECTION`.
+- **`recall rank COLLECTION QUERY`**: Reads a JSON record array on stdin (<=32 MiB), batches `records.search`, and returns top 100 hits without indexing files.
