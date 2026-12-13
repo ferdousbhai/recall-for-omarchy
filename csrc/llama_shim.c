@@ -21,7 +21,7 @@
 #include "mtmd-helper.h"
 #include "mtmd.h"
 
-#define MAX_SEQUENCES 16
+#define MAX_SEQUENCES 32
 
 // MARK: Logs
 
@@ -396,7 +396,7 @@ int recall_embed_texts(recall_embedder * e, const char * const * texts, int coun
     for (int i = 0; i < count; i++) {
         llama_token * tokens;
         int n = tokenize(e, texts[i], &tokens);
-        if (e->sequences == MAX_SEQUENCES || e->tokens + n > e->max_tokens) {
+        if (e->sequences == MAX_SEQUENCES || (e->sequences > 0 && e->tokens + n > e->max_tokens)) {
             int ran = e->sequences;
             if (run(e, out + (size_t) done * e->embedding_size, error, error_size)) { free(tokens); return 1; }
             done += ran;

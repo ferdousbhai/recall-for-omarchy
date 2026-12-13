@@ -4,15 +4,17 @@ use recall::embed::{Embedder, EmbeddingWorker, WorkerConfig};
 use recall::model::prompts;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
+const TEXT_CACHE_CAP: usize = 256;
+
 enum Message {
-    Request(Value, Value, mpsc::Sender<Result<Value>>),
-    Prewarm(Value),
+    Request(Value, Arc<Value>, mpsc::Sender<Result<Value>>),
+    Prewarm(Arc<Value>),
 }
 pub struct Service {
     tx: mpsc::SyncSender<Message>,
@@ -29,7 +31,8 @@ impl Service {
                 models: String::new(),
                 media: false,
                 cache: None,
-                queries: HashMap::new(),
+                text_cache: HashMap::new(),
+                text_order: VecDeque::new(),
             };
             let mut idle = 120;
             loop {
@@ -59,7 +62,7 @@ impl Service {
         });
         Self { tx, prewarm_queued }
     }
-    pub fn request(&self, request: &Value, config: Value) -> Result<Value> {
+    pub fn request(&self, request: &Value, config: Arc<Value>) -> Result<Value> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .try_send(Message::Request(request.clone(), config, tx))
@@ -68,7 +71,7 @@ impl Service {
             .context("Shared inference timed out")?
     }
     /// Warm the text-only worker in the background without blocking the caller. At most one prewarm is queued at a time.
-    pub fn prewarm(&self, config: Value) {
+    pub fn prewarm(&self, config: Arc<Value>) {
         if self.prewarm_queued.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -83,9 +86,24 @@ struct Owner {
     models: String,
     media: bool,
     cache: Option<(PathBuf, Connection)>,
-    queries: HashMap<(String, String), Vec<f32>>,
+    text_cache: HashMap<(String, String), Vec<f32>>,
+    text_order: VecDeque<(String, String)>,
 }
 impl Owner {
+    fn cache_insert(&mut self, source: &str, text: String, vector: Vec<f32>) {
+        let key = (source.to_owned(), text);
+        if let Some(slot) = self.text_cache.get_mut(&key) {
+            *slot = vector;
+            return;
+        }
+        if self.text_cache.len() >= TEXT_CACHE_CAP {
+            if let Some(oldest) = self.text_order.pop_front() {
+                self.text_cache.remove(&oldest);
+            }
+        }
+        self.text_order.push_back(key.clone());
+        self.text_cache.insert(key, vector);
+    }
     fn worker(&mut self, config: &Value, media: bool) -> Result<&mut EmbeddingWorker> {
         let models = config["models_directory"]
             .as_str()
@@ -94,6 +112,10 @@ impl Owner {
         if !text.is_file() || (media && !Path::new(models).join(model_files::MEDIA.name).is_file())
         {
             bail!("Recall models are not ready; keyword search remains available");
+        }
+        if self.models != models {
+            self.text_cache.clear();
+            self.text_order.clear();
         }
         if self.models != models
             || (media && !self.media)
@@ -147,16 +169,47 @@ impl Owner {
                 {
                     bail!("Invalid embedding batch");
                 }
-                let worker = self.worker(config, kind != "text")?;
-                let embeddings = match kind {
-                    "text" => worker
-                        .embed_texts(&inputs)?
+                if kind == "text" {
+                    let source = self.worker(config, false)?.info().vector_source();
+                    let mut vectors: Vec<Option<Vec<f32>>> = vec![None; inputs.len()];
+                    let mut miss_texts: Vec<String> = Vec::new();
+                    let mut miss_index: HashMap<String, usize> = HashMap::new();
+                    let mut miss_slots: Vec<(usize, usize)> = Vec::new();
+                    for (slot, text) in inputs.iter().enumerate() {
+                        if let Some(cached) = self.text_cache.get(&(source.clone(), text.clone())) {
+                            vectors[slot] = Some(cached.clone());
+                        } else {
+                            let pos = if let Some(&existing) = miss_index.get(text) {
+                                existing
+                            } else {
+                                let idx = miss_texts.len();
+                                miss_texts.push(text.clone());
+                                miss_index.insert(text.clone(), idx);
+                                idx
+                            };
+                            miss_slots.push((slot, pos));
+                        }
+                    }
+                    if !miss_texts.is_empty() {
+                        let embedded = self.worker(config, false)?.embed_texts(&miss_texts)?;
+                        for (slot, pos) in miss_slots {
+                            vectors[slot] = Some(embedded[pos].clone());
+                        }
+                        for (text, vector) in miss_texts.into_iter().zip(embedded) {
+                            self.cache_insert(&source, text, vector);
+                        }
+                    }
+                    let embeddings: Vec<recall::embed::Embedding> = vectors
                         .into_iter()
                         .map(|v| recall::embed::Embedding {
-                            vector: Some(v),
+                            vector: v,
                             error: None,
                         })
-                        .collect(),
+                        .collect();
+                    return Ok(json!({"api":1,"source":source,"embeddings":embeddings}));
+                }
+                let worker = self.worker(config, true)?;
+                let embeddings = match kind {
                     "image" => worker.embed_images(
                         &inputs,
                         request["budget"].as_u64().unwrap_or(280).clamp(70, 1120) as u32,
@@ -281,8 +334,8 @@ impl Owner {
         }
 
         let needs_media = !miss_image.is_empty() || !miss_audio.is_empty();
-        let key = (source.clone(), query.to_owned());
-        let cached_query = self.queries.get(&key).cloned();
+        let query_prompt = prompts::query(query);
+        let cached_query = self.text_cache.get(&(source.clone(), query_prompt.clone())).cloned();
         let mut newly_embedded: Vec<usize> = Vec::new();
 
         // Batch uncached query + text records into a single worker round trip whenever possible.
@@ -290,7 +343,7 @@ impl Owner {
             Some(vector) => vector,
             None => {
                 let mut inputs = Vec::with_capacity(1 + miss_text.len());
-                inputs.push(prompts::query(query));
+                inputs.push(query_prompt.clone());
                 for &index in &miss_text {
                     let record = &records[index];
                     inputs.push(prompts::document(
@@ -304,10 +357,7 @@ impl Owner {
                     vectors[index] = Some(vector);
                     newly_embedded.push(index);
                 }
-                if self.queries.len() >= 64 {
-                    self.queries.clear();
-                }
-                self.queries.insert(key, qv.clone());
+                self.cache_insert(&source, query_prompt, qv.clone());
                 qv
             }
         };

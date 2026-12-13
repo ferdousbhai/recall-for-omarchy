@@ -1,8 +1,8 @@
-Recall for Omarchy v0.8.3 speeds up search, indexing, daemon IPC, and the QML panel.
+Recall for Omarchy v0.8.4 automatically includes Lastbook when installed and speeds up shared inference, batched text embeddings, and daemon IPC.
 
-- Faster search and indexing: optimized hybrid FTS5 and SIMD vector search, code/text/document/Office extraction, directory crawling, file watching, and daemon IPC.
-- Faster Omarchy panel: reduced redundant QML work across the search panel, icon, and settings form.
-- Packaging and docs: `PKGBUILD` now compiles the release test target once so `check()` does not rebuild over `build()`; README, runtime docs, and embedded agent skill are tightened.
+- Automatic Lastbook search: when Lastbook is installed with a library, Recall queries it in parallel with local files, merges strong semantic hits on Recall's z-score scale without polluting personal queries, adds `lastbook:` / `--lastbook` and `--no-lastbook` filters, opens Lastbook results directly at their page or timestamp, and updates the Omarchy panel and agent skill.
+- Faster shared inference and batching: warms the shared text worker on panel prewarm, caches text embeddings across `embed` and `records.search` so blended Recall + Lastbook queries embed the prompt once instead of twice, and raises `MAX_SEQUENCES` from 16 to 32 in the llama.cpp shim (33-40% faster 20-32 text batches with no extra memory).
+- Faster daemon and IPC: reuses a persistent Unix socket connection in `RemoteEmbedder`, caches resolved folder scopes in the daemon until config reload or sync, and TTL-caches Lastbook availability probes.
 - Install command (`install.sh` is unchanged, so it stays pinned to `v0.8.0`):
 
   ```

@@ -108,13 +108,30 @@ fn strong_hits(hits: &[Value]) -> usize {
     }
 }
 
+struct ConfigState {
+    config: Arc<Value>,
+    main_scope: Arc<Scope>,
+    code_scope: Arc<Scope>,
+}
+impl ConfigState {
+    fn new(config: Value) -> Self {
+        let main_scope = Arc::new(Scope::new(&config, false));
+        let code_scope = Arc::new(Scope::new(&config, true));
+        Self {
+            config: Arc::new(config),
+            main_scope,
+            code_scope,
+        }
+    }
+}
+
 struct State {
     rpc_queue: Arc<RpcQueue>,
     shared: super::shared::Service,
     lastbook: super::lastbook::Client,
     model_requests: AtomicUsize,
     models_prepared: AtomicBool,
-    config: Mutex<Arc<Value>>,
+    config: Mutex<ConfigState>,
     status: Mutex<Value>,
     rpc: Mutex<Option<Rpc>>,
     helper: Mutex<Option<Helper>>,
@@ -216,7 +233,15 @@ impl State {
         *woken = false;
     }
     fn config_snapshot(&self) -> Arc<Value> {
-        Arc::clone(&self.config.lock().unwrap())
+        Arc::clone(&self.config.lock().unwrap().config)
+    }
+    fn scope_snapshot(&self, code: bool) -> Arc<Scope> {
+        let guard = self.config.lock().unwrap();
+        Arc::clone(if code {
+            &guard.code_scope
+        } else {
+            &guard.main_scope
+        })
     }
     fn engine_request(&self, value: &Value) -> Result<Value> {
         let (tx, rx) = mpsc::channel();
@@ -268,10 +293,10 @@ impl State {
         let op = value["op"].as_str().context("Missing operation")?;
         match op {
             "capabilities" => Ok(
-                json!({"api":1,"operations":["embed","records.search","records.forget"],"source":recall::llama::model_info().vector_source(),"model_repository":model_files::REPOSITORY,"model_revision":model_files::REVISION,"models_directory":self.config.lock().unwrap()["models_directory"],"batch_size":32}),
+                json!({"api":1,"operations":["embed","records.search","records.forget"],"source":recall::llama::model_info().vector_source(),"model_repository":model_files::REPOSITORY,"model_revision":model_files::REVISION,"models_directory":self.config_snapshot()["models_directory"],"batch_size":32}),
             ),
             "embed" | "records.search" | "records.forget" => {
-                let config = (*self.config_snapshot()).clone();
+                let config = self.config_snapshot();
                 let result = self.shared.request(value, config);
                 if result
                     .as_ref()
@@ -468,10 +493,9 @@ impl State {
                         Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
                     });
                 let code = reply["code"].as_bool().unwrap_or(false);
-                let config = self.config_snapshot();
+                let scope = self.scope_snapshot(code);
                 let mut lb_meaning = false;
                 if let Some(hits) = reply["hits"].as_array_mut() {
-                    let scope = Scope::new(&config, code);
                     hits.retain(|hit| {
                         hit["path"]
                             .as_str()
@@ -552,10 +576,10 @@ impl State {
                     return Ok(json!({"text":null}));
                 }
                 let mut reply = self.engine_request(value)?;
-                let config = self.config_snapshot();
+                let scope = self.scope_snapshot(code);
                 if !reply["path"]
                     .as_str()
-                    .is_some_and(|path| in_scope(Path::new(path), &config, code))
+                    .is_some_and(|path| scope.contains(Path::new(path)))
                 {
                     // Neither the passage nor where it is. The path of one in scope stays, for the command to
                     // say what it read (`say_sources`).
@@ -575,7 +599,7 @@ impl State {
                     return Ok(json!({"ok":true}));
                 }
                 if self.models_prepared.load(Ordering::Acquire) {
-                    self.shared.prewarm((*config).clone());
+                    self.shared.prewarm(Arc::clone(&config));
                 }
                 self.engine_request(value)
             }
@@ -961,7 +985,7 @@ pub(super) fn run() -> Result<i32> {
         lastbook: super::lastbook::Client::start(),
         model_requests: AtomicUsize::new(0),
         models_prepared: AtomicBool::new(false),
-        config: Mutex::new(Arc::new(config.clone())),
+        config: Mutex::new(ConfigState::new(config.clone())),
         status: Mutex::new(
             json!({"line":"Starting…","download":"needed","paused":false,"files":0,"searchable":0,"pending":0,"code_files":0,"code_pending":0}),
         ),
@@ -1028,7 +1052,7 @@ pub(super) fn run() -> Result<i32> {
                         // The battery setting is half of the power policy.
                         power_due |= new["index_on_battery"] != config["index_on_battery"];
                         config = new;
-                        *background.config.lock().unwrap() = Arc::new(config.clone());
+                        *background.config.lock().unwrap() = ConfigState::new(config.clone());
                         let _ = fs::create_dir_all(config["index_directory"].as_str().unwrap());
                         watcher = watcher::Watcher::new(&config);
                         background.sync.store(true, Ordering::Release);
@@ -1059,6 +1083,11 @@ pub(super) fn run() -> Result<i32> {
                 background.sync.store(true, Ordering::Release);
             }
             if background.sync.swap(false, Ordering::AcqRel) {
+                {
+                    let mut cfg = background.config.lock().unwrap();
+                    cfg.main_scope = Arc::new(Scope::new(&cfg.config, false));
+                    cfg.code_scope = Arc::new(Scope::new(&cfg.config, true));
+                }
                 retry = match background.start_helper(policy) {
                     Ok(true) => None,
                     // A paused indexer is still exiting; it is gone within moments.

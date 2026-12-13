@@ -1051,6 +1051,7 @@ fn prewarm_starts_the_shared_text_worker_without_blocking() {
     fs::copy(CLI, &binary).unwrap();
     let worker_log = f.dir.path().join("worker.log");
     let worker_gate = f.dir.path().join("worker.gate");
+    let embed_log = f.dir.path().join("embed.log");
     let shim = bundle.join("recall-engine");
     let real_engine = env!("CARGO_BIN_EXE_recall-engine");
     let info_json = serde_json::to_string(&recall::llama::model_info()).unwrap();
@@ -1081,7 +1082,10 @@ for line in sys.stdin:
         print(json.dumps({{"id": req_id, "ok": True}}), flush=True)
         break
     inputs = req.get("inputs", [])
-    vec = struct.pack("<768f", 1.0, *([0.0] * 767)) * len(inputs)
+    if op == "text" and os.environ.get("RECALL_TEST_EMBED_LOG"):
+        with open(os.environ["RECALL_TEST_EMBED_LOG"], "a") as elog:
+            elog.write(json.dumps(inputs) + "\n")
+    vec = b"".join(struct.pack("<768f", float(len(item) + 1), *([0.0] * 767)) for item in inputs)
     print(json.dumps({{
         "id": req_id,
         "ok": True,
@@ -1101,6 +1105,7 @@ for line in sys.stdin:
         .envs(environment.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
         .env("RECALL_TEST_WORKER_LOG", &worker_log)
         .env("RECALL_TEST_WORKER_GATE", &worker_gate)
+        .env("RECALL_TEST_EMBED_LOG", &embed_log)
         .arg("daemon")
         .stdout(Stdio::null())
         .stderr(fs::File::create(f.dir.path().join("daemon.log")).unwrap());
@@ -1150,6 +1155,26 @@ for line in sys.stdin:
     let embed = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["hello"]}));
     assert!(embed.get("error").is_none(), "{embed}");
     assert_eq!(embed["embeddings"][0]["vector"].as_array().unwrap().len(), 768);
+    assert_eq!(embed["embeddings"][0]["vector"][0].as_f64(), Some(6.0));
+    // Identical text hits the shared cache without invoking the worker again; mixed/duplicate batches embed only misses.
+    let embed_cached = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["hello"]}));
+    assert_eq!(embed_cached["embeddings"][0]["vector"][0].as_f64(), Some(6.0));
+    let embed_mixed = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["hello","again!","hello","again!"]}));
+    assert_eq!(
+        embed_mixed["embeddings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["vector"][0].as_f64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![6.0, 7.0, 6.0, 7.0]
+    );
+    let embedded_batches: Vec<Vec<String>> = fs::read_to_string(&embed_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(embedded_batches, vec![vec!["hello"], vec!["again!"]]);
     assert_eq!(f.rpc(json!({"op":"prewarm"}))["ok"], true);
     let embed2 = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["again"]}));
     assert!(embed2.get("error").is_none(), "{embed2}");

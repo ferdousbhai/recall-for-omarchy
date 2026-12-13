@@ -15,7 +15,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
@@ -84,9 +84,26 @@ fn library_configured() -> bool {
         || data_home.join("Lastbook/library/catalog.json").is_file()
 }
 
-/// True when `lastbook` is installed and has a library configured (cheap `stat` checks, no subprocesses).
+/// TTL for caching `available()` PATH/stat probes so searches do not walk PATH on every query.
+const AVAILABLE_TTL: Duration = Duration::from_secs(5);
+
+/// True when `lastbook` is installed and has a library configured (cached for a few seconds; bypassed on env override).
 pub(super) fn available() -> bool {
-    binary_installed() && library_configured()
+    if std::env::var_os("RECALL_LASTBOOK_BIN").is_some()
+        || std::env::var_os("LASTBOOK_DATA").is_some()
+    {
+        return binary_installed() && library_configured();
+    }
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, ok)) = *cache.lock().unwrap() {
+        if at.elapsed() < AVAILABLE_TTL {
+            return ok;
+        }
+    }
+    let ok = binary_installed() && library_configured();
+    *cache.lock().unwrap() = Some((Instant::now(), ok));
+    ok
 }
 
 /// True when Recall's `--kind` filter can match at least one Lastbook item (`pdf`, `doc`, or `video`).

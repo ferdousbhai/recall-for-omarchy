@@ -674,6 +674,7 @@ impl Scope {
         recall::folders::is_searched(&path.to_string_lossy(), &self.roots, &self.excluded)
     }
 }
+#[cfg(test)]
 pub(super) fn in_scope(path: &Path, config: &Value, code: bool) -> bool {
     Scope::new(config, code).contains(path)
 }
