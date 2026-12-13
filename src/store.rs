@@ -403,6 +403,31 @@ impl Store {
         })
     }
 
+    /// Queues the failed files again once the tools that read them have changed (`tools`: `tools::fingerprint()`),
+    /// and returns how many. A failure is otherwise final until the file itself changes.
+    pub fn retry_failed(&self, tools: &str) -> Result<usize> {
+        if self.meta("tools")?.as_deref() == Some(tools) {
+            return Ok(0);
+        }
+        self.transaction(|| {
+            self.db.execute(
+                "DELETE FROM fts WHERE rowid IN (SELECT s.id FROM segments s JOIN files f ON f.id = s.file \
+                 WHERE f.state = 'failed' AND s.kind != 'name')",
+                [],
+            )?;
+            self.db.execute(
+                "DELETE FROM segments WHERE kind != 'name' AND file IN (SELECT id FROM files WHERE state = 'failed')",
+                [],
+            )?;
+            let retried = self.db.execute(
+                "UPDATE files SET state = 'pending', detail = NULL, info = NULL, indexed_at = NULL WHERE state = 'failed'",
+                [],
+            )?;
+            self.set_meta("tools", Some(tools))?;
+            Ok(retried)
+        })
+    }
+
     /// Files waiting to be embedded, in indexing order; `only` narrows it to some files (just-added ones).
     pub fn pending(&self, limit: Option<usize>, only: Option<&[i64]>) -> Result<Vec<FileRecord>> {
         if only.is_some_and(|ids| ids.is_empty()) {
@@ -620,6 +645,30 @@ mod tests {
         let sibling = format!("{home}2/notes/a.pdf");
         assert!(folder_text(&sibling).ends_with("2 notes"), "got {:?}", folder_text(&sibling));
         assert_ne!(folder_text(&sibling), "2 notes");
+    }
+
+    #[test]
+    fn failed_files_are_queued_again_only_when_the_tools_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), MAIN_FILE).unwrap();
+        let file = |path: &str, inode: u64| Candidate {
+            path: path.into(),
+            kind: FileKind::Video,
+            size: 10,
+            mtime: 1.0,
+            inode,
+            device: 1,
+        };
+        let failed = store.insert(&file("/r/clip.mp4", 1)).unwrap();
+        let done = store.insert(&file("/r/film.mp4", 2)).unwrap();
+        store.finish(failed, "failed", Some("unreadable"), &Info::new()).unwrap();
+        store.finish(done, "done", None, &Info::new()).unwrap();
+        assert_eq!(store.retry_failed("ffmpeg=1").unwrap(), 1);
+        assert_eq!(store.pending(None, None).unwrap().iter().map(|f| f.id).collect::<Vec<_>>(), [failed]);
+        store.finish(failed, "failed", Some("unreadable"), &Info::new()).unwrap();
+        assert_eq!(store.retry_failed("ffmpeg=1").unwrap(), 0);
+        assert_eq!(store.pending_count().unwrap(), 0);
+        assert_eq!(store.retry_failed("ffmpeg=2").unwrap(), 1);
     }
 
     #[test]

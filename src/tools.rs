@@ -44,6 +44,19 @@ pub fn path(name: &str) -> Option<PathBuf> {
     found
 }
 
+/// The tools that read files, as they are now: this version of Recall, and which of them are installed and when each
+/// was. When it changes (a newer ffmpeg, catdoc installed since), a file that couldn't be read may be readable.
+pub fn fingerprint() -> String {
+    use std::os::unix::fs::MetadataExt;
+    let mut text = String::from(env!("CARGO_PKG_VERSION"));
+    for name in ["ffmpeg", "ffprobe", "vipsheader", "vipsthumbnail", "pdfinfo", "pdftotext", "pdftoppm", "tesseract",
+                 "catdoc", "antiword"] {
+        let installed = path(name).and_then(|tool| tool.metadata().ok()).map(|meta| meta.mtime());
+        text.push_str(&format!(" {name}={}", installed.map_or_else(|| "-".into(), |at| at.to_string())));
+    }
+    text
+}
+
 pub fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata().map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0).unwrap_or(false)

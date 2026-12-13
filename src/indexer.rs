@@ -197,6 +197,7 @@ impl Indexer {
     /// Crawls `roots` and reconciles the index: new files are queued, changed ones re-queued, moved ones re-pathed (no
     /// re-embedding), and files that are gone or newly excluded are removed.
     pub fn sync(&mut self, roots: &[PathBuf]) -> Result<SyncSummary> {
+        self.store.retry_failed(&crate::tools::fingerprint())?;
         let crawl = crawler::crawl(roots, &self.options);
         let root_paths: Vec<String> =
             roots.iter().map(|root| crate::paths::standardize(root).to_string_lossy().into_owned()).collect();

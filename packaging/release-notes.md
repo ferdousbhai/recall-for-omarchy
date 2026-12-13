@@ -1,7 +1,6 @@
-Recall for Omarchy v0.8.5 standardizes the Omarchy shell plugin ID to `ferdousbhai.recall` across all `ferdousbhai.*` plugins, with automatic in-place migration for existing installs.
+Recall for Omarchy v0.8.6 retries files that could not be read once the tools that read them change.
 
-- Standardized plugin namespace: renamed the Omarchy shell plugin ID from `ferdous.recall` to `ferdousbhai.recall` in both manifests, the bar widget, CLI toggle/setup commands, and docs.
-- Seamless upgrade migration: on service restart or `recall setup`, existing copied `ferdous.recall` plugins are automatically moved to `ferdousbhai.recall` and `shell.json` references are rewritten in place (preserving custom bar placement and deduplicating entries). Git checkouts created via `omarchy plugin add` are never modified.
+- Failed files get another try: a file that failed to index (a clip ffmpeg could not decode, an old `.doc` with no catdoc or antiword installed) used to stay failed until the file itself changed. Now a new Recall version, an updated ffmpeg, poppler, vips or Tesseract, or a newly installed catdoc or antiword queues the failed files again at the next sync. The first sync after this upgrade retries every file that has failed so far.
 - Install command (`install.sh` is unchanged, so it stays pinned to `v0.8.0`):
 
   ```
