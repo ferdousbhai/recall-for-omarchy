@@ -24,7 +24,7 @@ pub(super) fn config_path() -> PathBuf {
         .join("recall/settings.json")
 }
 pub(super) fn defaults() -> Value {
-    let roots: Vec<_> = ["Documents", "Pictures"]
+    let roots: Vec<_> = ["Documents", "Downloads", "Pictures", "Videos"]
         .iter()
         .map(|n| paths::home().join(n))
         .filter(|p| p.is_dir())

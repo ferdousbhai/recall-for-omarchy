@@ -33,7 +33,7 @@ sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
 Adds the signed pacman repo (pinned signing key in `install.sh`), installs `recall-for-omarchy` (and `vulkan-asahi` on Apple Silicon Linux), installs `~/.agents/skills/recall`, and runs `recall setup` (user service, panel, marked `Super+Ctrl+Shift+F` block in `~/.config/hypr/bindings.lua`; set `RECALL_NO_KEYBINDING=1` to skip).
 
 Non-obvious setup facts:
-- First setup selects `~/Documents` and `~/Pictures` when present; code repositories are never indexed until explicitly added.
+- First setup selects `~/Documents`, `~/Downloads`, `~/Pictures` and `~/Videos` when present; code repositories are never indexed until explicitly added.
 - Models (~865 MB: 310 MB text + 555 MB media) download once from a pinned revision into the standard Hugging Face cache with SHA-256 checks ([details](docs/shared-inference.md#model-files)). Set `RECALL_OFFLINE=1` to block downloads.
 - OCR uses system `tesseract` + installed language packs (`recall ocr` lists them; restart indexing workers after adding packs). Images still get visual semantic search without OCR.
 
