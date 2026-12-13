@@ -10,6 +10,13 @@ hits='[
  {"path":"/home/you/Documents/Acme/Q3 budget review.mp4","name":"Q3 budget review.mp4","folder":"/home/you/Documents/Acme/Meetings","kind":"video","segment":"frame","loc":65,"excerpt":""},
  {"path":"/home/you/projects/billing/src/retry.rs","name":"retry.rs","folder":"/home/you/projects/billing/src","kind":"code","segment":"lines","loc":40,"loc_end":72,"excerpt":"pub fn with_backoff<T>(attempts: u32, mut operation: impl FnMut() -> Result<T>) -> Result<T> {"}
 ]'
+lastbook_hits='[
+ {"source":"lastbook","doc_id":"clinical-burn","name":"Where There Is No Doctor — First aid","folder":"Lastbook · Hesperian Health Guides","kind":"pdf","lastbook_kind":"pdf","segment":"page","loc":22,"location":"p. 22","excerpt":"Cool the burn gently with clean water and cover with sterile gauze."},
+ {"source":"lastbook","doc_id":"zim:mdwiki.zim/Thermal_burn","name":"Thermal burn","folder":"Lastbook · MDWiki","kind":"doc","lastbook_kind":"article","segment":"section","section":"Treatment","location":"Treatment","excerpt":"Cooling with tap water for 20 minutes reduces tissue damage."},
+ {"path":"/home/you/Documents/Health/First-aid-notes.md","name":"First-aid-notes.md","folder":"/home/you/Documents/Health","kind":"doc","segment":"chunk","loc":1,"excerpt":"Pack sterile gauze and burn gel in the travel kit."}
+]'
+lastbook=false
+[[ ${RECALL_FAKE_LASTBOOK:-0} == 1 ]] && lastbook=true
 while IFS= read -r line; do
   id=$(jq -r '.id' <<<"$line")
   op=$(jq -r '.op' <<<"$line")
@@ -19,8 +26,8 @@ while IFS= read -r line; do
   fi
   case $op in
     status)
-      jq -cn --argjson id "$id" --argjson paused "$paused" --argjson config "$config" \
-        '{id:$id,line:"1204 files indexed",activity:"idle",searchable:1204,roots:$config.roots,code_roots:$config.code_roots,paused:$paused,download:"ready"}' ;;
+      jq -cn --argjson id "$id" --argjson paused "$paused" --argjson lastbook "$lastbook" --argjson config "$config" \
+        '{id:$id,line:"1204 files indexed",activity:"idle",searchable:1204,roots:$config.roots,code_roots:$config.code_roots,paused:$paused,lastbook:$lastbook,download:"ready"}' ;;
     config) jq -cn --argjson id "$id" --argjson config "$config" '{id:$id,config:$config}' ;;
     configure)
       config=$(jq -c --argjson config "$config" '$config + .config' <<<"$line")
@@ -32,6 +39,7 @@ while IFS= read -r line; do
       case $(jq -r '.query' <<<"$line") in
         one) found=$(jq -c '.[0:1]' <<<"$hits") ;;
         none) found='[]' ;;
+        burn|lastbook:*) found=$(jq -c . <<<"$lastbook_hits") ;;
         *) found=$(jq -c . <<<"$hits") ;;
       esac
       jq -cn --argjson id "$id" --argjson hits "$found" '{id:$id,hits:$hits,meaning:true,code:false}' ;;

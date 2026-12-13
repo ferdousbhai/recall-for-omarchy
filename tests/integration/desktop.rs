@@ -26,7 +26,9 @@ impl Fixture {
             .env("XDG_RUNTIME_DIR", self.dir.path())
             .env("CODEX_HOME", self.dir.path().join("codex"))
             .env("RECALL_OFFLINE", "1")
-            .env_remove("RECALL_MODELS");
+            .env_remove("RECALL_MODELS")
+            .env_remove("RECALL_LASTBOOK_BIN")
+            .env_remove("LASTBOOK_DATA");
         for name in ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"] {
             c.env_remove(name);
         }
@@ -1162,4 +1164,155 @@ for line in sys.stdin:
     let embed3 = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["still full"]}));
     assert!(embed3.get("error").is_none(), "{embed3}");
     assert_eq!(launches(), vec!["worker --text-only", "worker"]);
+}
+
+#[test]
+fn lastbook_is_federated_when_installed_and_opens_directly() {
+    use recall::{
+        crawler::Candidate,
+        model::{FileKind, Modality, SegmentKind},
+        store::{Store, MAIN_FILE},
+    };
+    use std::os::unix::fs::MetadataExt;
+    let mut f = Fixture::new();
+    let folder = fs::canonicalize(f.dir.path()).unwrap().join("documents");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("hotel.txt");
+    fs::write(&file, "receipt for hotel stay in bali").unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    let store = Store::open(&f.dir.path().join("index"), MAIN_FILE).unwrap();
+    let id = store
+        .insert(&Candidate {
+            path: file.to_string_lossy().into_owned(),
+            kind: FileKind::Doc,
+            size: meta.len() as i64,
+            mtime: meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9,
+            inode: meta.ino(),
+            device: meta.dev(),
+        })
+        .unwrap();
+    store
+        .add_segment(
+            id,
+            SegmentKind::Chunk,
+            Modality::Text,
+            Some(1.0),
+            None,
+            None,
+            Some("receipt for hotel stay in bali"),
+            None,
+        )
+        .unwrap();
+    drop(store);
+
+    let open_log = f.dir.path().join("lastbook-open.log");
+    let fake_lb = f.dir.path().join("fake-lastbook");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+if args and args[0] == "open":
+    with open({open_log:?}, "w") as out:
+        out.write("\n".join(args) + "\n")
+    sys.exit(0)
+
+if "--serve" in args:
+    print(json.dumps({{"serving": "search", "version": "1.5.5", "limit": 20, "kind": "any", "idle": 120, "scores": "--scores" in args}}), flush=True)
+    for line in sys.stdin:
+        q = line.rstrip("\r\n")
+        if "burn" in q:
+            res = [
+                {{"doc_id": "clinical-burn", "title": "Where There Is No Doctor — First aid", "publisher": "Hesperian Health Guides", "kind": "pdf", "page": 22, "excerpt": "Cool a burn with clean water.", "score": 36.2, "cosine": 0.82, "z": 5.6, "word_coverage": 1.0, "found_by": {{"keyword": 1, "meaning": 1}}}},
+                {{"doc_id": "zim:mdwiki.zim/Thermal_burn", "title": "Thermal burn", "encyclopedia": "MDWiki", "section": "Treatment", "kind": "article", "excerpt": "Remove clothing and cool the area.", "score": 21.0, "cosine": 0.84, "z": 6.1, "word_coverage": 1.0, "found_by": {{"encyclopedia": 1}}}},
+            ]
+        else:
+            res = [
+                {{"doc_id": "biz-noise", "title": "Power Outage Ready Business Toolkit", "publisher": "Ready.gov", "kind": "pdf", "page": 4, "excerpt": "Continuity checklist.", "score": 17.2, "word_coverage": 0.5, "found_by": {{"keyword": 4}}}},
+            ]
+        print(json.dumps({{"query": q, "results": res, "meaning": True}}), flush=True)
+    sys.exit(0)
+sys.exit(1)
+"#
+    );
+    fs::write(&fake_lb, script).unwrap();
+    fs::set_permissions(&fake_lb, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config: Value = serde_json::from_slice(&fs::read(f.settings_path()).unwrap()).unwrap();
+    config["roots"] = json!([folder]);
+    fs::write(f.settings_path(), config.to_string()).unwrap();
+
+    f.daemon = Some(
+        f.command()
+            .env("RECALL_LASTBOOK_BIN", &fake_lb)
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(f.dir.path().join("daemon.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f.dir.path().join("recall-for-omarchy.sock").exists() {
+        assert!(Instant::now() < deadline, "{}", f.daemon_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(f.rpc(json!({"op":"status"}))["lastbook"], true);
+
+    // Personal search: hotel.txt matches, Lastbook's weak keyword-only noise is gated out.
+    let personal = f.rpc(json!({"op":"search","query":"receipt for hotel"}));
+    let personal_hits = personal["hits"].as_array().unwrap();
+    assert_eq!(personal_hits.len(), 1, "{personal}");
+    assert_eq!(personal_hits[0]["name"], "hotel.txt");
+
+    // Survival search: Lastbook's strong semantic hits are automatically blended in.
+    let said = f.dir.path().join("sources.jsonl");
+    let out = f
+        .command()
+        .env("RECALL_LASTBOOK_BIN", &fake_lb)
+        .env("GHOST_SOURCES", &said)
+        .args(["search", "treat a burn", "--limit", "5"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let burn: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let burn_hits = burn["hits"].as_array().unwrap();
+    assert_eq!(burn_hits.len(), 2, "{burn}");
+    assert_eq!(burn_hits[0]["source"], "lastbook");
+    assert_eq!(burn_hits[0]["doc_id"], "zim:mdwiki.zim/Thermal_burn");
+    assert_eq!(burn_hits[0]["folder"], "Lastbook · MDWiki");
+    assert_eq!(burn_hits[0]["location"], "Treatment");
+    assert_eq!(burn_hits[1]["doc_id"], "clinical-burn");
+    assert_eq!(burn_hits[1]["location"], "p. 22");
+
+    // GHOST_SOURCES records Lastbook hits with app: "lastbook" and Lastbook open routes.
+    let lines: Vec<Value> = fs::read_to_string(&said)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!((lines[0]["app"].as_str(), lines[0]["id"].as_str()), (Some("lastbook"), Some("zim:mdwiki.zim/Thermal_burn")));
+    assert_eq!((lines[1]["app"].as_str(), lines[1]["id"].as_str()), (Some("lastbook"), Some("read:clinical-burn:22")));
+
+    // Explicit `lastbook:` prefix returns all Lastbook hits without blended gating, and skips local files.
+    let explicit = f.rpc(json!({"op":"search","query":"lastbook: hotel"}));
+    let explicit_hits = explicit["hits"].as_array().unwrap();
+    assert_eq!(explicit_hits.len(), 1, "{explicit}");
+    assert_eq!(explicit_hits[0]["doc_id"], "biz-noise");
+
+    // `--no-lastbook` and incompatible kinds skip Lastbook.
+    let excluded = f.rpc(json!({"op":"search","query":"treat a burn","lastbook":false}));
+    assert!(excluded["hits"].as_array().unwrap().is_empty(), "{excluded}");
+    let shots = f.rpc(json!({"op":"search","query":"treat a burn","kinds":["screenshot"]}));
+    assert!(shots["hits"].as_array().unwrap().is_empty(), "{shots}");
+
+    // Opening a Lastbook hit launches `lastbook open -- <doc_id> <page>` directly.
+    assert_eq!(f.rpc(json!({"op":"open","hit":burn_hits[1]}))["ok"], true);
+    let open_deadline = Instant::now() + Duration::from_secs(5);
+    while !open_log.exists() {
+        assert!(Instant::now() < open_deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_to_string(&open_log).unwrap(), "open\n--\nclinical-burn\n22\n");
 }

@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 /// Read by the installer for the app launcher entry (src/desktop/install.rs), not by the QML.
 const LAUNCHER_KEYS: [&str; 2] = ["desktop.name", "desktop.comment"];
-/// Captions that are meant to be the same in every language: the brand name, and the `code:` prefix the engine looks for, and
-/// example values that have to be typed as shown.
-const UNTRANSLATED: [&str; 5] =
-    ["Recall", "code: ", "heic, csv", "/home/you/projects", "/home/you/Documents\\n/home/you/Pictures"];
+/// Captions that are meant to be the same in every language: the brand name, and the `code:` / `lastbook:` prefixes
+/// the engine looks for, and example values that have to be typed as shown.
+const UNTRANSLATED: [&str; 6] =
+    ["Recall", "code: ", "lastbook: ", "heic, csv", "/home/you/projects", "/home/you/Documents\\n/home/you/Pictures"];
 
 fn plugin() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("omarchy/plugin")

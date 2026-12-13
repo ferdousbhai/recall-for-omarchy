@@ -1,5 +1,6 @@
 mod daemon;
 mod install;
+mod lastbook;
 mod shared;
 mod watcher;
 use anyhow::{bail, Context, Result};
@@ -237,7 +238,7 @@ fn output(reply: Value) -> Result<i32> {
     println!("{reply}");
     Ok(0)
 }
-const HELP: &str = "recall — local semantic search for files and code (JSON output)\n\nCommands:\n  search QUERY [--code] [--kind KIND] [--limit 1..100] [--keyword-only]\n  text SEGMENT_ID [--code]\n  status | doctor | pause | resume\n  capabilities                        shared API and model revision\n  rank COLLECTION QUERY               rank JSON records from stdin (32 MiB maximum)\n  forget COLLECTION                   delete that collection’s cached vectors\n  models [download]                   pinned model manifest with local paths; download the files now\n  settings | toggle\n  config [set KEY JSON_VALUE]\n  skill [install]\n  setup [--skip-ocr]\n  ocr                                 system OCR languages and availability\n\nExit status: 0 success (including no matches), 1 any failure. Results go to stdout; a failure is one JSON object\non stderr, {\"error\": message, \"kind\": \"usage\" | \"unavailable\" | \"service\" | \"failed\"}.\nSearch requires recall-for-omarchy.service. Settings opens the native Omarchy panel.";
+const HELP: &str = "recall — local semantic search for files, code, and Lastbook (JSON output)\n\nCommands:\n  search QUERY [--code] [--lastbook | --no-lastbook] [--kind KIND] [--limit 1..100] [--keyword-only]\n  text SEGMENT_ID [--code]\n  status | doctor | pause | resume\n  capabilities                        shared API and model revision\n  rank COLLECTION QUERY               rank JSON records from stdin (32 MiB maximum)\n  forget COLLECTION                   delete that collection’s cached vectors\n  models [download]                   pinned model manifest with local paths; download the files now\n  settings | toggle\n  config [set KEY JSON_VALUE]\n  skill [install]\n  setup [--skip-ocr]\n  ocr                                 system OCR languages and availability\n\nExit status: 0 success (including no matches), 1 any failure. Results go to stdout; a failure is one JSON object\non stderr, {\"error\": message, \"kind\": \"usage\" | \"unavailable\" | \"service\" | \"failed\"}.\nSearch requires recall-for-omarchy.service and automatically includes Lastbook when installed with a library. Settings opens the native Omarchy panel.";
 
 fn payload(args: &[String]) -> Result<Value> {
     let command = args.first().map(String::as_str).unwrap_or("");
@@ -247,6 +248,8 @@ fn payload(args: &[String]) -> Result<Value> {
             let mut words = Vec::new();
             let mut kinds = Vec::new();
             let mut code = false;
+            let mut only_lastbook = false;
+            let mut no_lastbook = false;
             let mut limit = 10;
             let mut meaning = true;
             let mut at = 1;
@@ -259,6 +262,8 @@ fn payload(args: &[String]) -> Result<Value> {
                     match arg.as_str() {
                         "--" => positional = true,
                         "--code" => code = true,
+                        "--lastbook" => only_lastbook = true,
+                        "--no-lastbook" => no_lastbook = true,
                         "--json" => (),
                         "--keyword-only" => meaning = false,
                         "--limit" | "--kind" => {
@@ -284,16 +289,29 @@ fn payload(args: &[String]) -> Result<Value> {
                 bail!("Query must contain 1–4096 characters");
             }
             let has_code_prefix = recall::model::code_query::text(&query).is_some();
+            let has_lastbook_prefix = recall::model::lastbook_query::text(&query).is_some();
             code |= has_code_prefix;
+            only_lastbook |= has_lastbook_prefix;
+            if code && only_lastbook {
+                bail!("Cannot combine --code and --lastbook");
+            }
+            if only_lastbook && no_lastbook {
+                bail!("Cannot combine --lastbook and --no-lastbook");
+            }
             if !(1..=100).contains(&limit) || (code && !kinds.is_empty()) {
                 bail!("Invalid limit or --code/--kind combination");
             }
             if code && !has_code_prefix {
                 query = format!("code: {query}");
+            } else if only_lastbook && !has_lastbook_prefix {
+                query = format!("lastbook: {query}");
             }
             value = json!({"op":"search", "query":query, "limit":limit, "meaning":meaning});
             if !kinds.is_empty() {
                 value["kinds"] = json!(kinds);
+            }
+            if no_lastbook {
+                value["lastbook"] = json!(false);
             }
         }
         "text" => {
@@ -493,11 +511,37 @@ fn say_sources(payload: &Value, reply: &mut Value) {
     let shown = |value: &Value| value.as_str().filter(|text| !text.trim().is_empty()).map(String::from);
     if payload["op"] == "search" {
         let hits = reply["hits"].as_array().into_iter().flatten();
-        sources::say(sources::How::Listed, hits.filter_map(|hit| Some(sources::Item {
-            path: hit["path"].as_str()?.to_string(),
-            modified: hit["modified"].as_f64(),
-            text: shown(&hit["excerpt"]).or_else(|| shown(&hit["location"])).unwrap_or_default(),
-        })));
+        sources::say_records(sources::How::Listed, hits.filter_map(|hit| {
+            let text = shown(&hit["excerpt"]).or_else(|| shown(&hit["location"])).unwrap_or_default();
+            if hit["source"].as_str() == Some("lastbook") {
+                let doc_id = hit["doc_id"].as_str()?;
+                let name = hit["name"].as_str()?;
+                let lb_kind = hit["lastbook_kind"].as_str().unwrap_or("");
+                let (id, title) = if lb_kind == "pdf" {
+                    if let Some(page) = hit["loc"].as_f64().filter(|v| v.is_finite() && *v >= 1.0).map(|v| v as u64) {
+                        (format!("read:{doc_id}:{page}"), format!("{name}, p. {page}"))
+                    } else {
+                        (doc_id.to_string(), name.to_string())
+                    }
+                } else if lb_kind == "video" {
+                    if let Some(t) = hit["loc"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64) {
+                        (format!("watch:{doc_id}:{t}"), format!("{name} ({}:{:02})", t / 60, t % 60))
+                    } else {
+                        (doc_id.to_string(), name.to_string())
+                    }
+                } else {
+                    (doc_id.to_string(), name.to_string())
+                };
+                let from = shown(&hit["encyclopedia"]).or_else(|| shown(&hit["publisher"]));
+                return Some(sources::Record { app: "lastbook", id, title, from, at: None, text });
+            }
+            sources::Item {
+                path: hit["path"].as_str()?.to_string(),
+                modified: hit["modified"].as_f64(),
+                text,
+            }
+            .into_record()
+        }));
     } else if let (Some(path), Some(text)) = (path.as_ref().and_then(Value::as_str), shown(&reply["text"])) {
         sources::say(sources::How::Read, std::iter::once_with(|| sources::Item {
             path: path.to_string(),
@@ -794,6 +838,9 @@ fn run_client() -> Result<i32> {
 }
 
 pub(super) fn open_hit(hit: &Value, config: &Value, reveal: bool) -> Result<()> {
+    if hit["source"].as_str() == Some("lastbook") {
+        return lastbook::open_hit(hit);
+    }
     let path = Path::new(hit["path"].as_str().context("Missing hit path")?).canonicalize()?;
     let code = hit["code"].as_bool().unwrap_or(false);
     if !in_scope_canonical(&path, config, code) {
@@ -922,6 +969,17 @@ mod tests {
             payload(&args(&["search", "--", "-literal"])).unwrap()["query"],
             "-literal"
         );
+        assert_eq!(
+            payload(&args(&["search", "burns", "--lastbook", "--limit", "5"])).unwrap(),
+            json!({"op":"search","query":"lastbook: burns","limit":5,"meaning":true})
+        );
+        assert_eq!(
+            payload(&args(&["search", "burns", "--no-lastbook"])).unwrap(),
+            json!({"op":"search","query":"burns","limit":10,"meaning":true,"lastbook":false})
+        );
+        assert!(payload(&args(&["search", "burns", "--code", "--lastbook"])).is_err());
+        assert!(payload(&args(&["search", "lastbook: burns", "--no-lastbook"])).is_err());
+        assert!(payload(&args(&["search", "lastbook: burns", "--code"])).is_err());
     }
     #[test]
     fn validates_settings_without_discarding_unknown_legacy_fields() {

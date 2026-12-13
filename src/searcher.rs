@@ -70,6 +70,9 @@ pub struct Searcher {
     /// False after `release_vectors()` (or `load_vectors: false`): keyword search still works, and the next search with
     /// a query vector loads them again.
     pub vectors_loaded: bool,
+    /// `(offset, deviation)` of the text modality from the last semantic search, for scoring federated text hits on
+    /// this index's exact z-scale.
+    pub last_text_scale: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +106,7 @@ impl Searcher {
             scores_buf: Vec::new(),
             vector_source: None,
             vectors_loaded: false,
+            last_text_scale: None,
         };
         if load_vectors {
             searcher.reload()?;
@@ -244,6 +248,7 @@ impl Searcher {
                   limit: usize, z_gate: f64, word_weight: Option<f64>, prefix_last: bool) -> Result<Vec<SearchHit>> {
         let is_code = self.is_code();
         let word_weight = word_weight.unwrap_or(if is_code { CODE_WORD_WEIGHT } else { WORD_WEIGHT });
+        self.last_text_scale = None;
         if query_vector.is_some() && !self.vectors_loaded {
             self.reload()?;
         }
@@ -371,6 +376,7 @@ impl Searcher {
                 matrix.score_into(query, &mut self.scores_buf);
                 let scores = &self.scores_buf;
                 let (offsets, deviation) = meaning_scale(scores, &self.row_modality, Some(&self.row_sets_scale));
+                self.last_text_scale = Some((offsets[Modality::Text as usize], deviation));
                 let inv_deviation = 1.0 / deviation;
                 let gate_f32 = if z_gate.is_finite() {
                     [

@@ -86,7 +86,7 @@ scene() {
   env HOME="$home" XDG_STATE_HOME="$home/.local/state" XDG_CONFIG_HOME="$home/.config" OMARCHY_PATH="$omarchy" \
     OMARCHY_LANGUAGE_FILE="$work/language" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= \
     QT_STYLE_OVERRIDE= RECALL_PLUGIN="$plugin" RECALL_CLIENT="$client" RECALL_SCENE="$name" RECALL_SHOT="$shot" \
-    RECALL_FAKE_MODE="${RECALL_FAKE_MODE:-ok}" RECALL_SHOT_SCALE="${RECALL_SHOT_SCALE:-1}" \
+    RECALL_FAKE_MODE="${RECALL_FAKE_MODE:-ok}" RECALL_FAKE_LASTBOOK="${RECALL_FAKE_LASTBOOK:-0}" RECALL_SHOT_SCALE="${RECALL_SHOT_SCALE:-1}" \
     timeout 90 quickshell -p "$work/config" --no-color >"$log" 2>&1 </dev/null || true
   # Anything the plugin's own files warn about counts, even when the scene's assertions pass.
   local problems
@@ -127,6 +127,7 @@ if [[ -n $look ]]; then
   mkdir -p "$look"
   look=$(realpath "$look")
   beside look-search "$look/search.png"
+  RECALL_FAKE_LASTBOOK=1 beside look-lastbook "$look/lastbook.png"
   beside look-empty "$look/empty.png"
   beside look-settings "$look/settings.png"
   beside look-settings-end "$look/settings-end.png"
@@ -192,6 +193,7 @@ echo "Panel scenes"
 for name in search one-result no-results settings-tab settings-discard settings-discard-confirmed settings-save pause; do
   beside "$name"
 done
+RECALL_FAKE_LASTBOOK=1 beside lastbook
 beside missing-client "" "$work/no-such-recall-client"
 RECALL_FAKE_MODE=down beside service-down
 gather

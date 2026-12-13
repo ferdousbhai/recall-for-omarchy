@@ -273,13 +273,28 @@ pub mod code_query {
 
     /// What's typed after "code:" ("" for "code:" alone), or None for a search that isn't one of code.
     pub fn text(query: &str) -> Option<String> {
-        let trimmed = query.trim_start();
-        let head: String = trimmed.chars().take(PREFIX.chars().count()).collect();
-        if head.to_lowercase() != PREFIX {
-            return None;
-        }
-        Some(trimmed[head.len()..].trim().to_string())
+        super::strip_prefix(query, PREFIX)
     }
+}
+
+/// "lastbook: treat a burn": a search of Lastbook's offline library, and nothing else. Without the prefix, normal
+/// searches also pull high-relevance Lastbook hits automatically when Lastbook is installed with a library.
+pub mod lastbook_query {
+    pub const PREFIX: &str = "lastbook:";
+
+    /// What's typed after "lastbook:" ("" for "lastbook:" alone), or None for a search that isn't Lastbook-only.
+    pub fn text(query: &str) -> Option<String> {
+        super::strip_prefix(query, PREFIX)
+    }
+}
+
+fn strip_prefix(query: &str, prefix: &str) -> Option<String> {
+    let trimmed = query.trim_start();
+    let head: String = trimmed.chars().take(prefix.chars().count()).collect();
+    if head.to_lowercase() != prefix {
+        return None;
+    }
+    Some(trimmed[head.len()..].trim().to_string())
 }
 
 #[cfg(test)]
@@ -298,6 +313,13 @@ mod tests {
         assert_eq!(code_query::text("code: retry with backoff").as_deref(), Some("retry with backoff"));
         assert_eq!(code_query::text("  CODE:").as_deref(), Some(""));
         assert_eq!(code_query::text("decode: x"), None);
+    }
+
+    #[test]
+    fn lastbook_queries() {
+        assert_eq!(lastbook_query::text("lastbook: treat a burn").as_deref(), Some("treat a burn"));
+        assert_eq!(lastbook_query::text("  LASTBOOK:").as_deref(), Some(""));
+        assert_eq!(lastbook_query::text("mylastbook: x"), None);
     }
 
     #[test]

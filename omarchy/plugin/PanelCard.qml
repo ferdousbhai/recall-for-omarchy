@@ -111,6 +111,8 @@ Rectangle {
     case "lines": return strings.t("hit.lines").arg(card.number(start)).arg(card.number(end))
     case "chunk": return strings.t("hit.part").arg(card.number(start))
     case "cells": return strings.t("hit.cell").arg(card.number(start))
+    case "section": return String(hit.section || hit.location || strings.t("kind.article"))
+    case "article": return strings.t("kind.article")
     }
     return card.kindLabel(String(hit.kind || ""))
   }
@@ -136,7 +138,8 @@ Rectangle {
     if (card.problemTitle.length > 0) return card.problemTitle
     var s = card.backend.info
     if (!s) return strings.t("status.starting")
-    if (!(s.roots && s.roots.length) && !(s.code_roots && s.code_roots.length)) return strings.t("status.chooseFolders")
+    if (!(s.roots && s.roots.length) && !(s.code_roots && s.code_roots.length))
+      return s.lastbook === true ? strings.t("status.lastbookReady") : strings.t("status.chooseFolders")
     if (s.download === "downloading" && s.download_total > 0)
       return strings.t("status.downloading").arg(card.number(Math.floor(s.download_bytes / s.download_total * 100)))
     if (s.download === "retrying") return strings.t("status.downloadRetrying").arg(String(s.line || "").replace(/^Model download: /, ""))
@@ -148,7 +151,9 @@ Rectangle {
     case "error": return strings.t("status.error").arg(String(s.message || ""))
     case undefined: return strings.t("status.starting")
     }
-    return strings.tn("status.indexed", Number(s.searchable) || 0).arg(card.number(s.searchable))
+    return s.lastbook === true
+      ? strings.tn("status.indexedLastbook", Number(s.searchable) || 0).arg(card.number(s.searchable))
+      : strings.tn("status.indexed", Number(s.searchable) || 0).arg(card.number(s.searchable))
   }
   readonly property string noticeText: {
     switch (card.backend.noticeKind) {
@@ -366,6 +371,7 @@ Rectangle {
         required property var modelData
         required property int index
         readonly property bool current: index === card.selected
+        readonly property bool isLastbook: result.modelData.source === "lastbook"
         width: list.width
         height: Style.space(82)
         radius: Style.cornerRadius
@@ -383,13 +389,13 @@ Rectangle {
             radius: Style.cornerRadius
             color: theme.dim(0.04)
             border.color: theme.dim(0.06)
-            RecallIcon { anchors.centerIn: parent; width: Style.space(23); height: Style.space(23); name: result.modelData.kind; ink: result.current ? theme.accent : theme.dim(0.55); visible: thumbnail.status !== Image.Ready }
+            RecallIcon { anchors.centerIn: parent; width: Style.space(23); height: Style.space(23); name: result.isLastbook ? "lastbook" : result.modelData.kind; ink: result.current ? theme.accent : theme.dim(0.55); visible: thumbnail.status !== Image.Ready }
             Image {
               id: thumbnail
               anchors.fill: parent
               anchors.margins: Style.space(3)
-              // Only pictures get a thumbnail, and "#" and "?" in a file name must not be read as URL syntax.
-              source: (result.modelData.kind === "image" || result.modelData.kind === "screenshot") ? "file://" + encodeURI(result.modelData.path).replace(/#/g, "%23").replace(/\?/g, "%3F") : ""
+              // Only local pictures get a thumbnail, and "#" and "?" in a file name must not be read as URL syntax.
+              source: (!result.isLastbook && (result.modelData.kind === "image" || result.modelData.kind === "screenshot")) ? "file://" + encodeURI(result.modelData.path).replace(/#/g, "%23").replace(/\?/g, "%3F") : ""
               sourceSize.width: 96
               sourceSize.height: 96
               fillMode: Image.PreserveAspectFit
@@ -407,7 +413,7 @@ Rectangle {
             }
             Label { text: result.modelData.excerpt || card.kindLabel(String(result.modelData.kind || "")); color: theme.dim(0.7); Layout.fillWidth: true; elide: Text.ElideRight }
             // Paths read left to right in every language, and the middle is the part that can be spared.
-            Label { text: result.modelData.folder; color: theme.dim(0.4); font.pixelSize: Style.font.bodySmall; Layout.fillWidth: true; elide: Text.ElideMiddle }
+            Label { text: result.modelData.folder; color: theme.dim(0.4); font.pixelSize: Style.font.bodySmall; Layout.fillWidth: true; elide: result.isLastbook ? Text.ElideRight : Text.ElideMiddle }
           }
           Item {
             Layout.preferredWidth: Style.space(17)
@@ -468,8 +474,9 @@ Rectangle {
           Layout.topMargin: Style.space(8)
           spacing: Style.space(8)
           RecallButton { id: receiptExample; text: strings.t("example.receipt"); onClicked: { query.text = receiptExample.text; debounce.stop(); card.backend.search(query.text); query.forceActiveFocus() } }
-          // "code:" is the prefix the engine looks for, so it stays as it is and only the words after it change.
+          // "code:" and "lastbook:" are the prefixes the engine looks for, so they stay as they are and only the words after them change.
           RecallButton { id: codeExample; text: "code: " + strings.t("example.code"); onClicked: { query.text = codeExample.text; debounce.stop(); card.backend.search(query.text); query.forceActiveFocus() } }
+          RecallButton { id: lastbookExample; objectName: "recallLastbookExample"; visible: card.backend.info !== null && card.backend.info.lastbook === true; text: "lastbook: " + strings.t("example.lastbook"); onClicked: { query.text = lastbookExample.text; debounce.stop(); card.backend.search(query.text); query.forceActiveFocus() } }
         }
       }
     }

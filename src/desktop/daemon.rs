@@ -98,9 +98,20 @@ impl RpcQueue {
     }
 }
 
+fn strong_hits(hits: &[Value]) -> usize {
+    match hits.first().and_then(|hit| hit["score"].as_f64()) {
+        Some(top) if top > 0.0 => hits
+            .iter()
+            .take_while(|hit| hit["score"].as_f64().unwrap_or(0.0) >= top * 0.5)
+            .count(),
+        _ => hits.len(),
+    }
+}
+
 struct State {
     rpc_queue: Arc<RpcQueue>,
     shared: super::shared::Service,
+    lastbook: super::lastbook::Client,
     model_requests: AtomicUsize,
     models_prepared: AtomicBool,
     config: Mutex<Arc<Value>>,
@@ -288,6 +299,7 @@ impl State {
                 s["roots"] = config["roots"].clone();
                 s["code_roots"] = config["code_roots"].clone();
                 s["paused"] = self.paused.load(Ordering::Acquire).into();
+                s["lastbook"] = super::lastbook::available().into();
                 if folders(&config, "roots").is_empty() && folders(&config, "code_roots").is_empty()
                 {
                     s["line"] = json!("Choose folders in Settings to start indexing");
@@ -356,8 +368,11 @@ impl State {
                 if !(1..=100).contains(&limit) {
                     bail!("Invalid limit");
                 }
+                let meaning = value["meaning"].as_bool().unwrap_or(true);
+                let allow_lastbook = value["lastbook"].as_bool().unwrap_or(true);
                 let code = recall::model::code_query::text(query).is_some();
-                if let Some(kinds) = value.get("kinds") {
+                let lastbook_only = recall::model::lastbook_query::text(query);
+                let kinds: Option<Vec<String>> = if let Some(kinds) = value.get("kinds") {
                     if code
                         || !kinds.as_array().is_some_and(|a| {
                             a.iter().all(|k| {
@@ -367,14 +382,94 @@ impl State {
                     {
                         bail!("Invalid kinds or code/kind combination");
                     }
-                }
+                    Some(
+                        kinds
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|k| k.as_str().map(String::from))
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
                 let config = self.config_snapshot();
-                if folders(&config, if code { "code_roots" } else { "roots" }).is_empty() {
+                let idle = config["encoder_idle_seconds"].as_u64().unwrap_or(120);
+                if let Some(lb_query) = lastbook_only {
+                    if lb_query.is_empty()
+                        || !allow_lastbook
+                        || !super::lastbook::kinds_compatible(kinds.as_deref())
+                    {
+                        return Ok(json!({"hits":[],"strong":0,"meaning":false,"code":false}));
+                    }
+                    let Some(raw) = self.lastbook.search(super::lastbook::Query {
+                        query: lb_query.clone(),
+                        limit: limit as usize,
+                        kinds: kinds.clone(),
+                        meaning,
+                        explicit: true,
+                        idle_seconds: idle,
+                        timeout: super::lastbook::EXPLICIT_TIMEOUT,
+                    }) else {
+                        return Ok(json!({"hits":[],"strong":0,"meaning":false,"code":false}));
+                    };
+                    let hits = super::lastbook::format_hits(
+                        &raw,
+                        &lb_query,
+                        kinds.as_deref(),
+                        limit as usize,
+                        meaning,
+                        true,
+                        None,
+                    );
+                    let strong = strong_hits(&hits);
+                    return Ok(json!({
+                        "hits": hits,
+                        "strong": strong,
+                        "meaning": raw.has_meaning,
+                        "code": false,
+                    }));
+                }
+                let has_roots = !folders(&config, if code { "code_roots" } else { "roots" }).is_empty();
+                let want_lastbook = !code
+                    && allow_lastbook
+                    && super::lastbook::available()
+                    && super::lastbook::kinds_compatible(kinds.as_deref());
+                if !has_roots && !want_lastbook {
                     return Ok(json!({"hits":[],"strong":0,"meaning":false,"code":code}));
                 }
-                let mut reply = self.engine_request(value)?;
+                let started = Instant::now();
+                let lb_rx = want_lastbook
+                    .then(|| {
+                        self.lastbook.start_search(super::lastbook::Query {
+                            query: query.to_string(),
+                            limit: limit as usize,
+                            kinds: kinds.clone(),
+                            meaning,
+                            explicit: false,
+                            idle_seconds: idle,
+                            timeout: super::lastbook::BLENDED_TIMEOUT,
+                        })
+                    })
+                    .flatten();
+                let mut reply = if has_roots {
+                    self.engine_request(value)?
+                } else {
+                    json!({"hits":[],"strong":0,"meaning":false,"code":code})
+                };
+                if reply["skipped"] == true {
+                    return Ok(reply);
+                }
+                let text_scale = reply
+                    .as_object_mut()
+                    .and_then(|o| o.remove("text_scale"))
+                    .and_then(|v| {
+                        let a = v.as_array()?;
+                        Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+                    });
                 let code = reply["code"].as_bool().unwrap_or(false);
                 let config = self.config_snapshot();
+                let mut lb_meaning = false;
                 if let Some(hits) = reply["hits"].as_array_mut() {
                     let scope = Scope::new(&config, code);
                     hits.retain(|hit| {
@@ -382,14 +477,7 @@ impl State {
                             .as_str()
                             .is_some_and(|path| scope.contains(Path::new(path)))
                     });
-                    let strong = match hits.first().and_then(|hit| hit["score"].as_f64()) {
-                        Some(top) if top > 0.0 => hits
-                            .iter()
-                            .take_while(|hit| hit["score"].as_f64().unwrap_or(0.0) >= top * 0.5)
-                            .count(),
-                        _ => hits.len(),
-                    };
-                    for hit in hits {
+                    for hit in hits.iter_mut() {
                         let path = Path::new(hit["path"].as_str().unwrap_or(""));
                         let name = path
                             .file_name()
@@ -418,7 +506,39 @@ impl State {
                         hit["location"] = location.into();
                         hit["code"] = code.into();
                     }
+                    let lb_raw = lb_rx.and_then(|rx| {
+                        let remaining = super::lastbook::BLENDED_TIMEOUT
+                            .saturating_sub(started.elapsed())
+                            .max(Duration::from_millis(50));
+                        rx.recv_timeout(remaining).ok().flatten()
+                    });
+                    if let Some(raw) = lb_raw {
+                        lb_meaning = raw.has_meaning;
+                        let lb_hits = super::lastbook::format_hits(
+                            &raw,
+                            query,
+                            kinds.as_deref(),
+                            limit as usize,
+                            meaning,
+                            false,
+                            text_scale,
+                        );
+                        if !lb_hits.is_empty() {
+                            hits.extend(lb_hits);
+                            hits.sort_by(|a, b| {
+                                b["score"]
+                                    .as_f64()
+                                    .unwrap_or(0.0)
+                                    .total_cmp(&a["score"].as_f64().unwrap_or(0.0))
+                            });
+                            hits.truncate(limit as usize);
+                        }
+                    }
+                    let strong = strong_hits(hits);
                     reply["strong"] = strong.into();
+                }
+                if !has_roots && lb_meaning {
+                    reply["meaning"] = json!(true);
                 }
                 Ok(reply)
             }
@@ -448,6 +568,8 @@ impl State {
             }
             "prewarm" => {
                 let config = self.config_snapshot();
+                self.lastbook
+                    .prewarm(config["encoder_idle_seconds"].as_u64().unwrap_or(120));
                 if folders(&config, "roots").is_empty() && folders(&config, "code_roots").is_empty()
                 {
                     return Ok(json!({"ok":true}));
@@ -457,7 +579,10 @@ impl State {
                 }
                 self.engine_request(value)
             }
-            "release" => self.engine_request(value),
+            "release" => {
+                self.lastbook.release();
+                self.engine_request(value)
+            }
             "open" | "reveal" => {
                 open_hit(&value["hit"], &self.config_snapshot(), op == "reveal")?;
                 Ok(json!({"ok":true}))
@@ -833,6 +958,7 @@ pub(super) fn run() -> Result<i32> {
     let state = Arc::new(State {
         rpc_queue: Arc::clone(&rpc_queue),
         shared: super::shared::Service::start(),
+        lastbook: super::lastbook::Client::start(),
         model_requests: AtomicUsize::new(0),
         models_prepared: AtomicBool::new(false),
         config: Mutex::new(Arc::new(config.clone())),

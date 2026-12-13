@@ -232,12 +232,35 @@ ShellRoot {
       }},
       {until: function() { return root.backend.retryDelay === 8000 }, what: "the second retry"}
     ],
+    "lastbook": [
+      root.openSearch(), root.ready,
+      {run: function() {
+        root.equal(root.text("recallStatus"), "1204 files indexed · Lastbook", "status line with Lastbook")
+        var chip = root.find("recallLastbookExample")
+        if (!chip || !chip.visible) throw new Error("lastbook example chip should be visible")
+        root.type("burn")
+      }},
+      {until: function() { return root.backend.hits.length === 3 }, what: "blended Recall + Lastbook results"},
+      {run: function() {
+        root.equal(root.text("recallCount"), "3 results", "count")
+        root.equal(root.backend.hits[0].source, "lastbook", "first hit is from Lastbook")
+        root.equal(root.card.locationLabel(root.backend.hits[1]), "Treatment", "encyclopedia section label")
+        root.press(Qt.Key_Return)
+        root.equal(root.closes, 1, "Enter opens Lastbook hit and closes panel")
+      }}
+    ],
     // Scenes that only arrange a view for bin/check-plugin --look; they assert nothing, so they work in any language.
     "look-search": [
       root.openSearch(), root.ready,
       {run: function() { root.type("the clause about ending the Globex contract early") }},
       {until: function() { return root.backend.hits.length === 3 }, what: "three results"},
       {run: function() { root.press(Qt.Key_Down) }},
+      root.settle()
+    ],
+    "look-lastbook": [
+      root.openSearch(), root.ready,
+      {run: function() { root.type("burn") }},
+      {until: function() { return root.backend.hits.length === 3 }, what: "blended Lastbook results"},
       root.settle()
     ],
     "look-empty": [root.openSearch(), root.ready],

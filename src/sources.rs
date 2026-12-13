@@ -26,38 +26,59 @@ pub struct Item {
     pub text: String,
 }
 
+/// One generic source card line (`app`, `id`, `title`, optional `from`, `at`, `text`) for commands that surface hits
+/// from Recall and federated local apps (such as Lastbook).
+pub struct Record {
+    pub app: &'static str,
+    pub id: String,
+    pub title: String,
+    pub from: Option<String>,
+    pub at: Option<i64>,
+    pub text: String,
+}
+
+impl Item {
+    pub fn into_record(self) -> Option<Record> {
+        let path = Path::new(&self.path);
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        let from = path.parent().filter(|folder| !folder.as_os_str().is_empty()).map(paths::tilde);
+        let at = self.modified.filter(|modified| *modified > 0.0).map(|modified| (modified * 1000.0) as i64);
+        Some(Record { app: "recall", id: self.path, title: name, from, at, text: self.text })
+    }
+}
+
 /// A harness reads the first 400 lines and shows a few cards: the files past these would never be drawn.
 const FILES: usize = 50;
 /// The characters of a passage a line carries.
 const TEXT: usize = 300;
 
-/// One line a file, in the order shown, so a file with several passages is said once, with its best-ranked one: the
-/// app, the path as the id, the file's name, its folder (`~` for the home folder), when it was last changed (Unix
-/// milliseconds) and the passage's first words.
-fn lines(how: How, items: impl IntoIterator<Item = Item>) -> String {
+/// One line per unique `(app, id)`, in the order shown, so an item with several passages is said once, with its
+/// best-ranked one.
+fn record_lines(how: How, records: impl IntoIterator<Item = Record>) -> String {
     let how = match how {
         How::Read => "read",
         How::Listed => "listed",
     };
     let mut said = HashSet::new();
     let mut out = String::new();
-    for item in items {
-        let path = Path::new(&item.path);
-        let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else { continue };
-        if !said.insert(item.path.clone()) {
+    for record in records {
+        if record.id.is_empty() || record.title.trim().is_empty() {
+            continue;
+        }
+        if !said.insert((record.app, record.id.clone())) {
             continue;
         }
         if said.len() > FILES {
             break;
         }
-        let mut line = json!({ "app": "recall", "id": item.path, "how": how, "title": name });
-        if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
-            line["from"] = json!(paths::tilde(folder));
+        let mut line = json!({ "app": record.app, "id": record.id, "how": how, "title": record.title.trim() });
+        if let Some(from) = record.from.as_deref().map(str::trim).filter(|from| !from.is_empty()) {
+            line["from"] = json!(from);
         }
-        if let Some(modified) = item.modified.filter(|modified| *modified > 0.0) {
-            line["at"] = json!((modified * 1000.0) as i64);
+        if let Some(at) = record.at.filter(|at| *at > 0) {
+            line["at"] = json!(at);
         }
-        let shown = item.text.trim();
+        let shown = record.text.trim();
         if !shown.is_empty() {
             line["text"] = json!(text::prefix(shown, TEXT));
         }
@@ -67,8 +88,8 @@ fn lines(how: How, items: impl IntoIterator<Item = Item>) -> String {
     out
 }
 
-fn say_to(file: &Path, how: How, items: impl IntoIterator<Item = Item>) {
-    let lines = lines(how, items);
+fn say_records_to(file: &Path, how: How, records: impl IntoIterator<Item = Record>) {
+    let lines = record_lines(how, records);
     if lines.is_empty() {
         return;
     }
@@ -76,6 +97,10 @@ fn say_to(file: &Path, how: How, items: impl IntoIterator<Item = Item>) {
     if let Ok(mut file) = private_append(file) {
         let _ = file.write_all(lines.as_bytes());
     }
+}
+
+fn say_to(file: &Path, how: How, items: impl IntoIterator<Item = Item>) {
+    say_records_to(file, how, items.into_iter().filter_map(Item::into_record));
 }
 
 /// `path` opened to add to: made, mode 0600, when it is not there; else only a regular file of this user's that no one
@@ -118,6 +143,13 @@ fn say_where(named: Option<OsString>, how: How, items: impl IntoIterator<Item = 
 /// Say the files a command showed, where a harness asked.
 pub fn say(how: How, items: impl IntoIterator<Item = Item>) {
     say_where(std::env::var_os("GHOST_SOURCES"), how, items);
+}
+
+/// Say heterogeneous records (e.g. Recall files alongside Lastbook passages), where a harness asked.
+pub fn say_records(how: How, records: impl IntoIterator<Item = Record>) {
+    if let Some(file) = std::env::var_os("GHOST_SOURCES").filter(|file| !file.is_empty()) {
+        say_records_to(Path::new(&file), how, records);
+    }
 }
 
 #[cfg(test)]

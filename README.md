@@ -8,7 +8,7 @@ Offline semantic + exact-text search for local documents, screenshots, photos, a
 
 | Path | Owns |
 |---|---|
-| `src/main.rs`, `src/desktop/` | `recall` CLI, `daemon.rs` (Unix socket, power/idle policy, downloads), `watcher.rs` (incremental inotify), `install.rs` (`recall setup`), `shared.rs` (shared inference socket API) |
+| `src/main.rs`, `src/desktop/` | `recall` CLI, `daemon.rs` (Unix socket, power/idle policy, downloads), `lastbook.rs` (automatic Lastbook federated search), `watcher.rs` (incremental inotify), `install.rs` (`recall setup`), `shared.rs` (shared inference socket API) |
 | `src/cli/` | `recall-engine` workers (`serve.rs` queries, `index_service.rs` indexing, `worker.rs` llama.cpp inference) |
 | `src/searcher.rs`, `src/vectors.rs` | Hybrid FTS5 + 4-row tiled SIMD fp16 vector search |
 | `src/store.rs`, `src/indexer.rs`, `src/crawler.rs`, `src/rules.rs` | SQLite index/FTS5 schema, incremental indexing, directory crawl + project-marker detection |

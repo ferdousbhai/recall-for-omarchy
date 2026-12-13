@@ -255,6 +255,7 @@ impl Service {
         let searcher = self.searcher_for(code);
         let hits = searcher.search(&query, vector.as_deref(), if code { None } else { kinds.as_ref() }, limit, 2.0,
                                    None, prefix_last)?;
+        let text_scale = searcher.last_text_scale;
         let (folders, skips) = if code { (&self.code_roots, &self.code_skipped) } else { (&self.roots, &self.skipped) };
         let hits: Vec<_> = hits
             .into_iter()
@@ -268,13 +269,17 @@ impl Service {
                     && Path::new(&hit.path).exists()
             })
             .collect();
-        Ok(json!({
+        let mut reply = json!({
             "hits": hits.iter().map(|hit| hit_row(hit, true)).collect::<Vec<_>>(),
             "strong": searcher::strong_count(&hits, 0.5),
             "meaning": vector.is_some(),
             "code": code,
             "encoder_error": self.encoder_failed,
-        }))
+        });
+        if let Some((offset, std)) = text_scale {
+            reply["text_scale"] = json!([offset, std]);
+        }
+        Ok(reply)
     }
 
     /// How well each of `texts` (a page's sentences, a screenshot's lines) matches the query: the preview marks the

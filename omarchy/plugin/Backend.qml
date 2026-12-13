@@ -58,7 +58,7 @@ Item {
     return JSON.stringify([
       reply.line, reply.activity, reply.searchable, reply.done, reply.total,
       reply.download, reply.download_bytes, reply.download_total,
-      reply.paused === true, reply.message, reply.roots, reply.code_roots
+      reply.paused === true, reply.lastbook === true, reply.message, reply.roots, reply.code_roots
     ])
   }
 

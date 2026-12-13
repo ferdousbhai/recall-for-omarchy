@@ -58,6 +58,11 @@ Canvas {
     } else if (name === "image" || name === "screenshot") {
       c.rect(3, 4, 18, 16); line(3, 17, 9, 11); line(9, 11, 15, 17); line(15, 17, 18, 14); line(18, 14, 21, 17)
       c.moveTo(17, 8); c.arc(16, 8, 1, 0, Math.PI * 2)
+    } else if (name === "lastbook") {
+      // Open book: two arched pages meeting at the spine.
+      c.moveTo(12, 6); c.lineTo(12, 19)
+      c.moveTo(3, 5); c.lineTo(9, 5); c.quadraticCurveTo(12, 5, 12, 8); c.lineTo(12, 19); c.quadraticCurveTo(12, 17, 9, 17); c.lineTo(3, 17); c.closePath()
+      c.moveTo(21, 5); c.lineTo(15, 5); c.quadraticCurveTo(12, 5, 12, 8); c.lineTo(12, 19); c.quadraticCurveTo(12, 17, 15, 17); c.lineTo(21, 17); c.closePath()
     } else if (name === "arrow") {
       line(5, 12, 19, 12); line(14, 7, 19, 12); line(19, 12, 14, 17)
     } else {
