@@ -250,7 +250,7 @@ pub fn keyframes(path: &Path, interval: f64, max_pixel: u32, max_frames: usize, 
         return Ok(Keyframes { frames: Vec::new(), duration, has_audio: probe.has_audio });
     }
     let step = interval.max(duration / max_frames as f64);
-    let start = 0.5f64.min(duration / 2.0);
+    let mut start = 0.5f64.min(duration / 2.0);
     let prefix = crate::paths::unique_name();
     let pattern = folder.join(format!("{prefix}-%06d.jpg"));
     let graph = format!(
@@ -258,12 +258,21 @@ pub fn keyframes(path: &Path, interval: f64, max_pixel: u32, max_frames: usize, 
         1.0 / step,
         image::fit(max_pixel)
     );
-    let made = tools::run(
-        "ffmpeg",
-        &["-nostdin", "-v", "error", "-ss", &start.to_string(), "-i", &path.to_string_lossy(), "-filter_complex",
-          &graph, "-map", "[frames]", "-q:v", "3", &pattern.to_string_lossy(), "-map", "[hashes]", "-f", "rawvideo",
-          "pipe:1"],
-    )?;
+    let extract = |start: f64| {
+        tools::run(
+            "ffmpeg",
+            &["-nostdin", "-v", "error", "-ss", &start.to_string(), "-i", &path.to_string_lossy(), "-filter_complex",
+              &graph, "-map", "[frames]", "-q:v", "3", &pattern.to_string_lossy(), "-map", "[hashes]", "-f", "rawvideo",
+              "pipe:1"],
+        )
+    };
+    let mut made = extract(start)?;
+    // The picture can end before the sound does (one frame under a voice note, a one-frame animation): with nothing
+    // left after the seek, the frames are read from the beginning.
+    if made.stdout.len() < 192 {
+        start = 0.0;
+        made = extract(start)?;
+    }
     let mut frames: Vec<Piece> = Vec::new();
     let mut last = None;
     let mut last_color: Option<[i32; 3]> = None;
@@ -325,5 +334,25 @@ mod tests {
         assert!((video.frames[1].start - 6.5).abs() < 0.01);
         let (pieces, _) = audio_windows(&clip, 5.0, 4.0, dir.path()).unwrap();
         assert_eq!(pieces.iter().map(|p| p.start).collect::<Vec<_>>(), [0.0, 4.0, 8.0]);
+    }
+
+    #[test]
+    fn a_video_of_a_single_frame_is_still_kept() {
+        if tools::path("ffmpeg").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("note.mp4");
+        let made = tools::run(
+            "ffmpeg",
+            &["-v", "error", "-f", "lavfi", "-i", "color=red:size=320x240:rate=15", "-f", "lavfi", "-i",
+              "sine=frequency=440:duration=4", "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a",
+              "aac", &clip.to_string_lossy()],
+        )
+        .unwrap();
+        assert!(made.ok());
+        let video = keyframes(&clip, 3.0, 1024, 1200, dir.path()).unwrap();
+        assert_eq!(video.frames.len(), 1);
+        assert_eq!(video.frames[0].start, 0.0);
     }
 }
