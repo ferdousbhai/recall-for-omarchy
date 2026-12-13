@@ -26,8 +26,8 @@ Omarchy / Arch Linux (`x86_64`, `aarch64`):
 
 ```bash
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.8.0/install.sh &&
-  echo "ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.8.7/install.sh &&
+  echo "9ea35228410c9cc275d723bbde98d3abf640c2dd41802706e47227cb2a1d1af0  $f" | sha256sum -c && bash "$f"'
 ```
 
 Adds the signed pacman repo (pinned signing key in `install.sh`), installs `recall-for-omarchy` (and `vulkan-asahi` on Apple Silicon Linux), installs `~/.agents/skills/recall`, and runs `recall setup` (user service, panel, marked `Super+Ctrl+Shift+F` block in `~/.config/hypr/bindings.lua`; set `RECALL_NO_KEYBINDING=1` to skip).
