@@ -963,7 +963,18 @@ pub(super) fn run() -> Result<i32> {
         .truncate(false)
         .mode(0o600)
         .open(socket.with_extension("lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    // Retry briefly so an immediate restart after SIGKILL does not race a child between fork() and execve().
+    let mut locked = false;
+    for attempt in 0..10 {
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            locked = true;
+            break;
+        }
+        if attempt < 9 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if !locked {
         bail!("Recall daemon already running");
     }
     unsafe {

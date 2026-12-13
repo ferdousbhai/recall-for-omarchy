@@ -46,8 +46,12 @@ impl Fixture {
         );
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.dir.path().join("recall-for-omarchy.sock").exists() {
-            assert!(Instant::now() < deadline);
-            assert!(self.daemon.as_mut().unwrap().try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline, "daemon never created socket: {}", self.daemon_log());
+            assert!(
+                self.daemon.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "daemon exited early: {}",
+                self.daemon_log()
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
