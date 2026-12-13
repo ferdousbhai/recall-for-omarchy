@@ -557,7 +557,7 @@ pub(super) fn toggle(settings: bool) -> Result<()> {
         Command::new(paths::home().join(".local/bin/recall-shell")).args([
             "shell",
             if settings { "summon" } else { "toggle" },
-            "ferdous.recall",
+            install::PLUGIN_ID,
             if settings {
                 "{\"settings\":true}"
             } else {

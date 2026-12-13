@@ -4,7 +4,7 @@ import qs.Ui
 
 BarWidget {
   id: root
-  moduleName: "ferdous.recall"
+  moduleName: "ferdousbhai.recall"
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -25,7 +25,7 @@ BarWidget {
       // bar and the hotkey works with the widget removed. recall-shell is the launcher `recall setup` writes for
       // the shell it found running; where Recall is not set up (the plugin was added by itself), the shell's own
       // command opens the panel, which says what is missing.
-      if (root.host) root.host.run("if command -v recall-shell >/dev/null 2>&1; then exec recall-shell shell toggle ferdous.recall '{}'; else exec omarchy-shell shell toggle ferdous.recall '{}'; fi")
+      if (root.host) root.host.run("if command -v recall-shell >/dev/null 2>&1; then exec recall-shell shell toggle ferdousbhai.recall '{}'; else exec omarchy-shell shell toggle ferdousbhai.recall '{}'; fi")
     }
   }
 }

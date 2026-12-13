@@ -39,19 +39,19 @@ Non-obvious setup facts:
 
 ## Omarchy plugin
 
-`recall setup` installs and enables `ferdous.recall`. Standalone plugin install (requires the `recall-for-omarchy` package and `~/.local/bin/recall-client`):
+`recall setup` installs and enables `ferdousbhai.recall`. Standalone plugin install (requires the `recall-for-omarchy` package and `~/.local/bin/recall-client`):
 
 ![Recall's panel with three results for a described contract clause: a PDF page, a moment in a video and a function](preview.png)
 
 ```bash
 omarchy plugin add https://github.com/ferdousbhai/recall-for-omarchy.git --enable
-omarchy plugin update ferdous.recall
-omarchy plugin remove ferdous.recall
+omarchy plugin update ferdousbhai.recall
+omarchy plugin remove ferdousbhai.recall
 ```
 
 Gotchas:
 - After a plugin update, run `omarchy restart shell` if the shell keeps serving the old QML ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)).
-- If installed via `omarchy plugin add`, `~/.config/omarchy/plugins/ferdous.recall` is a git checkout; `recall setup` and package updates will not overwrite it.
+- If installed via `omarchy plugin add`, `~/.config/omarchy/plugins/ferdousbhai.recall` is a git checkout; `recall setup` and package updates will not overwrite it.
 
 ## Desktop and agents
 

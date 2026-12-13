@@ -548,7 +548,7 @@ fn setup_and_the_service_leave_a_panel_added_with_omarchy_plugin_add_alone() {
     fs::create_dir_all(&shell).unwrap();
     // What `omarchy plugin add https://github.com/ferdousbhai/recall-for-omarchy.git` leaves: a clone of the whole
     // repository as the plugin folder, with the manifest at its root and the QML in omarchy/plugin.
-    let plugin = home.join("config/omarchy/plugins/ferdous.recall");
+    let plugin = home.join("config/omarchy/plugins/ferdousbhai.recall");
     let files = [
         (".git/HEAD", "ref: refs/heads/main\n"),
         ("manifest.json", "{\"entryPoints\":{\"panel\":\"omarchy/plugin/SearchPanel.qml\"}}"),
@@ -599,11 +599,11 @@ fn setup_and_the_service_leave_a_panel_added_with_omarchy_plugin_add_alone() {
     let said: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         said["panel"],
-        json!({"folder":plugin,"from":"omarchy plugin add","kept":true,"update":"omarchy plugin update ferdous.recall"})
+        json!({"folder":plugin,"from":"omarchy plugin add","kept":true,"update":"omarchy plugin update ferdousbhai.recall"})
     );
     assert_eq!(said["installed"], true);
     let commands = fs::read_to_string(&log).unwrap();
-    assert!(commands.contains("omarchy plugin enable ferdous.recall"), "{commands}");
+    assert!(commands.contains("omarchy plugin enable ferdousbhai.recall"), "{commands}");
     assert!(home.join(".local/bin/recall").is_file());
 
     // The restarted service refreshes what setup copied (the skill), and still not the checkout. It sees to the
@@ -651,9 +651,16 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
     let units = home.join("config/systemd/user");
     fs::create_dir_all(&units).unwrap();
     fs::write(units.join("recall-for-omarchy.service"), format!("[Unit]\nDescription=Recall local semantic search for Omarchy\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"{}\" daemon\nRestart=on-failure\nRestartSec=5\nNice=10\nUMask=0077\nTimeoutStopSec=15\n\n[Install]\nWantedBy=graphical-session.target\n", old.join("recall").display())).unwrap();
-    let plugin = home.join("config/omarchy/plugins/ferdous.recall");
-    fs::create_dir_all(&plugin).unwrap();
-    fs::write(plugin.join("SearchPanel.qml"), "old panel").unwrap();
+    let legacy_plugin = home.join("config/omarchy/plugins/ferdous.recall");
+    let plugin = home.join("config/omarchy/plugins/ferdousbhai.recall");
+    fs::create_dir_all(&legacy_plugin).unwrap();
+    fs::write(legacy_plugin.join("SearchPanel.qml"), "old panel").unwrap();
+    let shell_json = home.join("config/omarchy/shell.json");
+    fs::write(
+        &shell_json,
+        json!({"bar":{"layout":{"right":[{"id":"omarchy.tray"},{"id":"ferdous.recall"},{"id":"omarchy.clock"}]}},"version":1}).to_string(),
+    )
+    .unwrap();
     let bindings = home.join("config/hypr/bindings.lua");
     fs::create_dir_all(bindings.parent().unwrap()).unwrap();
     let keys = "-- recall-for-omarchy: start\no.bind(\"SUPER + CTRL + SHIFT + F\", \"Recall semantic search\", \"recall toggle\")\n-- recall-for-omarchy: end\n";
@@ -698,15 +705,27 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
     assert_eq!(text(&home.join("index/index.sqlite")), "index");
     assert_eq!(text(&home.join("data/recall/Models/model.gguf")), "model");
     assert_eq!(text(&bindings), keys);
+    assert!(!legacy_plugin.exists(), "legacy ferdous.recall copy is migrated away");
+    let migrated_shell: Value = serde_json::from_slice(&fs::read(&shell_json).unwrap()).unwrap();
+    assert_eq!(migrated_shell["bar"]["layout"]["right"][1]["id"], "ferdousbhai.recall");
     assert_eq!(text(&plugin.join("SearchPanel.qml")), include_str!("../../omarchy/plugin/SearchPanel.qml"));
     assert!(!fs::read_dir(&plugin).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains(".bak.")));
     let commands = text(&log);
     assert!(commands.contains("systemctl --user restart recall-for-omarchy.service"), "{commands}");
-    assert!(commands.contains("omarchy plugin enable ferdous.recall"), "{commands}");
+    assert!(commands.contains("omarchy plugin enable ferdousbhai.recall"), "{commands}");
     assert!(!commands.contains("hyprctl"), "the existing keybinding is kept: {commands}");
 
-    // A package update replaces the files; the restarted service refreshes the user's copies.
-    fs::write(plugin.join("SearchPanel.qml"), "panel from the previous version").unwrap();
+    // A package update replaces the files; the restarted service refreshes the user's copies and migrates legacy
+    // ferdous.recall folders and shell.json entries without requiring `recall setup` to be re-run.
+    fs::remove_dir_all(&plugin).unwrap();
+    fs::create_dir_all(&legacy_plugin).unwrap();
+    fs::write(legacy_plugin.join("manifest.json"), json!({"id":"ferdous.recall"}).to_string()).unwrap();
+    fs::write(legacy_plugin.join("SearchPanel.qml"), "panel from the previous version").unwrap();
+    fs::write(
+        &shell_json,
+        json!({"bar":{"layout":{"right":[{"id":"omarchy.tray"},{"id":"ferdous.recall"},{"id":"omarchy.clock"}]}},"version":1}).to_string(),
+    )
+    .unwrap();
     let skill = home.join(".agents/skills/recall/SKILL.md");
     fs::write(&skill, "skill from the previous version").unwrap();
     let marker = home.join(".agents/skills/recall/.managed-by-recall");
@@ -722,11 +741,15 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
     fixture.daemon = Some(spawn_copied(&mut daemon));
     let deadline = Instant::now() + Duration::from_secs(10);
     while text(&skill) != include_str!("../../omarchy/skills/recall/SKILL.md")
+        || !plugin.join("SearchPanel.qml").is_file()
         || text(&plugin.join("SearchPanel.qml")) != include_str!("../../omarchy/plugin/SearchPanel.qml")
     {
         assert!(Instant::now() < deadline, "the service did not refresh the panel and skill");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(!legacy_plugin.exists(), "service refresh removes legacy ferdous.recall copy");
+    let migrated_shell: Value = serde_json::from_slice(&fs::read(&shell_json).unwrap()).unwrap();
+    assert_eq!(migrated_shell["bar"]["layout"]["right"][1]["id"], "ferdousbhai.recall");
     while !marker.is_file() {
         assert!(Instant::now() < deadline, "the service did not mark the skill as its own");
         std::thread::sleep(Duration::from_millis(20));

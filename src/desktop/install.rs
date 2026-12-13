@@ -82,11 +82,17 @@ fn shell_root() -> Result<PathBuf> {
     }
     Ok(shell)
 }
+pub(super) const PLUGIN_ID: &str = "ferdousbhai.recall";
+const LEGACY_PLUGIN_ID: &str = "ferdous.recall";
+
 fn config_home() -> PathBuf {
     config_path().parent().unwrap().parent().unwrap().to_path_buf()
 }
 fn plugin_dir() -> PathBuf {
-    config_home().join("omarchy/plugins/ferdous.recall")
+    config_home().join("omarchy/plugins").join(PLUGIN_ID)
+}
+fn legacy_plugin_dir() -> PathBuf {
+    config_home().join("omarchy/plugins").join(LEGACY_PLUGIN_ID)
 }
 /// The panel as `omarchy plugin add <this repository>` installs it (from the Omarchy plugin marketplace, say): the
 /// plugin folder is a git checkout of the whole repository, loaded through the manifest at its root, and
@@ -207,11 +213,96 @@ fn rescan_plugins(shell: &Path) -> Result<()> {
             .env("OMARCHY_PATH", shell),
     )
 }
+fn entry_id(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| value.get("id").and_then(Value::as_str))
+}
+fn rewrite_id_array(items: &mut Vec<Value>) -> bool {
+    let mut has_new = items.iter().any(|item| entry_id(item) == Some(PLUGIN_ID));
+    let mut changed = false;
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in std::mem::take(items) {
+        if entry_id(&item) == Some(LEGACY_PLUGIN_ID) {
+            changed = true;
+            if has_new {
+                continue;
+            }
+            match &mut item {
+                Value::String(s) => *s = PLUGIN_ID.into(),
+                Value::Object(map) => {
+                    map.insert("id".into(), Value::String(PLUGIN_ID.into()));
+                }
+                _ => (),
+            }
+            has_new = true;
+        }
+        out.push(item);
+    }
+    *items = out;
+    changed
+}
+/// Rewrite `ferdous.recall` to `ferdousbhai.recall` in-place inside `shell.json`, keeping bar position and settings.
+fn migrate_shell_json(path: &Path) -> Result<bool> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let Ok(mut root) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(false);
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    if let Some(layout) = obj
+        .get_mut("bar")
+        .and_then(Value::as_object_mut)
+        .and_then(|bar| bar.get_mut("layout"))
+        .and_then(Value::as_object_mut)
+    {
+        for section in layout.values_mut() {
+            if let Some(items) = section.as_array_mut() {
+                changed |= rewrite_id_array(items);
+            }
+        }
+    }
+    for key in ["plugins", "disabledPlugins"] {
+        if let Some(items) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            changed |= rewrite_id_array(items);
+        }
+    }
+    if changed {
+        let mut out = serde_json::to_vec_pretty(&root)?;
+        out.push(b'\n');
+        atomic_write(path, &out)?;
+    }
+    Ok(changed)
+}
+/// Migrate a setup-copied `ferdous.recall` plugin (releases up to v0.8.4) to `ferdousbhai.recall`.
+/// Git checkouts created by `omarchy plugin add` are never modified or removed.
+fn migrate_legacy_plugin() -> Result<bool> {
+    let legacy = legacy_plugin_dir();
+    let Ok(meta) = legacy.symlink_metadata() else {
+        return Ok(false);
+    };
+    if added_with_git(&legacy) {
+        return Ok(false);
+    }
+    install_plugin()?;
+    if meta.file_type().is_symlink() || meta.is_file() {
+        fs::remove_file(&legacy)?;
+    } else {
+        fs::remove_dir_all(&legacy)?;
+    }
+    let _ = migrate_shell_json(&config_home().join("omarchy/shell.json"))?;
+    Ok(true)
+}
 /// When the service starts, bring what `setup` copied for this user up to this version: the panel and the skill.
 /// A package update replaces the binaries but cannot write into home folders; the restarted service does that.
 /// Nothing is created that setup did not create first, and a panel added with `omarchy plugin add` is not touched.
 pub(super) fn refresh() -> Result<()> {
-    if plugin_dir().join("manifest.json").is_file() && install_plugin()? {
+    let migrated = migrate_legacy_plugin()?;
+    if migrated || (plugin_dir().join("manifest.json").is_file() && install_plugin()?) {
         rescan_plugins(&shell_root()?)?;
     }
     // The launcher entry carries the translations this version ships.
@@ -274,6 +365,7 @@ pub(super) fn desktop() -> Result<()> {
     if !config_path().exists() {
         save_config(&defaults())?;
     }
+    migrate_legacy_plugin()?;
     install_plugin()?;
     let service = config.join("systemd/user/recall-for-omarchy.service");
     if !generated_unit(&service) {
@@ -329,7 +421,7 @@ pub(super) fn desktop() -> Result<()> {
     rescan_plugins(&shell)?;
     checked(
         Command::new("omarchy")
-            .args(["plugin", "enable", "ferdous.recall"])
+            .args(["plugin", "enable", PLUGIN_ID])
             .env("OMARCHY_PATH", &shell),
     )?;
     // Releases up to v0.5.0 installed as tarballs under ~/.local/share/recall-for-omarchy/releases. The launchers and
@@ -342,7 +434,7 @@ pub(super) fn desktop() -> Result<()> {
         }
     }
     let panel = if added_with_git(&plugin_dir()) {
-        json!({"folder":plugin_dir(),"from":"omarchy plugin add","kept":true,"update":"omarchy plugin update ferdous.recall"})
+        json!({"folder":plugin_dir(),"from":"omarchy plugin add","kept":true,"update":format!("omarchy plugin update {PLUGIN_ID}")})
     } else {
         json!({"folder":plugin_dir(),"from":"recall setup"})
     };
@@ -393,5 +485,36 @@ mod tests {
         assert_eq!(fs::read_to_string(plugin.path().join("i18n/en.json")).unwrap(), "{\"a\":\"Color.menu\"}");
         assert!(!plugin.path().join("i18n/xx.json").exists());
         assert!(!copy_plugin(source.path(), plugin.path()).unwrap(), "a second copy changes nothing");
+    }
+    #[test]
+    fn shell_json_migration_renames_in_place_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shell.json");
+        let before = json!({
+            "bar": {
+                "layout": {
+                    "right": [
+                        {"id": "omarchy.tray"},
+                        {"id": "ferdous.recall", "custom": 1},
+                        {"id": "omarchy.clock"}
+                    ],
+                    "left": [
+                        {"id": "ferdousbhai.recall"},
+                        {"id": "ferdous.recall"}
+                    ]
+                }
+            },
+            "plugins": ["ferdous.recall", "other.plugin"],
+            "disabledPlugins": ["ferdous.recall"],
+            "version": 1
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&before).unwrap()).unwrap();
+        assert!(migrate_shell_json(&path).unwrap());
+        let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after["bar"]["layout"]["right"][1], json!({"id": "ferdousbhai.recall", "custom": 1}));
+        assert_eq!(after["bar"]["layout"]["left"], json!([{"id": "ferdousbhai.recall"}]));
+        assert_eq!(after["plugins"], json!(["ferdousbhai.recall", "other.plugin"]));
+        assert_eq!(after["disabledPlugins"], json!(["ferdousbhai.recall"]));
+        assert!(!migrate_shell_json(&path).unwrap(), "second pass is a no-op");
     }
 }

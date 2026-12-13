@@ -193,7 +193,7 @@ fn the_root_manifest_is_the_panels_manifest_with_paths_into_its_folder() {
         assert!(plugin().join(file).is_file(), "{file} is an entry point, but not a file in omarchy/plugin");
     }
     assert_eq!(root, beside, "apart from `license` and the entry points' folder, the two manifests say the same");
-    // The id is what people's shell.json and the marketplace know the plugin by: it never changes.
-    assert_eq!(beside["id"], "ferdous.recall");
+    // The id is what people's shell.json and the marketplace know the plugin by: it matches the ferdousbhai.* namespace.
+    assert_eq!(beside["id"], "ferdousbhai.recall");
     assert_eq!(beside["version"], env!("CARGO_PKG_VERSION"), "bin/release gives the manifests the version it releases");
 }

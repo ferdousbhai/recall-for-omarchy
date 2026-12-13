@@ -1,8 +1,7 @@
-Recall for Omarchy v0.8.4 automatically includes Lastbook when installed and speeds up shared inference, batched text embeddings, and daemon IPC.
+Recall for Omarchy v0.8.5 standardizes the Omarchy shell plugin ID to `ferdousbhai.recall` across all `ferdousbhai.*` plugins, with automatic in-place migration for existing installs.
 
-- Automatic Lastbook search: when Lastbook is installed with a library, Recall queries it in parallel with local files, merges strong semantic hits on Recall's z-score scale without polluting personal queries, adds `lastbook:` / `--lastbook` and `--no-lastbook` filters, opens Lastbook results directly at their page or timestamp, and updates the Omarchy panel and agent skill.
-- Faster shared inference and batching: warms the shared text worker on panel prewarm, caches text embeddings across `embed` and `records.search` so blended Recall + Lastbook queries embed the prompt once instead of twice, and raises `MAX_SEQUENCES` from 16 to 32 in the llama.cpp shim (33-40% faster 20-32 text batches with no extra memory).
-- Faster daemon and IPC: reuses a persistent Unix socket connection in `RemoteEmbedder`, caches resolved folder scopes in the daemon until config reload or sync, and TTL-caches Lastbook availability probes.
+- Standardized plugin namespace: renamed the Omarchy shell plugin ID from `ferdous.recall` to `ferdousbhai.recall` in both manifests, the bar widget, CLI toggle/setup commands, and docs.
+- Seamless upgrade migration: on service restart or `recall setup`, existing copied `ferdous.recall` plugins are automatically moved to `ferdousbhai.recall` and `shell.json` references are rewritten in place (preserving custom bar placement and deduplicating entries). Git checkouts created via `omarchy plugin add` are never modified.
 - Install command (`install.sh` is unchanged, so it stays pinned to `v0.8.0`):
 
   ```

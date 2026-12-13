@@ -28,7 +28,7 @@ Gotchas:
 - **CLI contract**: Stdout carries JSON only on exit `0` (empty hits still exit `0`). Errors write `{"error": message, "kind": "usage"|"unavailable"|"service"|"failed"}` to stderr and exit `1`. `recall client` keeps its stream open and replies on stdout with `error` + `kind`.
 - **`GHOST_SOURCES` (`src/sources.rs`)**: When `GHOST_SOURCES` points to a private regular file, `recall search` (`how: "listed"`) and `recall text` (`how: "read"`) append one JSON line per file (`app: "recall"`, `id: path`, `title`, `from`, `at`, `text`). Unset or unwritable paths are silently ignored. Any new command surfacing indexed files must emit lines here too.
 - **Embedded skill**: Compiled from `omarchy/skills/recall/SKILL.md`. `recall skill install` writes `~/.agents/skills/recall/SKILL.md` and symlinks Codex/Claude skill paths without clobbering custom directories.
-- **Dual plugin manifests**: `omarchy/plugin/manifest.json` (used by `recall setup` copy) and root `manifest.json` (used by `omarchy plugin add` / marketplace) must stay in sync (`cargo test --test plugin_catalog` enforces this and `en.json` catalog coverage). `bin/check-plugin` rejects symlinks anywhere in a git clone. A git-managed `~/.config/omarchy/plugins/ferdous.recall` is never overwritten by `recall setup`.
+- **Dual plugin manifests**: `omarchy/plugin/manifest.json` (used by `recall setup` copy) and root `manifest.json` (used by `omarchy plugin add` / marketplace) must stay in sync (`cargo test --test plugin_catalog` enforces this and `en.json` catalog coverage). `bin/check-plugin` rejects symlinks anywhere in a git clone. A git-managed `~/.config/omarchy/plugins/ferdousbhai.recall` is never overwritten by `recall setup`.
 
 ## Verification
 
@@ -47,7 +47,7 @@ Tests needing external tools skip locally and fail when `CI` is set. `tests/refe
 
 ```sh
 systemctl --user disable --now recall-for-omarchy.service
-omarchy plugin disable ferdous.recall && omarchy plugin remove ferdous.recall
+omarchy plugin disable ferdousbhai.recall && omarchy plugin remove ferdousbhai.recall
 sudo pacman -Rns recall-for-omarchy
 ```
 
