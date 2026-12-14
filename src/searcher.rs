@@ -304,11 +304,16 @@ impl Searcher {
         let terms = terms_from_words(&query_words);
         let identifier = if is_code { code::identifier(text) } else { None };
         let mut words: Vec<WordMatch> = Vec::new();
-        let mut coverage: HashMap<i64, f64> = HashMap::new(); // share of the query's words found anywhere in the file
+        let mut coverage: HashMap<i64, f64> = HashMap::new(); // best single-segment (+ filename) share of query words
+        let mut file_to_word_slot: HashMap<i64, usize> = HashMap::new();
+        let mut name_mask: Vec<u64> = Vec::new();
+        let mut seg_mask: HashMap<i64, (u16, u64)> = HashMap::new();
         let patterns = match &identifier {
             Some(identifier) => vec![code::phrase(identifier)],
             None => patterns(&terms, prefix_last),
         };
+        let multi_pattern = patterns.len() >= 2;
+        let pattern_denom = patterns.len().min(64) as f64;
         let fts_expr = if patterns.is_empty() { String::new() } else { patterns.join(" OR ") };
         if !patterns.is_empty() {
             let mut seen = HashSet::with_capacity(128);
@@ -335,26 +340,27 @@ impl Searcher {
             drop(cursor);
             drop(statement);
             if !words.is_empty() {
-                if patterns.len() == 1 {
+                if !multi_pattern {
                     coverage.reserve(words.len());
                     for word in &words {
                         coverage.insert(word.file, 1.0);
                     }
                 } else {
-                    // Resolve segment -> word index for the <= 100 matched files once via the covering `segments_file`
-                    // index, then scan each pattern's FTS rowids without touching the vector-heavy `segments` table.
-                    let mut file_to_slot: HashMap<i64, u16> = HashMap::with_capacity(words.len());
-                    let mut seg_sql = String::with_capacity(48 + words.len() * 8);
-                    seg_sql.push_str("SELECT id, file FROM segments WHERE file IN (");
+                    // Measure word coverage per segment (plus the file's own filename/folder `name` segment) via the
+                    // covering `segments_meta` index so a 250-page book with one query word on page 3 and another on
+                    // page 211 does not claim full coverage.
+                    file_to_word_slot.reserve(words.len());
+                    let mut seg_sql = String::with_capacity(56 + words.len() * 8);
+                    seg_sql.push_str("SELECT id, file, kind FROM segments WHERE file IN (");
                     for (i, word) in words.iter().enumerate() {
-                        file_to_slot.insert(word.file, i as u16);
+                        file_to_word_slot.insert(word.file, i);
                         if i > 0 {
                             seg_sql.push(',');
                         }
                         let _ = write!(seg_sql, "{}", word.file);
                     }
                     seg_sql.push(')');
-                    let mut seg_to_slot: HashMap<i64, u16> = HashMap::with_capacity(words.len() * 8);
+                    let mut seg_to_slot: HashMap<i64, (u16, bool)> = HashMap::with_capacity(words.len() * 8);
                     let mut min_seg = i64::MAX;
                     let mut max_seg = i64::MIN;
                     {
@@ -363,43 +369,53 @@ impl Searcher {
                         while let Some(row) = seg_rows.next()? {
                             let seg_id: i64 = row.get(0)?;
                             let file_id: i64 = row.get(1)?;
-                            if let Some(&slot) = file_to_slot.get(&file_id) {
-                                seg_to_slot.insert(seg_id, slot);
+                            let is_name = row.get_ref(2)?.as_str_or_null()? == Some("name");
+                            if let Some(&slot) = file_to_word_slot.get(&file_id) {
+                                seg_to_slot.insert(seg_id, (slot as u16, is_name));
                                 min_seg = min_seg.min(seg_id);
                                 max_seg = max_seg.max(seg_id);
                             }
                         }
                     }
+                    name_mask.resize(words.len(), 0);
                     let mut fts_stmt = self.store.db.prepare_cached("SELECT rowid FROM fts WHERE fts MATCH ?")?;
-                    let mut hit_counts = vec![0u16; words.len()];
-                    let mut seen_slot = vec![0u16; words.len()];
-                    for (gen_idx, pattern) in patterns.iter().enumerate() {
-                        let stamp = (gen_idx + 1) as u16;
-                        let mut matched = 0usize;
+                    for (pat_idx, pattern) in patterns.iter().take(64).enumerate() {
+                        let bit = 1u64 << pat_idx;
                         let mut rows = fts_stmt.query([pattern])?;
                         while let Some(row) = rows.next()? {
                             let seg_id: i64 = row.get(0)?;
                             if seg_id < min_seg || seg_id > max_seg {
                                 continue;
                             }
-                            if let Some(&slot) = seg_to_slot.get(&seg_id) {
-                                let s = slot as usize;
-                                if seen_slot[s] != stamp {
-                                    seen_slot[s] = stamp;
-                                    hit_counts[s] += 1;
-                                    matched += 1;
-                                    if matched == words.len() {
-                                        break;
-                                    }
+                            if let Some(&(slot, is_name)) = seg_to_slot.get(&seg_id) {
+                                if is_name {
+                                    name_mask[slot as usize] |= bit;
+                                } else {
+                                    seg_mask.entry(seg_id).or_insert((slot, 0)).1 |= bit;
                                 }
                             }
                         }
                     }
-                    let denom = patterns.len() as f64;
+                    let mut best_key: Vec<(u32, bool, std::cmp::Reverse<i64>)> = words
+                        .iter()
+                        .enumerate()
+                        .map(|(s, w)| (name_mask[s].count_ones(), true, std::cmp::Reverse(w.segment)))
+                        .collect();
+                    let mut best_seg: Vec<i64> = words.iter().map(|w| w.segment).collect();
+                    for (&seg_id, &(slot, mask)) in &seg_mask {
+                        let s = slot as usize;
+                        let hits = (mask | name_mask[s]).count_ones();
+                        let key = (hits, seg_id == words[s].segment, std::cmp::Reverse(seg_id));
+                        if key > best_key[s] {
+                            best_key[s] = key;
+                            best_seg[s] = seg_id;
+                        }
+                    }
                     coverage.reserve(words.len());
-                    for (word, &hits) in words.iter().zip(&hit_counts) {
-                        if hits > 0 {
-                            coverage.insert(word.file, f64::from(hits) / denom);
+                    for (slot, word) in words.iter_mut().enumerate() {
+                        word.segment = best_seg[slot];
+                        if best_key[slot].0 > 0 {
+                            coverage.insert(word.file, f64::from(best_key[slot].0) / pattern_denom);
                         }
                     }
                 }
@@ -410,19 +426,25 @@ impl Searcher {
         // Only files reaching `z_gate` or matched by keywords can enter `candidates`, so rows below a conservative
         // per-modality threshold for non-keyword files are skipped with one float compare and zero hashing.
         let mut best: HashMap<i64, Best> = HashMap::new();
+        let mut best_kw_meaning: HashMap<i64, Best> = HashMap::new();
         if let (Some(query), Some(matrix)) = (query_vector, &self.matrix) {
             if query.len() == DIMENSION && !self.row_file_idx.is_empty() {
                 matrix.score_into(query, &mut self.scores_buf);
                 let scores = &self.scores_buf;
-                let (offsets, deviation) = meaning_scale_meta(scores, &self.row_meta);
-                self.last_text_scale = Some((offsets[Modality::Text as usize], deviation));
-                let inv_deviation = 1.0 / deviation;
+                let (offsets, deviations) = meaning_scale_meta(scores, &self.row_meta);
+                self.last_text_scale = Some((offsets[Modality::Text as usize], deviations[Modality::Text as usize]));
+                let inv_deviations = [
+                    1.0 / deviations[0],
+                    1.0 / deviations[1],
+                    1.0 / deviations[2],
+                    1.0 / deviations[3],
+                ];
                 let gate_f32 = if z_gate.is_finite() {
                     [
-                        (offsets[0] + z_gate * deviation - 1e-4) as f32,
-                        (offsets[1] + z_gate * deviation - 1e-4) as f32,
-                        (offsets[2] + z_gate * deviation - 1e-4) as f32,
-                        (offsets[3] + z_gate * deviation - 1e-4) as f32,
+                        (offsets[0] + z_gate * deviations[0] - 1e-4) as f32,
+                        (offsets[1] + z_gate * deviations[1] - 1e-4) as f32,
+                        (offsets[2] + z_gate * deviations[2] - 1e-4) as f32,
+                        (offsets[3] + z_gate * deviations[3] - 1e-4) as f32,
                     ]
                 } else {
                     [f32::NEG_INFINITY; 4]
@@ -442,13 +464,14 @@ impl Searcher {
                 for (row, &score) in scores.iter().enumerate() {
                     let m = (self.row_meta[row] & MODALITY_MASK) as usize;
                     let fidx = self.row_file_idx[row] as usize;
-                    if score < gate_f32[m] && (!has_words || (word_bits[fidx >> 6] & (1u64 << (fidx & 63))) == 0) {
+                    let is_word_file = has_words && (word_bits[fidx >> 6] & (1u64 << (fidx & 63))) != 0;
+                    if score < gate_f32[m] && !is_word_file {
                         continue;
                     }
                     if allowed_mask != u8::MAX && !kind_allowed(file_kinds[fidx]) {
                         continue;
                     }
-                    let z = (f64::from(score) - offsets[m]) * inv_deviation;
+                    let z = (f64::from(score) - offsets[m]) * inv_deviations[m];
                     let file = file_ids[fidx];
                     best.entry(file)
                         .and_modify(|entry| {
@@ -457,13 +480,20 @@ impl Searcher {
                             }
                         })
                         .or_insert(Best { z, cosine: f64::from(score), row });
+                    if multi_pattern && is_word_file {
+                        if let Some(&slot) = file_to_word_slot.get(&file) {
+                            if self.row_segment[row] == words[slot].segment {
+                                best_kw_meaning.insert(file, Best { z, cosine: f64::from(score), row });
+                            }
+                        }
+                    }
                 }
             }
         }
 
         // A file qualifies by standing out in meaning, or by containing at least half of the query's words.
-        // Score: meaning z + a bonus that grows with word coverage, + 1 for the kind the query asks for.
-        // One common word can't beat a strong meaning match; all the words of an exact lookup usually do.
+        // Score: meaning z + a bonus that grows with segment-local word coverage (+ filename), + 2 for the kind the
+        // query asks for. One common word can't beat a strong meaning match; all the words of an exact lookup do.
         let lookup = is_lookup(&terms) || identifier.is_some();
         let (meaning_weight, words_weight) = if lookup { (0.5, word_weight * 2.0) } else { (1.0, word_weight) };
         let hinted = kind_hints_from_words(&query_words);
@@ -474,16 +504,44 @@ impl Searcher {
                 candidates.insert(*file);
             }
         }
+        let mut prefer_word_seg: HashSet<i64> = HashSet::new();
         let mut scored: Vec<(i64, f64)> = candidates
             .into_iter()
             .map(|file| {
-                let z = best.get(&file).map_or(0.0, |best| best.z).max(0.0);
-                let mut score =
-                    meaning_weight * z + words_weight * coverage.get(&file).copied().unwrap_or(0.0).powf(1.5);
-                if !hinted.is_empty()
-                    && self.file_idx.get(&file).is_some_and(|&idx| hinted.contains(&self.file_kinds[idx as usize]))
-                {
-                    score += 1.0;
+                let kind = self.file_idx.get(&file).map(|&idx| self.file_kinds[idx as usize]);
+                let single_picture = matches!(kind, Some(FileKind::Image | FileKind::Screenshot));
+                let file_cov = coverage.get(&file).copied().unwrap_or(0.0);
+                let sem = best.get(&file).copied();
+                let mut score = if multi_pattern && !single_picture {
+                    let local_cov = sem
+                        .and_then(|s| {
+                            let slot = *file_to_word_slot.get(&file)?;
+                            let seg_id = self.row_segment[s.row];
+                            let smask = seg_mask.get(&seg_id).map_or(0, |&(_, m)| m);
+                            let hits = (smask | name_mask[slot]).count_ones();
+                            Some(f64::from(hits) / pattern_denom)
+                        })
+                        .unwrap_or(0.0);
+                    let meaning_score = sem.map_or(0.0, |s| meaning_weight * s.z.max(0.0))
+                        + words_weight * local_cov.powf(1.5);
+                    if file_cov >= 0.5 {
+                        let kw_z = best_kw_meaning.get(&file).map_or(0.0, |s| s.z).max(0.0);
+                        let kw_score = meaning_weight * kw_z + words_weight * file_cov.powf(1.5);
+                        if kw_score > meaning_score {
+                            prefer_word_seg.insert(file);
+                            kw_score
+                        } else {
+                            meaning_score
+                        }
+                    } else {
+                        meaning_score
+                    }
+                } else {
+                    let z = sem.map_or(0.0, |s| s.z).max(0.0);
+                    meaning_weight * z + words_weight * file_cov.powf(1.5)
+                };
+                if !hinted.is_empty() && kind.is_some_and(|k| hinted.contains(&k)) {
+                    score += 2.0;
                 }
                 (file, score)
             })
@@ -502,10 +560,16 @@ impl Searcher {
         let mut hits = Vec::with_capacity(scored.len().min(limit));
         for (file, score) in scored.into_iter().take(limit) {
             let rank = hits.len();
-            let semantic = best.get(&file).copied();
+            let semantic = if prefer_word_seg.contains(&file) {
+                best_kw_meaning.get(&file).copied().or_else(|| best.get(&file).copied())
+            } else {
+                best.get(&file).copied()
+            };
             let keyword = word_rank.get(&file);
-            // Point at the best meaning segment if it stands out; else at the segment the words matched.
-            let use_meaning = semantic.is_some_and(|semantic| semantic.z >= z_gate || keyword.is_none());
+            // Point at the best meaning segment if it stands out (unless the keyword segment outscored it); else
+            // at the segment the words matched.
+            let use_meaning = !prefer_word_seg.contains(&file)
+                && semantic.is_some_and(|semantic| semantic.z >= z_gate || keyword.is_none());
             let segment = if use_meaning {
                 semantic.map(|semantic| self.row_segment[semantic.row])
             } else {
@@ -709,7 +773,10 @@ pub fn strong_count(hits: &[SearchHit], ratio: f64) -> usize {
 ///
 /// The scale (the averages and the deviation) comes from the vectors in `sets_scale` (all by default): `search` leaves
 /// out the later pages of long files, which are scored on it but don't move it.
-fn scale_from_moments(sum: [f64; 4], sum_sq: [f64; 4], count: [usize; 4]) -> ([f64; 4], [f64; 4], f64) {
+/// Per-modality `(means, offsets, deviations)` from first and second moments. Modalities with >= 20 vectors use
+/// their own standard deviation (clamped at 0.02 so bunched-up modalities never inflate, while tighter cross-modal
+/// distributions like images/audio are not compressed by text's wider spread); smaller groups share the pooled spread.
+fn scale_from_moments(sum: [f64; 4], sum_sq: [f64; 4], count: [usize; 4]) -> ([f64; 4], [f64; 4], [f64; 4]) {
     let total: usize = count.iter().sum();
     let denom = total.max(1) as f64;
     let all = sum.iter().sum::<f64>() / denom;
@@ -722,19 +789,28 @@ fn scale_from_moments(sum: [f64; 4], sum_sq: [f64; 4], count: [usize; 4]) -> ([f
     let centered_sum: f64 = (0..4).map(|idx| sum[idx] - count[idx] as f64 * means[idx]).sum();
     let mean = centered_sum / denom;
     let offsets = [means[0] + mean, means[1] + mean, means[2] + mean, means[3] + mean];
-    let squares: f64 = (0..4)
+    let pooled_squares: f64 = (0..4)
         .map(|idx| {
             let n = count[idx] as f64;
             let o = offsets[idx];
             sum_sq[idx] - 2.0 * o * sum[idx] + n * o * o
         })
         .sum();
-    let deviation = (squares.max(0.0) / denom).sqrt().max(0.02);
-    (means, offsets, deviation)
+    let pooled_dev = (pooled_squares.max(0.0) / denom).sqrt().max(0.02);
+    let mut deviations = [pooled_dev; 4];
+    for idx in 0..4 {
+        if count[idx] >= 20 {
+            let n = count[idx] as f64;
+            let o = offsets[idx];
+            let sq = sum_sq[idx] - 2.0 * o * sum[idx] + n * o * o;
+            deviations[idx] = (sq.max(0.0) / n).sqrt().max(0.02);
+        }
+    }
+    (means, offsets, deviations)
 }
 
-/// Computes per-modality offsets and shared standard deviation in a single pass over packed `row_meta`.
-fn meaning_scale_meta(scores: &[f32], meta: &[u8]) -> ([f64; 4], f64) {
+/// Computes per-modality offsets and deviations in a single pass over packed `row_meta`.
+fn meaning_scale_meta(scores: &[f32], meta: &[u8]) -> ([f64; 4], [f64; 4]) {
     let mut sum = [0.0f64; 4];
     let mut sum_sq = [0.0f64; 4];
     let mut count = [0usize; 4];
@@ -747,12 +823,12 @@ fn meaning_scale_meta(scores: &[f32], meta: &[u8]) -> ([f64; 4], f64) {
             count[idx] += 1;
         }
     }
-    let (_, offsets, deviation) = scale_from_moments(sum, sum_sq, count);
-    (offsets, deviation)
+    let (_, offsets, deviations) = scale_from_moments(sum, sum_sq, count);
+    (offsets, deviations)
 }
 
-/// Computes per-modality means, offsets (`means[m] + mean`) and shared standard deviation over `sets_scale` in one pass.
-fn meaning_stats(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> ([f64; 4], [f64; 4], f64) {
+/// Computes per-modality means, offsets (`means[m] + mean`) and deviations over `sets_scale` in one pass.
+fn meaning_stats(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> ([f64; 4], [f64; 4], [f64; 4]) {
     let mut sum = [0.0f64; 4];
     let mut sum_sq = [0.0f64; 4];
     let mut count = [0usize; 4];
@@ -779,12 +855,20 @@ fn meaning_stats(scores: &[f32], modality: &[Modality], sets_scale: Option<&[boo
 }
 
 pub fn meaning(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> Vec<f64> {
-    let (_, offsets, deviation) = meaning_stats(scores, modality, sets_scale);
-    let inv_deviation = 1.0 / deviation;
+    let (_, offsets, deviations) = meaning_stats(scores, modality, sets_scale);
+    let inv_deviations = [
+        1.0 / deviations[0],
+        1.0 / deviations[1],
+        1.0 / deviations[2],
+        1.0 / deviations[3],
+    ];
     scores
         .iter()
         .zip(modality)
-        .map(|(&score, &m)| (f64::from(score) - offsets[m as usize]) * inv_deviation)
+        .map(|(&score, &m)| {
+            let idx = m as usize;
+            (f64::from(score) - offsets[idx]) * inv_deviations[idx]
+        })
         .collect()
 }
 
@@ -1213,17 +1297,105 @@ mod tests {
         let (offsets_meta, dev_meta) = meaning_scale_meta(&scores, &packed);
         assert_eq!(offsets, offsets_meta);
         assert_eq!(dev, dev_meta);
-        // Cross-check variance against explicit two-pass sum of squares.
-        let mut sq = 0.0f64;
-        let mut n = 0usize;
+        // Cross-check per-modality variance against explicit two-pass sum of squares.
+        let mut sq = [0.0f64; 4];
+        let mut n = [0usize; 4];
         for ((&s, &m), &in_scale) in scores.iter().zip(&modalities).zip(&sets) {
             if in_scale {
-                let d = f64::from(s) - offsets[m as usize];
-                sq += d * d;
-                n += 1;
+                let idx = m as usize;
+                let d = f64::from(s) - offsets[idx];
+                sq[idx] += d * d;
+                n[idx] += 1;
             }
         }
-        let expected_dev = (sq / n as f64).sqrt().max(0.02);
-        assert!((dev - expected_dev).abs() < 1e-12, "dev={dev} expected={expected_dev}");
+        for idx in [Modality::Text as usize, Modality::Image as usize, Modality::Audio as usize] {
+            let expected_dev = (sq[idx] / n[idx] as f64).sqrt().max(0.02);
+            assert!((dev[idx] - expected_dev).abs() < 1e-12, "idx={idx} dev={} expected={expected_dev}", dev[idx]);
+        }
+    }
+
+    #[test]
+    fn cross_modal_spread_and_segment_local_coverage_let_photos_rank_fairly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let mut query = vec![0f32; DIMENSION];
+        query[0] = 1.0;
+
+        // Build 30 background text segments (wider spread ~0.04) and 30 background image segments (tighter spread ~0.025).
+        let unit = |c: f32| {
+            let mut v = vec![0f32; DIMENSION];
+            v[0] = c;
+            v[1] = (1.0 - c * c).max(0.0).sqrt();
+            v
+        };
+        for i in 0..30i64 {
+            let tid = store
+                .insert(&crate::crawler::Candidate {
+                    path: format!("/d/bg_text_{i}.txt"),
+                    kind: FileKind::Doc,
+                    size: 10,
+                    mtime: 1.0,
+                    inode: (i + 1) as u64,
+                    device: 1,
+                })
+                .unwrap();
+            let tc = 0.55 + ((i % 3) as f32 - 1.0) * 0.05; // std ~ 0.041
+            store
+                .add_segment(tid, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("routine background"), Some(&unit(tc)))
+                .unwrap();
+
+            let iid = store
+                .insert(&crate::crawler::Candidate {
+                    path: format!("/d/bg_img_{i}.jpg"),
+                    kind: FileKind::Image,
+                    size: 10,
+                    mtime: 1.0,
+                    inode: (i + 100) as u64,
+                    device: 1,
+                })
+                .unwrap();
+            let ic = 0.58 + ((i % 3) as f32 - 1.0) * 0.03; // std ~ 0.0245
+            store
+                .add_segment(iid, SegmentKind::Image, Modality::Image, None, None, None, None, Some(&unit(ic)))
+                .unwrap();
+        }
+
+        // A long book with "two" on page 1, "kids" on page 2, and a modest semantic match on page 3 (neither word).
+        let book = store
+            .insert(&crate::crawler::Candidate {
+                path: "/d/long_book.pdf".into(),
+                kind: FileKind::Pdf,
+                size: 1000,
+                mtime: 2.0,
+                inode: 500,
+                device: 1,
+            })
+            .unwrap();
+        store.add_segment(book, SegmentKind::Page, Modality::Text, Some(1.0), None, None, Some("chapter two overview"), Some(&unit(0.55))).unwrap();
+        store.add_segment(book, SegmentKind::Page, Modality::Text, Some(2.0), None, None, Some("some kids played"), Some(&unit(0.55))).unwrap();
+        store.add_segment(book, SegmentKind::Page, Modality::Text, Some(3.0), None, None, Some("family stepchildren story"), Some(&unit(0.68))).unwrap();
+
+        // A strong photo of the user's two kids (no words in filename).
+        let photo = store
+            .insert(&crate::crawler::Candidate {
+                path: "/d/IMG_0001.jpg".into(),
+                kind: FileKind::Image,
+                size: 500,
+                mtime: 3.0,
+                inode: 501,
+                device: 1,
+            })
+            .unwrap();
+        store.add_segment(photo, SegmentKind::Image, Modality::Image, None, None, None, None, Some(&unit(0.70))).unwrap();
+
+        let mut searcher = Searcher::new(store, true).unwrap();
+        // The photo (~4.6 std above image background) beats the book whose words are split across unrelated pages.
+        let hits = searcher.search("my two kids", Some(&query), None, 5, 2.0, None, false).unwrap();
+        assert_eq!(hits[0].path, "/d/IMG_0001.jpg", "hits={hits:?}");
+
+        // Asking explicitly for "photos of my two kids" boosts the photo even further.
+        let photo_hits = searcher.search("photos of my two kids", Some(&query), None, 5, 2.0, None, false).unwrap();
+        assert_eq!(photo_hits[0].path, "/d/IMG_0001.jpg", "photo_hits={photo_hits:?}");
+        assert!(photo_hits[0].score >= hits[0].score + 1.9);
     }
 }
