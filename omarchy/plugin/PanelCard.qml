@@ -190,7 +190,7 @@ Rectangle {
     : card.hints
 
   color: theme.background
-  border.color: theme.dim(0.22)
+  border.color: theme.dim(0.10)
   border.width: Style.spacing.hairline
   // Corners follow Hyprland's window rounding, which is sharp on a stock Omarchy.
   radius: Style.cornerRadius
@@ -233,7 +233,7 @@ Rectangle {
   component Hairline: Rectangle {
     Layout.fillWidth: true
     Layout.preferredHeight: Style.spacing.hairline
-    color: theme.dim(0.1)
+    color: theme.dim(0.07)
   }
 
   // Under everything else: a click on an empty part of the card stops here instead of reaching the scrim behind
@@ -245,35 +245,31 @@ Rectangle {
     spacing: 0
     RowLayout {
       Layout.fillWidth: true
-      Layout.preferredHeight: Style.space(60)
+      Layout.preferredHeight: Style.space(48)
       Layout.leftMargin: Style.space(22)
       Layout.rightMargin: Style.space(14)
       spacing: Style.space(10)
-      RecallIcon { name: "search"; ink: theme.accent; Layout.preferredWidth: Style.space(22); Layout.preferredHeight: Style.space(22) }
-      Label { text: "Recall"; font.pixelSize: Style.font.heading; font.weight: Font.DemiBold }
-      Label { visible: card.width >= Style.space(500); text: card.showSettings ? strings.t("header.settings") : strings.t("header.search"); color: theme.dim(0.45); Layout.fillWidth: true; elide: Text.ElideRight }
+      RecallIcon { name: "search"; ink: theme.accent; Layout.preferredWidth: Style.space(18); Layout.preferredHeight: Style.space(18) }
+      Label { text: "Recall"; font.pixelSize: Style.font.title; font.weight: Font.DemiBold }
+      Label { visible: card.width >= Style.space(500); text: card.showSettings ? strings.t("header.settings") : strings.t("header.search"); color: theme.dim(0.42); Layout.fillWidth: true; elide: Text.ElideRight }
       Item { Layout.fillWidth: true; visible: card.width < Style.space(500) }
       RecallButton { objectName: "recallPause"; iconName: card.backend.paused ? "play" : "pause"; compact: true; hint: (card.backend.paused ? strings.t("action.resume") : strings.t("action.pause")).arg("Ctrl+P"); onClicked: card.togglePause() }
       RecallButton { objectName: "recallSettingsToggle"; iconName: card.showSettings ? "search" : "settings"; compact: true; hint: (card.showSettings ? strings.t("action.backToSearch") : strings.t("action.settings")).arg("Ctrl+,"); onClicked: card.toggleSettings() }
-      Rectangle { Layout.preferredWidth: Style.spacing.hairline; Layout.preferredHeight: Style.space(18); color: theme.dim(0.12) }
+      Rectangle { Layout.preferredWidth: Style.spacing.hairline; Layout.preferredHeight: Style.space(16); color: theme.dim(0.09) }
       RecallButton { iconName: "close"; compact: true; hint: strings.t("action.close").arg("Esc"); onClicked: card.requestClose() }
     }
     Hairline {}
     Rectangle {
       visible: !card.showSettings
       Layout.fillWidth: true
-      Layout.preferredHeight: Style.space(54)
-      Layout.margins: Style.space(18)
-      radius: Style.cornerRadius
-      color: theme.dim(0.025)
-      border.width: Style.spacing.hairline
-      border.color: query.activeFocus ? theme.tint(0.7) : theme.dim(0.2)
+      Layout.preferredHeight: Style.space(58)
+      color: "transparent"
       RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: Style.space(16)
-        anchors.rightMargin: Style.space(12)
+        anchors.leftMargin: Style.space(22)
+        anchors.rightMargin: Style.space(16)
         spacing: Style.space(12)
-        RecallIcon { name: "search"; ink: query.activeFocus ? theme.accent : theme.dim(0.5) }
+        RecallIcon { name: "search"; ink: query.activeFocus ? theme.accent : theme.dim(0.45) }
         TextField {
           id: query
           objectName: "recallQuery"
@@ -281,7 +277,7 @@ Rectangle {
           Layout.fillHeight: true
           padding: 0
           color: theme.text
-          placeholderTextColor: theme.dim(0.4)
+          placeholderTextColor: theme.dim(0.38)
           selectionColor: theme.selection
           selectedTextColor: theme.text
           background: Item {}
@@ -306,6 +302,14 @@ Rectangle {
         }
         RecallButton { visible: query.text.length > 0; iconName: "close"; compact: true; hint: strings.t("action.clear"); onClicked: { query.clear(); query.forceActiveFocus() } }
       }
+      // Subtle hairline rule under the flush search field, carrying the indeterminate busy indicator.
+      Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: Style.spacing.hairline
+        color: theme.dim(0.07)
+      }
       // An indeterminate bar while a search runs. It travels at a constant speed, like a spinner, and stands
       // still as a full-width line when animations are turned off (a zero-length loop would otherwise spin).
       Rectangle {
@@ -313,7 +317,7 @@ Rectangle {
         readonly property real travel: Math.max(0, parent.width - width)
         visible: card.backend.searching
         anchors.bottom: parent.bottom
-        height: Math.max(1, Style.space(2))
+        height: Math.max(1, Style.space(1))
         width: Style.reduceMotion ? parent.width : parent.width * 0.25
         color: theme.accent
         SequentialAnimation on x {
@@ -327,9 +331,10 @@ Rectangle {
     RowLayout {
       visible: !card.showSettings
       Layout.fillWidth: true
-      Layout.leftMargin: Style.space(24)
-      Layout.rightMargin: Style.space(24)
-      Layout.bottomMargin: Style.space(10)
+      Layout.leftMargin: Style.space(22)
+      Layout.rightMargin: Style.space(22)
+      Layout.topMargin: Style.space(12)
+      Layout.bottomMargin: Style.space(8)
       spacing: Style.space(12)
       Label {
         objectName: "recallCount"
@@ -377,23 +382,23 @@ Rectangle {
         readonly property bool current: index === card.selected
         readonly property bool isLastbook: result.modelData.source === "lastbook"
         width: list.width
-        height: Style.space(82)
+        height: Style.space(70)
         radius: Style.cornerRadius
-        color: current ? theme.selection : pointer.containsMouse ? theme.dim(0.04) : "transparent"
+        color: current ? theme.dim(0.065) : pointer.containsMouse ? theme.dim(0.035) : "transparent"
         Behavior on color { ColorAnimation { duration: Style.duration(90) } }
-        Rectangle { visible: result.current; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.max(1, Style.space(2)); height: Style.space(30); color: theme.accent }
+        Rectangle { visible: result.current; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; width: Math.max(1, Style.space(2)); height: Style.space(24); color: theme.accent }
         RowLayout {
           anchors.fill: parent
           anchors.leftMargin: Style.space(14)
           anchors.rightMargin: Style.space(14)
           spacing: Style.space(14)
           Rectangle {
-            Layout.preferredWidth: Style.space(48)
-            Layout.preferredHeight: Style.space(48)
+            Layout.preferredWidth: Style.space(40)
+            Layout.preferredHeight: Style.space(40)
             radius: Style.cornerRadius
-            color: theme.dim(0.04)
-            border.color: theme.dim(0.06)
-            RecallIcon { anchors.centerIn: parent; width: Style.space(23); height: Style.space(23); name: result.isLastbook ? "lastbook" : result.modelData.kind; ink: result.current ? theme.accent : theme.dim(0.55); visible: thumbnail.status !== Image.Ready }
+            color: theme.dim(0.035)
+            border.color: theme.dim(0.055)
+            RecallIcon { anchors.centerIn: parent; width: Style.space(20); height: Style.space(20); name: result.isLastbook ? "lastbook" : result.modelData.kind; ink: result.current ? theme.accent : theme.dim(0.5); visible: thumbnail.status !== Image.Ready }
             Image {
               id: thumbnail
               anchors.fill: parent
@@ -408,16 +413,16 @@ Rectangle {
           }
           ColumnLayout {
             Layout.fillWidth: true
-            spacing: Style.space(5)
+            spacing: Style.space(3)
             RowLayout {
               Layout.fillWidth: true
               spacing: Style.space(10)
               Label { text: result.modelData.name; font.weight: Font.Medium; font.pixelSize: Style.font.title; Layout.fillWidth: true; elide: Text.ElideRight }
-              Label { text: card.locationLabel(result.modelData); color: theme.dim(0.5); font.pixelSize: Style.font.bodySmall; Layout.maximumWidth: Style.space(160); elide: Text.ElideRight }
+              Label { text: card.locationLabel(result.modelData); color: theme.dim(0.42); font.pixelSize: Style.font.bodySmall; Layout.maximumWidth: Style.space(160); elide: Text.ElideRight }
             }
-            Label { text: result.modelData.excerpt || card.kindLabel(String(result.modelData.kind || "")); color: theme.dim(0.7); Layout.fillWidth: true; elide: Text.ElideRight }
+            Label { text: result.modelData.excerpt || card.kindLabel(String(result.modelData.kind || "")); color: theme.dim(0.62); Layout.fillWidth: true; elide: Text.ElideRight }
             // Paths read left to right in every language, and the middle is the part that can be spared.
-            Label { text: result.modelData.folder; color: theme.dim(0.4); font.pixelSize: Style.font.bodySmall; Layout.fillWidth: true; elide: result.isLastbook ? Text.ElideRight : Text.ElideMiddle }
+            Label { text: result.modelData.folder; color: theme.dim(0.34); font.pixelSize: Style.font.bodySmall; Layout.fillWidth: true; elide: result.isLastbook ? Text.ElideRight : Text.ElideMiddle }
           }
           Item {
             Layout.preferredWidth: Style.space(17)
@@ -509,8 +514,15 @@ Rectangle {
             id: chip
             required property var modelData
             spacing: Style.space(6)
-            Label { text: chip.modelData.keys; color: theme.dim(0.6); font.pixelSize: Style.font.bodySmall }
-            Label { text: chip.modelData.pause ? (card.backend.paused ? strings.t("hint.resume") : strings.t("hint.pause")) : chip.modelData.label; color: theme.dim(0.45); font.pixelSize: Style.font.bodySmall }
+            Rectangle {
+              anchors.verticalCenter: parent.verticalCenter
+              width: keyCapLabel.implicitWidth + Style.space(10)
+              height: keyCapLabel.implicitHeight + Style.space(4)
+              radius: Style.cornerRadius
+              color: theme.dim(0.06)
+              Label { id: keyCapLabel; anchors.centerIn: parent; text: chip.modelData.keys; color: theme.dim(0.62); font.pixelSize: Style.font.bodySmall }
+            }
+            Label { anchors.verticalCenter: parent.verticalCenter; text: chip.modelData.pause ? (card.backend.paused ? strings.t("hint.resume") : strings.t("hint.pause")) : chip.modelData.label; color: theme.dim(0.40); font.pixelSize: Style.font.bodySmall }
           }
         }
       }
@@ -571,7 +583,7 @@ Rectangle {
       radius: Style.cornerRadius
       color: theme.background
       border.width: Style.spacing.hairline
-      border.color: theme.accent
+      border.color: theme.dim(0.14)
       // A click on the question itself is not a click beside it.
       MouseArea { anchors.fill: parent }
       ColumnLayout {
