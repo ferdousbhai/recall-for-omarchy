@@ -1,8 +1,8 @@
-Recall for Omarchy v0.8.7 retries files that could not be read once the tools that read them change, and selects more folders on a first setup.
+Recall for Omarchy v0.8.8 reads single-frame videos and installs the readers for old Word files and HEIC photos.
 
-- Failed files get another try: a file that failed to index (a clip ffmpeg could not decode, an old `.doc` with no catdoc or antiword installed) used to stay failed until the file itself changed. Now a new Recall version, an updated ffmpeg, poppler, vips or Tesseract, or a newly installed catdoc or antiword queues the failed files again at the next sync. The first sync after this upgrade retries every file that has failed so far.
-- More folders by default: a first setup selects `~/Downloads` and `~/Videos` as well as `~/Documents` and `~/Pictures`, when they exist. Saved settings are not changed.
-- Install command (a comment in `install.sh` changed, so it is pinned to this release):
+- Single-frame videos: a video whose picture is one frame, alone or under a longer soundtrack, failed as unreadable because frames were sampled from past that frame. Such a video is now read from its beginning. Files that failed this way are retried after the upgrade.
+- Readers installed with the package: `catdoc` (old `.doc` files) and `libheif` (HEIC photos through vips) are now dependencies, so those files are read without installing anything by hand.
+- Install command (`install.sh` is unchanged, so it stays pinned to `v0.8.7`):
 
   ```
   sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
