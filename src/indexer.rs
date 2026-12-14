@@ -212,51 +212,69 @@ impl Indexer {
         for file in &crawl.candidates {
             seen.insert(file.path.as_str());
         }
-        let mut moved_from: HashSet<String> = HashSet::new();
+        let mut moved_from: HashSet<&str> = HashSet::new();
+        let mut to_requeue: Vec<(i64, &crate::crawler::Candidate)> = Vec::new();
+        let mut to_move: Vec<(i64, &str)> = Vec::new();
+        let mut to_insert: Vec<&crate::crawler::Candidate> = Vec::new();
         let mut summary = SyncSummary::default();
-        let store = &self.store;
-        store.transaction(|| {
-            for file in &crawl.candidates {
-                if let Some(row) = by_path.get(file.path.as_str()) {
-                    if row.size != file.size || (row.mtime - file.mtime).abs() > 0.001 || row.kind != file.kind {
-                        store.requeue_as(row.id, file)?;
-                        summary.changed += 1;
-                        summary.queued.push(row.id);
-                    } else {
-                        summary.unchanged += 1;
-                    }
-                } else if let Some(row) = by_inode.get(&(file.device, file.inode)).filter(|row| {
-                    !seen.contains(row.path.as_str())
-                        && !moved_from.contains(&row.path)
-                        && row.size == file.size
-                        && (row.mtime - file.mtime).abs() < 0.001
-                }) {
-                    store.move_to(row.id, &file.path)?;
-                    moved_from.insert(row.path.clone());
-                    summary.moved += 1;
+        for file in &crawl.candidates {
+            if let Some(row) = by_path.get(file.path.as_str()) {
+                if row.size != file.size || (row.mtime - file.mtime).abs() > 0.001 || row.kind != file.kind {
+                    to_requeue.push((row.id, file));
+                    summary.changed += 1;
                 } else {
+                    summary.unchanged += 1;
+                }
+            } else if let Some(row) = by_inode.get(&(file.device, file.inode)).filter(|row| {
+                !seen.contains(row.path.as_str())
+                    && !moved_from.contains(row.path.as_str())
+                    && row.size == file.size
+                    && (row.mtime - file.mtime).abs() < 0.001
+            }) {
+                to_move.push((row.id, file.path.as_str()));
+                moved_from.insert(row.path.as_str());
+                summary.moved += 1;
+            } else {
+                to_insert.push(file);
+                summary.added += 1;
+            }
+        }
+        // A root that went away while it was being walked (a drive ejected mid-crawl) looked emptier than it is:
+        // keep its rows rather than take that for "deleted".
+        let vanished: Vec<String> = root_paths
+            .iter()
+            .filter(|root| !Path::new(root).exists())
+            .map(|root| if root.ends_with('/') { root.clone() } else { format!("{root}/") })
+            .collect();
+        let mut to_delete: Vec<i64> = Vec::new();
+        for row in &existing {
+            if !seen.contains(row.path.as_str())
+                && !moved_from.contains(row.path.as_str())
+                && !vanished.iter().any(|root| row.path.starts_with(root))
+            {
+                to_delete.push(row.id);
+                summary.removed += 1;
+            }
+        }
+        if !to_requeue.is_empty() || !to_move.is_empty() || !to_insert.is_empty() || !to_delete.is_empty() {
+            let store = &self.store;
+            store.transaction(|| {
+                for (id, file) in &to_requeue {
+                    store.requeue_as(*id, file)?;
+                    summary.queued.push(*id);
+                }
+                for (id, path) in &to_move {
+                    store.move_to(*id, path)?;
+                }
+                for file in &to_insert {
                     summary.queued.push(store.insert(file)?);
-                    summary.added += 1;
                 }
-            }
-            // A root that went away while it was being walked (a drive ejected mid-crawl) looked emptier than it is:
-            // keep its rows rather than take that for "deleted".
-            let vanished: Vec<String> = root_paths
-                .iter()
-                .filter(|root| !Path::new(root).exists())
-                .map(|root| if root.ends_with('/') { root.clone() } else { format!("{root}/") })
-                .collect();
-            for row in &existing {
-                if !seen.contains(row.path.as_str())
-                    && !moved_from.contains(&row.path)
-                    && !vanished.iter().any(|root| row.path.starts_with(root))
-                {
-                    store.delete(row.id)?;
-                    summary.removed += 1;
+                for id in &to_delete {
+                    store.delete(*id)?;
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
         summary.crawl = crawl;
         Ok(summary)
     }
@@ -868,15 +886,44 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
         Ok(match batch[0].kind {
             FileKind::Image | FileKind::Screenshot => {
                 let screenshot = batch[0].kind == FileKind::Screenshot;
-                let mut ready = Vec::new();
-                for (slot, file) in batch.iter().enumerate() {
+                let max_pixel = if screenshot { 1536 } else { 1024 };
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(4)
+                    .min(batch.len());
+                type PreparedImage = std::result::Result<(image::Prepared, String), ExtractError>;
+                let prepare_one = |file: &FileRecord| -> PreparedImage {
                     let path = Path::new(&file.path);
-                    let max_pixel = if screenshot { 1536 } else { 1024 };
-                    match image::prepare(path, max_pixel, options.min_image_side, folder, screenshot) {
-                        Ok(image) => {
-                            let ocr = if screenshot { ocr::text(path) } else { String::new() };
-                            ready.push(ReadyImage { slot, image, ocr });
+                    let image = image::prepare(path, max_pixel, options.min_image_side, folder, screenshot)?;
+                    let ocr = if screenshot { ocr::text(path) } else { String::new() };
+                    Ok((image, ocr))
+                };
+                let results: Vec<PreparedImage> = if workers <= 1 {
+                    batch.iter().map(prepare_one).collect()
+                } else {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let slots: Vec<std::sync::Mutex<Option<PreparedImage>>> =
+                        (0..batch.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                    std::thread::scope(|scope| {
+                        let run = || loop {
+                            let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if slot >= batch.len() {
+                                break;
+                            }
+                            *slots[slot].lock().unwrap() = Some(prepare_one(&batch[slot]));
+                        };
+                        for _ in 1..workers {
+                            scope.spawn(run);
                         }
+                        run();
+                    });
+                    slots.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect()
+                };
+                let mut ready = Vec::with_capacity(batch.len());
+                for (slot, item) in results.into_iter().enumerate() {
+                    match item {
+                        Ok((image, ocr)) => ready.push(ReadyImage { slot, image, ocr }),
                         Err(error @ ExtractError::TooSmall(..)) => {
                             prepared.outcomes.insert(slot, ("skipped".into(), Some(error.to_string())));
                         }
@@ -918,12 +965,55 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
                 Payload::Audio { pieces, duration }
             }
             FileKind::Video => {
-                let keyframes = media::keyframes(&path, options.frame_interval, 1024, 1200, folder)?;
-                let sound = if keyframes.has_audio {
-                    media::audio_windows(&path, options.audio_window, options.audio_hop, folder)?.0
+                let probe = media::Probe::of(&path)?;
+                let (keyframes, sound) = if probe.has_video && probe.has_audio {
+                    std::thread::scope(|scope| {
+                        let audio = scope.spawn(|| {
+                            media::audio_windows_with_probe(
+                                &path,
+                                &probe,
+                                options.audio_window,
+                                options.audio_hop,
+                                folder,
+                            )
+                        });
+                        let frames = media::keyframes_with_probe(
+                            &path,
+                            &probe,
+                            options.frame_interval,
+                            1024,
+                            1200,
+                            folder,
+                        );
+                        let sound = audio.join().unwrap_or_else(|_| {
+                            Err(ExtractError::Unreadable("audio decoding panicked".into()))
+                        });
+                        (frames, sound)
+                    })
                 } else {
-                    Vec::new()
+                    let frames = media::keyframes_with_probe(
+                        &path,
+                        &probe,
+                        options.frame_interval,
+                        1024,
+                        1200,
+                        folder,
+                    );
+                    let sound = if probe.has_audio {
+                        media::audio_windows_with_probe(
+                            &path,
+                            &probe,
+                            options.audio_window,
+                            options.audio_hop,
+                            folder,
+                        )
+                    } else {
+                        Ok((Vec::new(), probe.duration))
+                    };
+                    (frames, sound)
                 };
+                let keyframes = keyframes?;
+                let sound = sound?.0;
                 Payload::Video { frames: keyframes.frames, sound, duration: keyframes.duration }
             }
             FileKind::Code => Payload::Code(code::read(&path, options)?),

@@ -84,10 +84,8 @@ impl Output {
     }
 }
 
-/// Runs `name` and collects what it prints (both pipes at once, so neither fills up and stalls the tool).
-pub fn run<S: AsRef<std::ffi::OsStr>>(name: &str, arguments: &[S]) -> Result<Output> {
-    let executable =
-        path(name).ok_or_else(|| ExtractError::Unreadable(format!("needs {name}, which isn't installed")))?;
+/// Runs `executable` (already resolved via `path`) and collects both pipes.
+pub fn run_exe<S: AsRef<std::ffi::OsStr>>(executable: &Path, name: &str, arguments: &[S]) -> Result<Output> {
     let output = Command::new(executable)
         .args(arguments)
         .stdin(Stdio::null())
@@ -95,4 +93,11 @@ pub fn run<S: AsRef<std::ffi::OsStr>>(name: &str, arguments: &[S]) -> Result<Out
         .map_err(|error| ExtractError::Unreadable(format!("can't run {name}: {error}")))?;
     let status = output.status.code().unwrap_or(-1);
     Ok(Output { status, stdout: output.stdout, stderr: String::from_utf8_lossy(&output.stderr).trim().to_string() })
+}
+
+/// Runs `name` and collects what it prints (both pipes at once, so neither fills up and stalls the tool).
+pub fn run<S: AsRef<std::ffi::OsStr>>(name: &str, arguments: &[S]) -> Result<Output> {
+    let executable =
+        path(name).ok_or_else(|| ExtractError::Unreadable(format!("needs {name}, which isn't installed")))?;
+    run_exe(&executable, name, arguments)
 }

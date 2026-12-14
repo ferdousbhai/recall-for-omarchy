@@ -411,14 +411,29 @@ impl VectorStorage {
         if threads <= 1 {
             score_rows_chunk(halves, query, out);
         } else {
-            // Dynamic work-stealing over small blocks avoids tail stragglers on heterogeneous P+E cores or busy machines.
-            let work = std::sync::Mutex::new(
-                halves.chunks(PARALLEL_BLOCK_ROWS * DIMENSION).zip(out.chunks_mut(PARALLEL_BLOCK_ROWS)),
-            );
+            // Lock-free dynamic work-stealing over small blocks avoids mutex overhead and tail stragglers on
+            // heterogeneous P+E cores or busy machines.
+            struct OutPtr(*mut core::mem::MaybeUninit<f32>);
+            // SAFETY: Each iteration claims a disjoint `[start..start + len)` slice via `AtomicUsize::fetch_add`.
+            unsafe impl Sync for OutPtr {}
+            impl OutPtr {
+                unsafe fn ptr(&self, start: usize) -> *mut core::mem::MaybeUninit<f32> {
+                    self.0.add(start)
+                }
+            }
+
+            let next_row = std::sync::atomic::AtomicUsize::new(0);
+            let out_ptr = OutPtr(out.as_mut_ptr());
             std::thread::scope(|scope| {
                 let run = || loop {
-                    let next = work.lock().unwrap().next();
-                    let Some((h_block, s_block)) = next else { break };
+                    let start = next_row.fetch_add(PARALLEL_BLOCK_ROWS, std::sync::atomic::Ordering::Relaxed);
+                    if start >= rows {
+                        break;
+                    }
+                    let len = (rows - start).min(PARALLEL_BLOCK_ROWS);
+                    let h_block = &halves[start * DIMENSION..(start + len) * DIMENSION];
+                    // SAFETY: `[start..start + len)` is within `out[..rows]` and owned exclusively by this worker.
+                    let s_block = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr(start), len) };
                     score_rows_chunk(h_block, query, s_block);
                 };
                 for _ in 1..threads {
@@ -432,7 +447,7 @@ impl VectorStorage {
     }
 
     /// Cosine similarity of `query` with every row (all are L2-normalized), converting fp16 on the fly.
-    pub fn score(&mut self, query: &[f32]) -> Vec<f32> {
+    pub fn score(&self, query: &[f32]) -> Vec<f32> {
         let mut scores = Vec::new();
         self.score_into(query, &mut scores);
         scores

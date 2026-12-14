@@ -45,7 +45,17 @@ fn run(executable: &Path, arguments: &[&OsStr], timeout: Duration) -> Option<Str
     let success = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(20)),
+            Ok(None) if started.elapsed() < timeout => {
+                let elapsed = started.elapsed();
+                let wait = if elapsed < Duration::from_millis(20) {
+                    Duration::from_millis(2)
+                } else if elapsed < Duration::from_millis(100) {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(20)
+                };
+                thread::sleep(wait);
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -75,25 +85,31 @@ static LANGUAGES: LazyLock<Vec<String>> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
+static LANGUAGES_ARG: LazyLock<Option<String>> = LazyLock::new(|| {
+    if LANGUAGES.is_empty() {
+        return None;
+    }
+    let mut languages = LANGUAGES.clone();
+    languages.sort_by_key(|language| language != "eng");
+    Some(languages.join("+"))
+});
+
 /// Recognize all installed languages, English first when available. Additional system language
 /// packs work without a Recall-specific configuration or download step.
 pub fn text(image: &Path) -> String {
     let Some(executable) = tools::path("tesseract") else {
         return String::new();
     };
-    let mut languages = LANGUAGES.clone();
-    languages.sort_by_key(|language| language != "eng");
-    if languages.is_empty() {
+    let Some(languages) = LANGUAGES_ARG.as_deref() else {
         return String::new();
-    }
-    let languages = languages.join("+");
+    };
     let result = run(
         &executable,
         &[
             image.as_os_str(),
             OsStr::new("stdout"),
             OsStr::new("-l"),
-            OsStr::new(&languages),
+            OsStr::new(languages),
         ],
         TIMEOUT,
     );

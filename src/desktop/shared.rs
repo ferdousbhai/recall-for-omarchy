@@ -28,9 +28,11 @@ impl Service {
         thread::spawn(move || {
             let mut owner = Owner {
                 worker: None,
+                worker_source: String::new(),
                 models: String::new(),
                 media: false,
                 cache: None,
+                text_source: String::new(),
                 text_cache: HashMap::new(),
                 text_order: VecDeque::new(),
             };
@@ -40,7 +42,12 @@ impl Service {
                     Ok(Message::Request(request, config, reply)) => {
                         idle = config["encoder_idle_seconds"].as_u64().unwrap_or(120);
                         let result = owner.handle(&request, &config);
-                        if result.is_err() {
+                        // Only drop the warm worker on an actual worker/transport failure, never on a
+                        // caller validation or database error.
+                        if result
+                            .as_ref()
+                            .is_err_and(|e| e.downcast_ref::<recall::embed::WorkerError>().is_some())
+                        {
                             owner.worker = None;
                         }
                         let _ = reply.send(result);
@@ -83,16 +90,26 @@ impl Service {
 
 struct Owner {
     worker: Option<EmbeddingWorker>,
+    worker_source: String,
     models: String,
     media: bool,
     cache: Option<(PathBuf, Connection)>,
-    text_cache: HashMap<(String, String), Vec<f32>>,
-    text_order: VecDeque<(String, String)>,
+    text_source: String,
+    text_cache: HashMap<String, Vec<f32>>,
+    text_order: VecDeque<String>,
 }
 impl Owner {
+    fn sync_cache_source(&mut self, source: &str) {
+        if self.text_source != source {
+            self.text_cache.clear();
+            self.text_order.clear();
+            self.text_source.clear();
+            self.text_source.push_str(source);
+        }
+    }
     fn cache_insert(&mut self, source: &str, text: String, vector: Vec<f32>) {
-        let key = (source.to_owned(), text);
-        if let Some(slot) = self.text_cache.get_mut(&key) {
+        self.sync_cache_source(source);
+        if let Some(slot) = self.text_cache.get_mut(&text) {
             *slot = vector;
             return;
         }
@@ -101,8 +118,8 @@ impl Owner {
                 self.text_cache.remove(&oldest);
             }
         }
-        self.text_order.push_back(key.clone());
-        self.text_cache.insert(key, vector);
+        self.text_order.push_back(text.clone());
+        self.text_cache.insert(text, vector);
     }
     fn worker(&mut self, config: &Value, media: bool) -> Result<&mut EmbeddingWorker> {
         let models = config["models_directory"]
@@ -116,6 +133,7 @@ impl Owner {
         if self.models != models {
             self.text_cache.clear();
             self.text_order.clear();
+            self.text_source.clear();
         }
         if self.models != models
             || (media && !self.media)
@@ -132,7 +150,9 @@ impl Owner {
             worker.log = Some(
                 Path::new(config["index_directory"].as_str().unwrap()).join("shared-inference.log"),
             );
-            self.worker = Some(EmbeddingWorker::start(&worker, !media)?);
+            let started = EmbeddingWorker::start(&worker, !media)?;
+            self.worker_source = started.info().vector_source();
+            self.worker = Some(started);
             self.models = models.into();
             self.media = media;
         }
@@ -170,21 +190,23 @@ impl Owner {
                     bail!("Invalid embedding batch");
                 }
                 if kind == "text" {
-                    let source = self.worker(config, false)?.info().vector_source();
+                    let _ = self.worker(config, false)?;
+                    let source = self.worker_source.clone();
+                    self.sync_cache_source(&source);
                     let mut vectors: Vec<Option<Vec<f32>>> = vec![None; inputs.len()];
                     let mut miss_texts: Vec<String> = Vec::new();
-                    let mut miss_index: HashMap<String, usize> = HashMap::new();
+                    let mut miss_index: HashMap<&str, usize> = HashMap::new();
                     let mut miss_slots: Vec<(usize, usize)> = Vec::new();
                     for (slot, text) in inputs.iter().enumerate() {
-                        if let Some(cached) = self.text_cache.get(&(source.clone(), text.clone())) {
+                        if let Some(cached) = self.text_cache.get(text) {
                             vectors[slot] = Some(cached.clone());
                         } else {
-                            let pos = if let Some(&existing) = miss_index.get(text) {
+                            let pos = if let Some(&existing) = miss_index.get(text.as_str()) {
                                 existing
                             } else {
                                 let idx = miss_texts.len();
                                 miss_texts.push(text.clone());
-                                miss_index.insert(text.clone(), idx);
+                                miss_index.insert(text.as_str(), idx);
                                 idx
                             };
                             miss_slots.push((slot, pos));
@@ -216,7 +238,7 @@ impl Owner {
                     )?,
                     _ => worker.embed_audio(&inputs)?,
                 };
-                Ok(json!({"api":1,"source":worker.info().vector_source(),"embeddings":embeddings}))
+                Ok(json!({"api":1,"source":self.worker_source,"embeddings":embeddings}))
             }
             Some("records.search") => self.rank(request, config),
             Some("records.forget") => {
@@ -335,7 +357,9 @@ impl Owner {
 
         let needs_media = !miss_image.is_empty() || !miss_audio.is_empty();
         let query_prompt = prompts::query(query);
-        let cached_query = self.text_cache.get(&(source.clone(), query_prompt.clone())).cloned();
+        let cached_query = (self.text_source == source)
+            .then(|| self.text_cache.get(&query_prompt).cloned())
+            .flatten();
         let mut newly_embedded: Vec<usize> = Vec::new();
 
         // Batch uncached query + text records into a single worker round trip whenever possible.

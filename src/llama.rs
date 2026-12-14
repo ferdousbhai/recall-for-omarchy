@@ -33,8 +33,9 @@ extern "C" {
     fn recall_embedding_size(embedder: *const RawEmbedder) -> c_int;
     fn recall_embed_texts(embedder: *mut RawEmbedder, texts: *const *const c_char, count: c_int, out: *mut f32,
                           error: *mut c_char, error_size: usize) -> c_int;
-    fn recall_embed_media(embedder: *mut RawEmbedder, path: *const c_char, image: c_int, budget: c_int, out: *mut f32,
-                          error: *mut c_char, error_size: usize) -> c_int;
+    fn recall_embed_media_batch(embedder: *mut RawEmbedder, paths: *const *const c_char, count: c_int, image: c_int,
+                                budget: c_int, out: *mut f32, ok_out: *mut c_int, errors_out: *mut c_char,
+                                error_stride: usize);
 }
 
 /// The image token budgets the vision encoder takes.
@@ -266,16 +267,19 @@ impl LlamaEmbedder {
         info.dim = size;
         info.text_only = text_only;
         let mut embedder = Self { info, raw, size };
-        // The first calls build the GPU pipelines: pay that now (the panel is opening).
-        for _ in 0..2 {
-            if let Err(error) = embedder.embed_texts(&[prompts::query("warm up")]) {
-                if on_gpu && auto {
-                    embedder.close();
-                    log_line("GPU warmup failed; retrying on CPU");
-                    unsafe { recall_backend_cpu() };
-                    return Self::new(models, text_only, log);
+        // On a GPU, the first calls build the shader pipelines: pay that now (the panel is opening).
+        // CPU has no shader compilation, so skipping warmup makes CPU startup faster.
+        if on_gpu {
+            for _ in 0..2 {
+                if let Err(error) = embedder.embed_texts(&[prompts::query("warm up")]) {
+                    if auto {
+                        embedder.close();
+                        log_line("GPU warmup failed; retrying on CPU");
+                        unsafe { recall_backend_cpu() };
+                        return Self::new(models, text_only, log);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
         }
         let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
@@ -289,20 +293,41 @@ impl LlamaEmbedder {
         Ok(embedder)
     }
 
-    fn embed_media(&mut self, path: &str, image: bool, budget: u32) -> Embedding {
-        let mut out = vec![0f32; self.size];
-        let mut error = [0 as c_char; 512];
-        let path = cstring(path);
-        let status = unsafe {
-            recall_embed_media(self.raw, path.as_ptr(), image as c_int, budget as c_int, out.as_mut_ptr(),
-                               error.as_mut_ptr(), error.len())
-        };
-        if status == 0 {
-            Embedding { vector: Some(normalized(out)), error: None }
-        } else {
-            // An unreadable file must not sink its neighbours.
-            Embedding { vector: None, error: Some(error_text(&error).chars().take(300).collect()) }
+    fn embed_media_batch(&mut self, paths: &[String], image: bool, budget: u32) -> Vec<Embedding> {
+        if paths.is_empty() {
+            return Vec::new();
         }
+        const ERROR_STRIDE: usize = 512;
+        let owned: Vec<CString> = paths.iter().map(|path| cstring(path)).collect();
+        let pointers: Vec<*const c_char> = owned.iter().map(|path| path.as_ptr()).collect();
+        let mut out = vec![0f32; self.size * paths.len()];
+        let mut ok = vec![0 as c_int; paths.len()];
+        let mut errors = vec![0 as c_char; ERROR_STRIDE * paths.len()];
+        unsafe {
+            recall_embed_media_batch(
+                self.raw,
+                pointers.as_ptr(),
+                paths.len() as c_int,
+                image as c_int,
+                budget as c_int,
+                out.as_mut_ptr(),
+                ok.as_mut_ptr(),
+                errors.as_mut_ptr(),
+                ERROR_STRIDE,
+            );
+        }
+        (0..paths.len())
+            .map(|index| {
+                if ok[index] != 0 {
+                    let row = out[index * self.size..(index + 1) * self.size].to_vec();
+                    Embedding { vector: Some(normalized(row)), error: None }
+                } else {
+                    // An unreadable file must not sink its neighbours.
+                    let slice = &errors[index * ERROR_STRIDE..(index + 1) * ERROR_STRIDE];
+                    Embedding { vector: None, error: Some(error_text(slice).chars().take(300).collect()) }
+                }
+            })
+            .collect()
     }
 
     fn check_media(&self) -> Result<(), WorkerError> {
@@ -344,12 +369,12 @@ impl Embedder for LlamaEmbedder {
         if !BUDGETS.contains(&budget) {
             return Err(WorkerError::Failed(format!("budget must be one of {BUDGETS:?}")));
         }
-        Ok(paths.iter().map(|path| self.embed_media(path, true, budget)).collect())
+        Ok(self.embed_media_batch(paths, true, budget))
     }
 
     fn embed_audio(&mut self, paths: &[String]) -> Result<Vec<Embedding>, WorkerError> {
         self.check_media()?;
-        Ok(paths.iter().map(|path| self.embed_media(path, false, 0)).collect())
+        Ok(self.embed_media_batch(paths, false, 0))
     }
 
     fn close(&mut self) {

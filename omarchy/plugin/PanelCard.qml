@@ -202,7 +202,7 @@ Rectangle {
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
   RecallTheme { id: theme }
-  Timer { id: debounce; interval: 250; onTriggered: card.backend.search(query.text) }
+  Timer { id: debounce; interval: 120; onTriggered: card.backend.search(query.text) }
   Connections {
     target: card.backend
     function onConfigReceived(config, saved) {
@@ -210,7 +210,10 @@ Rectangle {
       if (saved || !settingsForm.dirty) settingsForm.load(config)
       if (saved) card.leave("search")
     }
-    function onHitsChanged() { card.selected = 0 }
+    function onHitsChanged() {
+      card.selected = 0
+      list.positionViewAtBeginning()
+    }
   }
 
   // The panel is typed into, so its actions sit on Ctrl and a key rather than on bare letters.
@@ -363,6 +366,7 @@ Rectangle {
       Layout.bottomMargin: Style.space(12)
       clip: true
       reuseItems: true
+      cacheBuffer: Style.space(240)
       spacing: Style.space(3)
       model: card.backend.hits
       ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }

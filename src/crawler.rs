@@ -63,12 +63,17 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
         let mut stack: Vec<(PathBuf, bool, Option<String>)> = vec![(root.clone(), false, initial_repo)];
         while let Some((folder, mut in_project, current_repo)) = stack.pop() {
             let Ok(entries) = fs::read_dir(&folder) else { continue };
-            let mut children: Vec<_> = entries.flatten().collect();
+            let mut children: Vec<_> = entries
+                .flatten()
+                .map(|entry| {
+                    let name = entry.file_name();
+                    (entry, name)
+                })
+                .collect();
             // Detect project roots straight from the directory entries we already read instead of issuing 14 `stat()`
             // syscalls per folder; skip completely once an ancestor is already known to be a project root.
             if !options.code && !in_project {
-                let is_proj = children.iter().any(|entry| {
-                    let fname = entry.file_name();
+                let is_proj = children.iter().any(|(entry, fname)| {
                     fname.to_str().is_some_and(rules::is_project_marker)
                         && (entry.file_type().is_ok_and(|ft| !ft.is_symlink()) || entry.path().exists())
                 });
@@ -77,13 +82,10 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
                     project_roots.insert(folder.to_string_lossy().into_owned());
                 }
             }
-            children.sort_by_key(|entry| entry.file_name());
+            children.retain(|(_, name)| !name.to_string_lossy().starts_with('.'));
+            children.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
             let mut subfolders: Vec<(PathBuf, bool, Option<String>)> = Vec::new();
-            for entry in children {
-                let name = entry.file_name();
-                if name.to_string_lossy().starts_with('.') {
-                    continue; // hidden: never walked
-                }
+            for (entry, _name) in children {
                 let path = entry.path();
                 let Ok(file_type) = entry.file_type() else { continue };
                 if file_type.is_dir() {
@@ -125,6 +127,10 @@ pub fn crawl(roots: &[PathBuf], options: &IndexOptions) -> CrawlReport {
                     }
                     Classification::Index(kind) => kind,
                 };
+                if !file_type.is_file() {
+                    *report.skipped.entry("link or special file".into()).or_default() += 1;
+                    continue;
+                }
                 let Ok(info) = fs::symlink_metadata(&path) else { continue };
                 if !info.file_type().is_file() {
                     *report.skipped.entry("link or special file".into()).or_default() += 1;

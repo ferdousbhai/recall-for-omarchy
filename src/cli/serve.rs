@@ -58,9 +58,10 @@ struct Service {
     encoder_failed: Option<String>,
     want_encoder: bool,
     last_use: Instant,
-    /// Prompted query → vector.
+    /// Prompted query → vector (for `cache_source`).
     cache: HashMap<String, Vec<f32>>,
     cache_order: VecDeque<String>,
+    cache_source: Option<String>,
     roots: Vec<String>,
     skipped: Vec<String>,
     types: HashSet<String>,
@@ -90,6 +91,7 @@ pub fn serve(args: &Arguments) -> i32 {
         last_use: Instant::now(),
         cache: HashMap::new(),
         cache_order: VecDeque::new(),
+        cache_source: None,
         roots: Vec::new(),
         skipped: Vec::new(),
         types: HashSet::new(),
@@ -136,7 +138,12 @@ fn strings(value: &Value) -> Vec<String> {
 }
 
 impl Service {
-    /// The next request; while none comes, the encoder is stopped once it's been idle long enough.
+    fn has_vectors(&self) -> bool {
+        self.searcher.as_ref().is_some_and(|s| s.vectors_loaded)
+            || self.code_searcher.as_ref().is_some_and(|s| s.vectors_loaded)
+    }
+
+    /// The next request; while none comes, the encoder and loaded vectors are freed once idle long enough.
     fn next(&mut self) -> Option<Value> {
         let inbox = self.inbox.clone();
         let (lock, condition) = &*inbox;
@@ -152,13 +159,19 @@ impl Service {
                     state = lock.lock().unwrap();
                     continue;
                 }
-                if self.encoder.is_some() && self.last_use.elapsed().as_secs_f64() > self.idle_seconds {
+                let active = self.encoder.is_some() || self.has_vectors();
+                if active && self.last_use.elapsed().as_secs_f64() > self.idle_seconds {
                     drop(state);
                     self.release_all();
                     state = lock.lock().unwrap();
                     continue;
                 }
-                let wait = Duration::from_secs(if self.encoder.is_some() { 5 } else { 3600 });
+                let wait = if active {
+                    let left = (self.idle_seconds - self.last_use.elapsed().as_secs_f64()).max(0.05);
+                    Duration::from_secs_f64(left.min(5.0))
+                } else {
+                    Duration::from_secs(3600)
+                };
                 state = condition.wait_timeout(state, wait).unwrap().0;
             }
             let request = state.queue.pop_front()?;
@@ -212,8 +225,9 @@ impl Service {
             Some("rank") => self.rank(request),
             Some("reload") => {
                 // The vectors load again on the next search with meaning, not now: indexing can call this often.
+                // Unchanged databases keep loaded vectors hot in memory.
                 for searcher in [self.searcher.as_mut(), self.code_searcher.as_mut()].into_iter().flatten() {
-                    searcher.invalidate()?;
+                    searcher.invalidate_if_changed()?;
                 }
                 Ok(json!({"ok": true}))
             }
@@ -319,12 +333,20 @@ impl Service {
     /// The query's vector: from the cache, else the encoder. None when the encoder can't run or makes vectors from a
     /// different model than the index's (then the search is by words only).
     fn query_vector(&mut self, prompted: &str, code: bool) -> Result<Option<Vec<f32>>> {
+        let indexed = self.searcher_for(code).vector_source.clone();
+        if let Some(indexed) = &indexed {
+            if self.cache_source.as_deref() != Some(indexed.as_str()) {
+                self.cache.clear();
+                self.cache_order.clear();
+                self.cache_source = None;
+            }
+        }
         if let Some(cached) = self.cache.get(prompted) {
             return Ok(Some(cached.clone()));
         }
-        let indexed = self.searcher_for(code).vector_source.clone();
         let Some(encoder) = self.query_encoder()? else { return Ok(None) };
-        if indexed.is_some_and(|indexed| indexed != encoder.info().vector_source()) {
+        let source = encoder.info().vector_source();
+        if indexed.is_some_and(|indexed| indexed != source) {
             return Ok(None);
         }
         let vectors = match encoder.embed_texts(&[prompted.to_string()]) {
@@ -335,6 +357,11 @@ impl Service {
             }
         };
         let Some(vector) = vectors.into_iter().next() else { return Ok(None) };
+        if self.cache_source.as_deref() != Some(source.as_str()) {
+            self.cache.clear();
+            self.cache_order.clear();
+            self.cache_source = Some(source);
+        }
         self.cache.insert(prompted.to_string(), vector.clone());
         self.cache_order.push_back(prompted.to_string());
         if self.cache_order.len() > 256 {
@@ -439,5 +466,66 @@ impl Service {
             out.push(summary);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recall::crawler::Candidate;
+    use recall::model::{Modality, SegmentKind};
+    use recall::vectors::DIMENSION;
+
+    #[test]
+    fn idle_timeout_releases_loaded_vectors_without_an_encoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let id = store
+            .insert(&Candidate {
+                path: "/d/a.txt".into(),
+                kind: FileKind::Doc,
+                size: 10,
+                mtime: 1.0,
+                inode: 1,
+                device: 1,
+            })
+            .unwrap();
+        let mut vec = vec![0f32; DIMENSION];
+        vec[0] = 1.0;
+        store.add_segment(id, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("alpha"), Some(&vec)).unwrap();
+        let searcher = Searcher::new(store, true).unwrap();
+        assert!(searcher.vectors_loaded);
+
+        let inbox: Shared = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
+        let mut service = Service {
+            index_folder: dir.path().to_path_buf(),
+            idle_seconds: 0.15,
+            searcher: Some(searcher),
+            code_searcher: None,
+            encoder: None,
+            encoder_failed: None,
+            want_encoder: false,
+            last_use: Instant::now(),
+            cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+            cache_source: None,
+            roots: Vec::new(),
+            skipped: Vec::new(),
+            types: HashSet::new(),
+            code_roots: Vec::new(),
+            code_skipped: Vec::new(),
+            inbox: inbox.clone(),
+        };
+        let pusher = inbox.clone();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let (lock, cond) = &*pusher;
+            lock.lock().unwrap().queue.push_back(json!({"id": 1, "op": "quit"}));
+            cond.notify_all();
+        });
+        let req = service.next().unwrap();
+        assert_eq!(req["op"], "quit");
+        assert!(!service.has_vectors(), "vectors must be released after idle_seconds even with no encoder");
+        sender.join().unwrap();
     }
 }

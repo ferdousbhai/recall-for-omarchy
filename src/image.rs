@@ -43,6 +43,16 @@ fn parse_exif_date(text: &str) -> Option<String> {
     ok.then(|| text[..19].to_string())
 }
 
+/// Parses `(width, height)` from line 1 and EXIF `DateTimeOriginal` from `vipsheader -a` output in one pass.
+fn parse_vips_header(text: &str) -> (Option<(u32, u32)>, Option<String>) {
+    let mut lines = text.lines();
+    let size = lines.next().and_then(parse_vips_size);
+    let taken = lines
+        .find_map(|line| line.strip_prefix("exif-ifd2-DateTimeOriginal: "))
+        .and_then(parse_exif_date);
+    (size, taken)
+}
+
 /// An ffmpeg filter that fits a picture into a square of `side`, never enlarging it.
 pub fn fit(side: u32) -> String {
     format!("scale=w='min({side},iw)':h='min({side},ih)':force_original_aspect_ratio=decrease")
@@ -54,24 +64,24 @@ pub fn prepare(path: &Path, max_pixel: u32, min_side: u32, folder: &Path, png: b
     let out = folder.join(format!("{}.{}", paths::unique_name(), if png { "png" } else { "jpg" }));
     let out_text = out.to_string_lossy().into_owned();
     let source = path.to_string_lossy().into_owned();
-    if tools::path("vipsthumbnail").is_some() && tools::path("vipsheader").is_some() {
-        // "photo.jpg: 4032x3024 uchar, 3 bands, srgb, jpegload"
-        let header = tools::run("vipsheader", &[&source])?;
-        let size = header.ok().then(|| header.text()).and_then(|text| parse_vips_size(&text));
+    if let (Some(vipsthumbnail), Some(vipsheader)) = (tools::path("vipsthumbnail"), tools::path("vipsheader")) {
+        // One `vipsheader -a` invocation returns both "photo.jpg: 4032x3024 uchar, ..." and any
+        // "exif-ifd2-DateTimeOriginal: 2024:06:01 18:22:05 (...)" header without spawning twice.
+        let header = tools::run_exe(&vipsheader, "vipsheader", &["-a", &source])?;
+        let (size, taken) = if header.ok() { parse_vips_header(&header.text()) } else { (None, None) };
         let (width, height) = size.ok_or_else(|| ExtractError::Unreadable("not an image".into()))?;
         if width.max(height) < min_side {
             return Err(ExtractError::TooSmall(width, height));
         }
         let target = if png { out_text.clone() } else { format!("{out_text}[Q=90]") };
-        let made = tools::run("vipsthumbnail", &[source.as_str(), "--size", &format!("{max_pixel}x{max_pixel}>"), "-o", &target])?;
+        let made = tools::run_exe(
+            &vipsthumbnail,
+            "vipsthumbnail",
+            &[source.as_str(), "--size", &format!("{max_pixel}x{max_pixel}>"), "-o", &target],
+        )?;
         if !made.ok() {
             return Err(ExtractError::Unreadable(format!("can't decode image: {}", made.complaint())));
         }
-        // "2024:06:01 18:22:05 (2024:06:01 18:22:05, ASCII, 20 components, 20 bytes)"
-        let taken = tools::run("vipsheader", &["-f", "exif-ifd2-DateTimeOriginal", source.as_str()])
-            .ok()
-            .filter(|output| output.ok())
-            .and_then(|output| parse_exif_date(&output.text()));
         return Ok(Prepared { path: out_text, width, height, taken });
     }
     #[derive(Deserialize)]
@@ -129,4 +139,23 @@ pub fn write(image: &Path, to: &Path, png: bool) -> Result<()> {
         return Err(ExtractError::Unreadable(format!("can't encode image: {}", made.complaint())));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_vipsheader_all_with_and_without_exif_date() {
+        let with_exif = "/tmp/a:b/photo.jpg: 4032x3024 uchar, 3 bands, srgb, jpegload\n\
+            width: 4032\n\
+            height: 3024\n\
+            exif-ifd2-DateTimeOriginal: 2024:06:01 18:22:05 (2024:06:01 18:22:05, ASCII, 20 components, 20 bytes)\n";
+        assert_eq!(parse_vips_header(with_exif), (Some((4032, 3024)), Some("2024:06:01 18:22:05".into())));
+
+        let no_exif = "screen.png: 1440x900 uchar, 3 bands, srgb, pngload\nwidth: 1440\nheight: 900\n";
+        assert_eq!(parse_vips_header(no_exif), (Some((1440, 900)), None));
+
+        assert_eq!(parse_vips_header("not an image\nwidth: 100\n"), (None, None));
+    }
 }

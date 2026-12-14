@@ -51,21 +51,28 @@ pub struct SearchHit {
 pub const WORD_WEIGHT: f64 = 2.0;
 pub const CODE_WORD_WEIGHT: f64 = 1.0;
 
+/// Packed per-row metadata bits: low 2 bits hold `Modality as u8` (0..=3), bit 2 marks whether the row sets the scale.
+const MODALITY_MASK: u8 = 0x03;
+const SETS_SCALE_BIT: u8 = 0x04;
+
 pub struct Searcher {
     pub store: Store,
     matrix: Option<VectorStorage>,
     /// Dense file index per vector row (indexes `file_ids` and `file_kinds`).
     row_file_idx: Vec<u32>,
     row_segment: Vec<i64>,
-    row_modality: Vec<Modality>,
-    /// False for the vectors the later pass adds (`Indexer::finish_long_files`): scored, but they don't set the scale.
-    row_sets_scale: Vec<bool>,
+    /// Packed `modality | (sets_scale << 2)` per vector row (`sets_scale` is false for later passes of long files).
+    row_meta: Vec<u8>,
     file_ids: Vec<i64>,
     file_kinds: Vec<FileKind>,
     file_idx: HashMap<i64, u32>,
     big_pdfs: HashSet<i64>,
     /// Reusable scratch buffer for vector dot-product scores.
     scores_buf: Vec<f32>,
+    /// SQLite `(PRAGMA data_version, total_changes)` when `file_*` and `matrix` were last loaded, so no-op
+    /// `invalidate()` / `reload()` calls skip re-scanning unchanged databases.
+    files_version: Option<(i64, u64)>,
+    vectors_version: Option<(i64, u64)>,
     pub vector_source: Option<String>,
     /// False after `release_vectors()` (or `load_vectors: false`): keyword search still works, and the next search with
     /// a query vector loads them again.
@@ -97,13 +104,14 @@ impl Searcher {
             matrix: None,
             row_file_idx: Vec::new(),
             row_segment: Vec::new(),
-            row_modality: Vec::new(),
-            row_sets_scale: Vec::new(),
+            row_meta: Vec::new(),
             file_ids: Vec::new(),
             file_kinds: Vec::new(),
             file_idx: HashMap::new(),
             big_pdfs: HashSet::new(),
             scores_buf: Vec::new(),
+            files_version: None,
+            vectors_version: None,
             vector_source: None,
             vectors_loaded: false,
             last_text_scale: None,
@@ -125,24 +133,36 @@ impl Searcher {
         self.store.is_code()
     }
 
+    fn db_version(&self) -> Result<(i64, u64)> {
+        let data_version: i64 =
+            self.store.db.prepare_cached("PRAGMA data_version")?.query_row([], |row| row.get(0))?;
+        Ok((data_version, self.store.db.total_changes()))
+    }
+
     /// Reads the files and all vectors again (after indexing added some).
     pub fn reload(&mut self) -> Result<()> {
+        let version = self.db_version()?;
+        if self.vectors_loaded && self.vectors_version == Some(version) {
+            return Ok(());
+        }
         self.release_vectors();
-        self.reload_files()?;
+        if self.files_version != Some(version) {
+            self.reload_files()?;
+        }
         // `COUNT(*)` without a BLOB predicate uses the covering `segments_file` index instead of scanning every
         // 1.5 KB vector row twice; subtracting the one `name` segment per file gives a tight capacity estimate.
         let total_segments: i64 =
             self.store.db.prepare_cached("SELECT COUNT(*) FROM segments")?.query_row([], |row| row.get(0))?;
         if total_segments <= 0 {
             self.vectors_loaded = true;
+            self.vectors_version = Some(self.db_version()?);
             return Ok(());
         }
         let est = (total_segments as usize).saturating_sub(self.file_ids.len());
         let mut matrix = VectorStorage::new(est);
         self.row_file_idx.reserve(est);
         self.row_segment.reserve(est);
-        self.row_modality.reserve(est);
-        self.row_sets_scale.reserve(est);
+        self.row_meta.reserve(est);
         let steps = IndexOptions::default();
         let pdf_step = steps.pdf_step as i64;
         let doc_step = steps.doc_step as i64;
@@ -177,7 +197,7 @@ impl Searcher {
             vectors::extend_halves_le(&mut matrix.halves, blob);
             self.row_segment.push(row.get(0)?);
             self.row_file_idx.push(file_idx);
-            self.row_modality.push(Modality::parse(row.get_ref(2)?.as_str_or_null()?.unwrap_or("")));
+            let modality = Modality::parse(row.get_ref(2)?.as_str_or_null()?.unwrap_or(""));
             // Past the first step of a long PDF (its pages) or document (its chunks).
             let kind = row.get_ref(4)?.as_str_or_null()?;
             let place = row.get::<_, Option<f64>>(5)?.map_or(0, |loc| loc as i64);
@@ -187,13 +207,16 @@ impl Searcher {
             } else {
                 chunk && place > doc_step
             };
-            self.row_sets_scale.push(!later);
+            self.row_meta.push((modality as u8) | if later { 0 } else { SETS_SCALE_BIT });
         }
+        drop(cursor);
+        drop(statement);
         matrix.rows = self.row_file_idx.len();
         if matrix.rows > 0 {
             self.matrix = Some(matrix);
         }
         self.vectors_loaded = true;
+        self.vectors_version = Some(self.db_version()?);
         Ok(())
     }
 
@@ -203,18 +226,33 @@ impl Searcher {
         self.reload_files()
     }
 
+    /// Like `invalidate`, but leaves loaded vectors in memory when the SQLite database has not changed since they were
+    /// loaded. Returns `true` when metadata/vectors were actually invalidated.
+    pub fn invalidate_if_changed(&mut self) -> Result<bool> {
+        let version = self.db_version()?;
+        if self.vectors_loaded && self.vectors_version == Some(version) {
+            return Ok(false);
+        }
+        if !self.vectors_loaded && self.files_version == Some(version) {
+            return Ok(false);
+        }
+        self.invalidate()?;
+        Ok(true)
+    }
+
     /// Frees the vectors' memory; keyword search keeps working.
     pub fn release_vectors(&mut self) {
         self.matrix = None;
         self.row_file_idx = Vec::new();
         self.row_segment = Vec::new();
-        self.row_modality = Vec::new();
-        self.row_sets_scale = Vec::new();
+        self.row_meta = Vec::new();
         self.scores_buf = Vec::new();
         self.vectors_loaded = false;
+        self.vectors_version = None;
     }
 
     fn reload_files(&mut self) -> Result<()> {
+        let version = self.db_version()?;
         self.file_ids.clear();
         self.file_kinds.clear();
         self.file_idx.clear();
@@ -240,6 +278,7 @@ impl Searcher {
         drop(cursor);
         drop(statement);
         self.vector_source = self.store.meta("vector_source")?;
+        self.files_version = Some(version);
         Ok(())
     }
 
@@ -375,7 +414,7 @@ impl Searcher {
             if query.len() == DIMENSION && !self.row_file_idx.is_empty() {
                 matrix.score_into(query, &mut self.scores_buf);
                 let scores = &self.scores_buf;
-                let (offsets, deviation) = meaning_scale(scores, &self.row_modality, Some(&self.row_sets_scale));
+                let (offsets, deviation) = meaning_scale_meta(scores, &self.row_meta);
                 self.last_text_scale = Some((offsets[Modality::Text as usize], deviation));
                 let inv_deviation = 1.0 / deviation;
                 let gate_f32 = if z_gate.is_finite() {
@@ -401,7 +440,7 @@ impl Searcher {
                 let file_ids = &self.file_ids;
                 let file_kinds = &self.file_kinds;
                 for (row, &score) in scores.iter().enumerate() {
-                    let m = self.row_modality[row] as usize;
+                    let m = (self.row_meta[row] & MODALITY_MASK) as usize;
                     let fidx = self.row_file_idx[row] as usize;
                     if score < gate_f32[m] && (!has_words || (word_bits[fidx >> 6] & (1u64 << (fidx & 63))) == 0) {
                         continue;
@@ -586,7 +625,7 @@ impl Searcher {
         let name = query.trim().replace("()", "");
         if let Some(identifier) = identifier {
             let mut best: Option<(i64, usize, u8)> = None;
-            let mut statement = self.store.db.prepare(
+            let mut statement = self.store.db.prepare_cached(
                 "SELECT s.id, s.loc, coalesce(fts.original, fts.body) FROM fts JOIN segments s ON s.id = fts.rowid \
                  WHERE fts MATCH ? AND s.file = ? ORDER BY s.loc LIMIT 300",
             )?;
@@ -614,7 +653,8 @@ impl Searcher {
         let first: Option<f64> = self
             .store
             .db
-            .query_row("SELECT loc FROM segments WHERE id = ?", [segment], |row| row.get(0))
+            .prepare_cached("SELECT loc FROM segments WHERE id = ?")?
+            .query_row([segment], |row| row.get(0))
             .optional()?
             .flatten();
         let words = if identifier.is_none() { terms.to_vec() } else { vec![name.to_lowercase()] };
@@ -669,62 +709,77 @@ pub fn strong_count(hits: &[SearchHit], ratio: f64) -> usize {
 ///
 /// The scale (the averages and the deviation) comes from the vectors in `sets_scale` (all by default): `search` leaves
 /// out the later pages of long files, which are scored on it but don't move it.
-fn modality_stats(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> ([f64; 4], [usize; 4], [f64; 4]) {
-    let mut sum = [0.0f64; 4];
-    let mut count = [0usize; 4];
-    if let Some(sets) = sets_scale {
-        for ((&score, &m), &in_scale) in scores.iter().zip(modality).zip(sets) {
-            if in_scale {
-                let idx = m as usize;
-                sum[idx] += f64::from(score);
-                count[idx] += 1;
-            }
-        }
-    } else {
-        for (&score, &m) in scores.iter().zip(modality) {
-            let idx = m as usize;
-            sum[idx] += f64::from(score);
-            count[idx] += 1;
-        }
-    }
+fn scale_from_moments(sum: [f64; 4], sum_sq: [f64; 4], count: [usize; 4]) -> ([f64; 4], [f64; 4], f64) {
     let total: usize = count.iter().sum();
-    let all = sum.iter().sum::<f64>() / total.max(1) as f64;
+    let denom = total.max(1) as f64;
+    let all = sum.iter().sum::<f64>() / denom;
     let mut means = [all; 4];
     for idx in 0..4 {
         if count[idx] >= 20 {
             means[idx] = sum[idx] / count[idx] as f64;
         }
     }
-    (sum, count, means)
+    let centered_sum: f64 = (0..4).map(|idx| sum[idx] - count[idx] as f64 * means[idx]).sum();
+    let mean = centered_sum / denom;
+    let offsets = [means[0] + mean, means[1] + mean, means[2] + mean, means[3] + mean];
+    let squares: f64 = (0..4)
+        .map(|idx| {
+            let n = count[idx] as f64;
+            let o = offsets[idx];
+            sum_sq[idx] - 2.0 * o * sum[idx] + n * o * o
+        })
+        .sum();
+    let deviation = (squares.max(0.0) / denom).sqrt().max(0.02);
+    (means, offsets, deviation)
 }
 
-/// Computes per-modality offsets (`means[m] + mean`) and the shared standard deviation over `sets_scale`.
-fn meaning_scale(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> ([f64; 4], f64) {
-    let (sum, count, means) = modality_stats(scores, modality, sets_scale);
-    let total: usize = count.iter().sum();
-    let centered_sum: f64 = (0..4).map(|idx| sum[idx] - count[idx] as f64 * means[idx]).sum();
-    let mean = centered_sum / total.max(1) as f64;
-    let offsets = [means[0] + mean, means[1] + mean, means[2] + mean, means[3] + mean];
-    let mut squares = 0.0f64;
+/// Computes per-modality offsets and shared standard deviation in a single pass over packed `row_meta`.
+fn meaning_scale_meta(scores: &[f32], meta: &[u8]) -> ([f64; 4], f64) {
+    let mut sum = [0.0f64; 4];
+    let mut sum_sq = [0.0f64; 4];
+    let mut count = [0usize; 4];
+    for (&score, &m) in scores.iter().zip(meta) {
+        if (m & SETS_SCALE_BIT) != 0 {
+            let idx = (m & MODALITY_MASK) as usize;
+            let s = f64::from(score);
+            sum[idx] += s;
+            sum_sq[idx] += s * s;
+            count[idx] += 1;
+        }
+    }
+    let (_, offsets, deviation) = scale_from_moments(sum, sum_sq, count);
+    (offsets, deviation)
+}
+
+/// Computes per-modality means, offsets (`means[m] + mean`) and shared standard deviation over `sets_scale` in one pass.
+fn meaning_stats(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> ([f64; 4], [f64; 4], f64) {
+    let mut sum = [0.0f64; 4];
+    let mut sum_sq = [0.0f64; 4];
+    let mut count = [0usize; 4];
     if let Some(sets) = sets_scale {
         for ((&score, &m), &in_scale) in scores.iter().zip(modality).zip(sets) {
             if in_scale {
-                let d = f64::from(score) - offsets[m as usize];
-                squares += d * d;
+                let idx = m as usize;
+                let s = f64::from(score);
+                sum[idx] += s;
+                sum_sq[idx] += s * s;
+                count[idx] += 1;
             }
         }
     } else {
         for (&score, &m) in scores.iter().zip(modality) {
-            let d = f64::from(score) - offsets[m as usize];
-            squares += d * d;
+            let idx = m as usize;
+            let s = f64::from(score);
+            sum[idx] += s;
+            sum_sq[idx] += s * s;
+            count[idx] += 1;
         }
     }
-    let deviation = (squares / total.max(1) as f64).sqrt().max(0.02);
-    (offsets, deviation)
+    scale_from_moments(sum, sum_sq, count)
 }
 
 pub fn meaning(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> Vec<f64> {
-    let (offsets, deviation) = meaning_scale(scores, modality, sets_scale);
+    let (_, offsets, deviation) = meaning_stats(scores, modality, sets_scale);
     let inv_deviation = 1.0 / deviation;
     scores
         .iter()
@@ -735,7 +790,7 @@ pub fn meaning(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]
 
 /// The average score of each modality for this query. Small groups (< 20 vectors) take the average of all.
 pub fn modality_means(scores: &[f32], modality: &[Modality], sets_scale: Option<&[bool]>) -> HashMap<Modality, f64> {
-    let (_, _, means) = modality_stats(scores, modality, sets_scale);
+    let (means, _, _) = meaning_stats(scores, modality, sets_scale);
     Modality::ALL.into_iter().map(|modality| (modality, means[modality as usize])).collect()
 }
 
@@ -1065,5 +1120,110 @@ mod tests {
         let shot_hit = shot_hits.iter().find(|h| h.path == "/d/shot.png").unwrap();
         assert_eq!(shot_hit.segment, SegmentKind::Image);
         assert!(shot_hit.excerpt.as_deref().unwrap_or("").contains("«error»"));
+    }
+
+    #[test]
+    fn invalidate_keeps_vectors_when_unchanged_and_drops_when_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let mut vec = vec![0f32; DIMENSION];
+        vec[0] = 1.0;
+        let id = store
+            .insert(&crate::crawler::Candidate {
+                path: "/d/a.txt".into(),
+                kind: FileKind::Doc,
+                size: 10,
+                mtime: 1.0,
+                inode: 1,
+                device: 1,
+            })
+            .unwrap();
+        store.add_segment(id, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("alpha"), Some(&vec)).unwrap();
+        let mut searcher = Searcher::new(store, true).unwrap();
+        assert!(searcher.vectors_loaded);
+        assert_eq!(searcher.vector_count(), 1);
+
+        // No database changes: invalidate_if_changed keeps loaded vectors hot in memory.
+        assert!(!searcher.invalidate_if_changed().unwrap());
+        assert!(searcher.vectors_loaded);
+        assert_eq!(searcher.vector_count(), 1);
+
+        // A write from another connection bumps PRAGMA data_version and invalidates loaded vectors.
+        let writer = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let id2 = writer
+            .insert(&crate::crawler::Candidate {
+                path: "/d/b.txt".into(),
+                kind: FileKind::Doc,
+                size: 10,
+                mtime: 2.0,
+                inode: 2,
+                device: 1,
+            })
+            .unwrap();
+        writer.add_segment(id2, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("beta"), Some(&vec)).unwrap();
+        assert!(searcher.invalidate_if_changed().unwrap());
+        assert!(!searcher.vectors_loaded);
+        searcher.reload().unwrap();
+        assert_eq!(searcher.vector_count(), 2);
+
+        // A write on the searcher's own connection bumps total_changes and also invalidates.
+        let id3 = searcher
+            .store
+            .insert(&crate::crawler::Candidate {
+                path: "/d/c.txt".into(),
+                kind: FileKind::Doc,
+                size: 10,
+                mtime: 3.0,
+                inode: 3,
+                device: 1,
+            })
+            .unwrap();
+        searcher
+            .store
+            .add_segment(id3, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("gamma"), Some(&vec))
+            .unwrap();
+        assert!(searcher.invalidate_if_changed().unwrap());
+        assert!(!searcher.vectors_loaded);
+        searcher.reload().unwrap();
+        assert_eq!(searcher.vector_count(), 3);
+    }
+
+    #[test]
+    fn single_pass_meaning_scale_handles_constant_and_mixed_scores() {
+        let constant = vec![0.55f32; 40];
+        let mods = vec![Modality::Text; 40];
+        let z = meaning(&constant, &mods, None);
+        assert!(z.iter().all(|v| v.abs() < 1e-12));
+
+        let scores: Vec<f32> = (0..120).map(|i| 0.45 + ((i * 37) % 100) as f32 * 0.004).collect();
+        let modalities: Vec<Modality> = (0..120)
+            .map(|i| match i % 3 {
+                0 => Modality::Text,
+                1 => Modality::Image,
+                _ => Modality::Audio,
+            })
+            .collect();
+        let sets: Vec<bool> = (0..120).map(|i| i % 5 != 0).collect();
+        let (_, offsets, dev) = meaning_stats(&scores, &modalities, Some(&sets));
+        let packed: Vec<u8> = modalities
+            .iter()
+            .zip(&sets)
+            .map(|(&m, &s)| (m as u8) | if s { SETS_SCALE_BIT } else { 0 })
+            .collect();
+        let (offsets_meta, dev_meta) = meaning_scale_meta(&scores, &packed);
+        assert_eq!(offsets, offsets_meta);
+        assert_eq!(dev, dev_meta);
+        // Cross-check variance against explicit two-pass sum of squares.
+        let mut sq = 0.0f64;
+        let mut n = 0usize;
+        for ((&s, &m), &in_scale) in scores.iter().zip(&modalities).zip(&sets) {
+            if in_scale {
+                let d = f64::from(s) - offsets[m as usize];
+                sq += d * d;
+                n += 1;
+            }
+        }
+        let expected_dev = (sq / n as f64).sqrt().max(0.02);
+        assert!((dev - expected_dev).abs() < 1e-12, "dev={dev} expected={expected_dev}");
     }
 }

@@ -234,7 +234,10 @@ impl Queue {
         let job = jobs.pop_front().unwrap();
         let overtaken = match &job {
             Job::Search { req, .. } => jobs.iter().any(|later| {
-                matches!(later, Job::Search { req: newer, .. } if newer.query != req.query)
+                matches!(
+                    later,
+                    Job::Search { req: newer, .. } if newer.query != req.query || newer.meaning == req.meaning
+                )
             }),
             Job::Prewarm { .. } => jobs.iter().any(|later| matches!(later, Job::Prewarm { .. } | Job::Release)),
             Job::Release => false,
@@ -250,11 +253,14 @@ struct ServeChild {
     has_scores: bool,
 }
 impl ServeChild {
-    fn spawn(prog: &OsString, idle_seconds: u64, with_scores: bool) -> Option<Self> {
+    fn spawn(prog: &OsString, idle_seconds: u64, with_scores: bool, keyword_only: bool) -> Option<Self> {
         let mut cmd = Command::new(prog);
         cmd.args(["search", "--serve"]);
         if with_scores {
             cmd.arg("--scores");
+        }
+        if keyword_only {
+            cmd.arg("--keyword-only");
         }
         cmd.args([
             "--limit",
@@ -283,7 +289,9 @@ impl ServeChild {
         let input = child.stdin.take()?;
         let mut output = BufReader::new(child.stdout.take()?);
         let ready = read_line_timeout(&mut output, Duration::from_secs(5))?;
-        if ready["serving"].as_str() != Some("search") {
+        if ready["serving"].as_str() != Some("search")
+            || (keyword_only && ready["keyword_only"].as_bool() != Some(true))
+        {
             let _ = child.kill();
             let _ = child.wait();
             return None;
@@ -391,12 +399,20 @@ fn oneshot_search(
 
 struct Owner {
     serve: Option<ServeChild>,
+    keyword_serve: Option<ServeChild>,
     scores_supported: Option<bool>,
+    keyword_serve_supported: Option<bool>,
     down_until: Option<Instant>,
 }
 impl Owner {
     fn new() -> Self {
-        Self { serve: None, scores_supported: None, down_until: None }
+        Self {
+            serve: None,
+            keyword_serve: None,
+            scores_supported: None,
+            keyword_serve_supported: None,
+            down_until: None,
+        }
     }
     fn ensure_serve(&mut self, idle_seconds: u64, force: bool) -> Option<&mut ServeChild> {
         if self.serve.as_mut().is_some_and(|s| !s.alive()) {
@@ -413,16 +429,16 @@ impl Owner {
         }
         let prog = program()?;
         let started = if self.scores_supported == Some(false) {
-            ServeChild::spawn(&prog, idle_seconds, false)
+            ServeChild::spawn(&prog, idle_seconds, false, false)
         } else {
-            match ServeChild::spawn(&prog, idle_seconds, true) {
+            match ServeChild::spawn(&prog, idle_seconds, true, false) {
                 Some(child) => {
                     self.scores_supported = Some(child.has_scores);
                     Some(child)
                 }
                 None => {
                     // Fallback for Lastbook <= 1.5.4 (before --scores existed).
-                    let fallback = ServeChild::spawn(&prog, idle_seconds, false);
+                    let fallback = ServeChild::spawn(&prog, idle_seconds, false, false);
                     if fallback.is_some() {
                         self.scores_supported = Some(false);
                     }
@@ -439,6 +455,31 @@ impl Owner {
             None
         }
     }
+    fn ensure_keyword_serve(&mut self, idle_seconds: u64) -> Option<&mut ServeChild> {
+        if self.keyword_serve_supported == Some(false) {
+            return None;
+        }
+        if self.keyword_serve.as_mut().is_some_and(|s| !s.alive()) {
+            self.keyword_serve = None;
+        }
+        if self.keyword_serve.is_some() {
+            return self.keyword_serve.as_mut();
+        }
+        if !available() {
+            return None;
+        }
+        let prog = program()?;
+        let try_scores = self.scores_supported != Some(false);
+        let child = ServeChild::spawn(&prog, idle_seconds, try_scores, true);
+        if let Some(child) = child {
+            self.keyword_serve_supported = Some(true);
+            self.keyword_serve = Some(child);
+            self.keyword_serve.as_mut()
+        } else {
+            self.keyword_serve_supported = Some(false);
+            None
+        }
+    }
     fn handle_search(&mut self, req: &Query) -> Option<RawReply> {
         let clean = plain_line(&req.query, MAX_QUERY);
         if clean.is_empty() {
@@ -448,6 +489,20 @@ impl Owner {
             return None;
         }
         let only_video = req.kinds.as_deref().is_some_and(|k| k.len() == 1 && k[0] == "video");
+        if !req.meaning && !only_video {
+            if let Some(child) = self.ensure_keyword_serve(req.idle_seconds) {
+                let has_scores = child.has_scores;
+                let reply = match child.ask(&clean, req.timeout) {
+                    Some(reply) => reply,
+                    None => {
+                        self.keyword_serve = None;
+                        return None;
+                    }
+                };
+                let results = reply["results"].as_array()?.clone();
+                return Some(RawReply { results, has_meaning: false, has_scores });
+            }
+        }
         let use_oneshot = !req.meaning || only_video;
         if use_oneshot {
             let prog = program()?;
@@ -504,6 +559,7 @@ impl Client {
                     Job::Prewarm { .. } => (),
                     Job::Release => {
                         owner.serve = None;
+                        owner.keyword_serve = None;
                     }
                     Job::Search { reply, .. } if overtaken => {
                         let _ = reply.send(None);

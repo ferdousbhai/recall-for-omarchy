@@ -133,36 +133,60 @@ fn rms(samples: &[i16]) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
-    let sum: f64 = samples.iter().map(|sample| (*sample as f64 / 32768.0).powi(2)).sum();
-    (sum / samples.len() as f64).sqrt()
+    let sum: f64 = samples
+        .iter()
+        .map(|&sample| {
+            let v = f64::from(sample);
+            v * v
+        })
+        .sum();
+    (sum / samples.len() as f64).sqrt() / 32768.0
 }
 
 fn write_wav(samples: &[i16], path: &Path) -> std::io::Result<()> {
     let rate = SAMPLE_RATE as u32;
     let bytes = (samples.len() * 2) as u32;
-    let mut data = Vec::with_capacity(44 + samples.len() * 2);
-    data.extend_from_slice(b"RIFF");
-    data.extend_from_slice(&(36 + bytes).to_le_bytes());
-    data.extend_from_slice(b"WAVEfmt ");
-    data.extend_from_slice(&16u32.to_le_bytes());
-    data.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    data.extend_from_slice(&1u16.to_le_bytes()); // mono
-    data.extend_from_slice(&rate.to_le_bytes());
-    data.extend_from_slice(&(rate * 2).to_le_bytes());
-    data.extend_from_slice(&2u16.to_le_bytes());
-    data.extend_from_slice(&16u16.to_le_bytes());
-    data.extend_from_slice(b"data");
-    data.extend_from_slice(&bytes.to_le_bytes());
-    for sample in samples {
-        data.extend_from_slice(&sample.to_le_bytes());
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36 + bytes).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+    header[24..28].copy_from_slice(&rate.to_le_bytes());
+    header[28..32].copy_from_slice(&(rate * 2).to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&bytes.to_le_bytes());
+    let mut file = fs::File::create(path)?;
+    file.write_all(&header)?;
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `samples` is valid for `samples.len() * 2` contiguous bytes in little-endian PCM order.
+        let pcm = unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), samples.len() * 2) };
+        file.write_all(pcm)
     }
-    fs::File::create(path)?.write_all(&data)
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut pcm = Vec::with_capacity(samples.len() * 2);
+        for sample in samples {
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        file.write_all(&pcm)
+    }
 }
 
 /// Decodes the sound of `path` (a recording, or a video's soundtrack) to 16 kHz mono with ffmpeg and cuts it into
 /// windows, reading ffmpeg's output as it comes. Returns the pieces and the duration.
 pub fn audio_windows(path: &Path, window: f64, hop: f64, folder: &Path) -> Result<(Vec<Piece>, f64)> {
     let probe = Probe::of(path)?;
+    audio_windows_with_probe(path, &probe, window, hop, folder)
+}
+
+/// Same as `audio_windows`, reusing an existing `Probe` to avoid spawning `ffprobe` twice on videos.
+pub fn audio_windows_with_probe(path: &Path, probe: &Probe, window: f64, hop: f64, folder: &Path)
+    -> Result<(Vec<Piece>, f64)> {
     if !probe.has_audio {
         return Ok((Vec::new(), 0.0));
     }
@@ -245,6 +269,12 @@ pub struct Keyframes {
 /// it, as an 8×8 RGB thumbnail for the hash and color comparison; the frames that repeat the previous kept one are deleted again.
 pub fn keyframes(path: &Path, interval: f64, max_pixel: u32, max_frames: usize, folder: &Path) -> Result<Keyframes> {
     let probe = Probe::of(path)?;
+    keyframes_with_probe(path, &probe, interval, max_pixel, max_frames, folder)
+}
+
+/// Same as `keyframes`, reusing an existing `Probe` to avoid spawning `ffprobe` twice on videos.
+pub fn keyframes_with_probe(path: &Path, probe: &Probe, interval: f64, max_pixel: u32, max_frames: usize, folder: &Path)
+    -> Result<Keyframes> {
     let duration = probe.duration;
     if duration <= 0.0 || !probe.has_video {
         return Ok(Keyframes { frames: Vec::new(), duration, has_audio: probe.has_audio });
@@ -281,10 +311,16 @@ pub fn keyframes(path: &Path, interval: f64, max_pixel: u32, max_frames: usize, 
         if !frame.exists() {
             break;
         }
-        let gray: Vec<u8> = pixels.as_chunks::<3>().0.iter().map(|rgb|
-            ((rgb[0] as u32 * 299 + rgb[1] as u32 * 587 + rgb[2] as u32 * 114) / 1000) as u8).collect();
-        let color: [i32; 3] = std::array::from_fn(|channel|
-            pixels.as_chunks::<3>().0.iter().map(|rgb| rgb[channel] as i32).sum::<i32>() / 64);
+        let mut gray = [0u8; 64];
+        let mut rgb_sum = [0i32; 3];
+        for (px, rgb) in pixels.as_chunks::<3>().0.iter().enumerate() {
+            let (r, g, b) = (rgb[0] as u32, rgb[1] as u32, rgb[2] as u32);
+            gray[px] = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+            rgb_sum[0] += r as i32;
+            rgb_sum[1] += g as i32;
+            rgb_sum[2] += b as i32;
+        }
+        let color = [rgb_sum[0] / 64, rgb_sum[1] / 64, rgb_sum[2] / 64];
         let hash = average_hash(&gray);
         let similar_color = last_color.map(|previous|
             (0..3).all(|channel| (color[channel] - previous[channel]).abs() < 16)).unwrap_or(false);

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::embed::{Embedder, Embedding, WorkerError, WorkerInfo};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub const API_VERSION: u64 = 1;
@@ -30,33 +31,44 @@ impl From<ExchangeError> for WorkerError {
     }
 }
 
-fn exchange_stream(
+fn exchange_line(
     reader: &mut BufReader<UnixStream>,
     write_buf: &mut Vec<u8>,
+    read_buf: &mut Vec<u8>,
     value: &Value,
-) -> Result<Value, ExchangeError> {
+) -> Result<(), ExchangeError> {
     let transport = |e: std::io::Error| ExchangeError::Transport(WorkerError::Failed(e.to_string()));
     write_buf.clear();
     serde_json::to_writer(&mut *write_buf, value)
         .map_err(|e| ExchangeError::Service(WorkerError::Failed(e.to_string())))?;
     write_buf.push(b'\n');
     reader.get_mut().write_all(write_buf).map_err(transport)?;
-    let mut bytes = Vec::new();
+    read_buf.clear();
     reader
         .take(10_485_761)
-        .read_until(b'\n', &mut bytes)
+        .read_until(b'\n', read_buf)
         .map_err(transport)?;
-    if bytes.is_empty() {
+    if read_buf.is_empty() {
         return Err(ExchangeError::Transport(WorkerError::Failed(
             "Recall service closed the connection".into(),
         )));
     }
-    if bytes.len() > 10_485_760 || bytes.last() != Some(&b'\n') {
+    if read_buf.len() > 10_485_760 || read_buf.last() != Some(&b'\n') {
         return Err(ExchangeError::Transport(WorkerError::Failed(
             "Invalid Recall response".into(),
         )));
     }
-    let reply: Value = serde_json::from_slice(&bytes)
+    Ok(())
+}
+
+fn exchange_stream(
+    reader: &mut BufReader<UnixStream>,
+    write_buf: &mut Vec<u8>,
+    read_buf: &mut Vec<u8>,
+    value: &Value,
+) -> Result<Value, ExchangeError> {
+    exchange_line(reader, write_buf, read_buf, value)?;
+    let reply: Value = serde_json::from_slice(read_buf)
         .map_err(|e| ExchangeError::Service(WorkerError::Failed(e.to_string())))?;
     if reply["api"] != API_VERSION {
         return Err(ExchangeError::Service(WorkerError::Failed(
@@ -65,6 +77,34 @@ fn exchange_stream(
     }
     if let Some(error) = reply["error"].as_str() {
         return Err(ExchangeError::Service(WorkerError::Failed(error.into())));
+    }
+    Ok(reply)
+}
+
+#[derive(Deserialize)]
+struct EmbedReply {
+    api: Option<u64>,
+    error: Option<String>,
+    source: Option<String>,
+    embeddings: Option<Vec<Embedding>>,
+}
+
+fn exchange_embed_stream(
+    reader: &mut BufReader<UnixStream>,
+    write_buf: &mut Vec<u8>,
+    read_buf: &mut Vec<u8>,
+    value: &Value,
+) -> Result<EmbedReply, ExchangeError> {
+    exchange_line(reader, write_buf, read_buf, value)?;
+    let reply: EmbedReply = serde_json::from_slice(read_buf)
+        .map_err(|e| ExchangeError::Service(WorkerError::Failed(e.to_string())))?;
+    if reply.api != Some(API_VERSION) {
+        return Err(ExchangeError::Service(WorkerError::Failed(
+            "Recall service API is unavailable; update Recall".into(),
+        )));
+    }
+    if let Some(error) = reply.error {
+        return Err(ExchangeError::Service(WorkerError::Failed(error)));
     }
     Ok(reply)
 }
@@ -92,30 +132,37 @@ fn is_stale(reader: &BufReader<UnixStream>) -> bool {
 pub fn request(path: &Path, value: &Value, timeout: Duration) -> Result<Value, WorkerError> {
     let mut reader = open_stream(path, timeout)?;
     let mut write_buf = Vec::with_capacity(256);
-    exchange_stream(&mut reader, &mut write_buf, value).map_err(WorkerError::from)
+    let mut read_buf = Vec::new();
+    exchange_stream(&mut reader, &mut write_buf, &mut read_buf, value).map_err(WorkerError::from)
 }
 
 pub struct RemoteEmbedder {
     socket: PathBuf,
     info: WorkerInfo,
+    source: String,
     stream: Option<BufReader<UnixStream>>,
     write_buf: Vec<u8>,
+    read_buf: Vec<u8>,
 }
 impl RemoteEmbedder {
     pub fn new(socket: PathBuf) -> Self {
+        let info = crate::llama::model_info();
+        let source = info.vector_source();
         Self {
             socket,
-            info: crate::llama::model_info(),
+            info,
+            source,
             stream: None,
             write_buf: Vec::with_capacity(256),
+            read_buf: Vec::new(),
         }
     }
-    fn exchange(&mut self, value: &Value, timeout: Duration) -> Result<Value, WorkerError> {
+    fn exchange_embed(&mut self, value: &Value, timeout: Duration) -> Result<EmbedReply, WorkerError> {
         if self.stream.as_ref().is_some_and(is_stale) {
             self.stream = None;
         }
         if let Some(reader) = self.stream.as_mut() {
-            match exchange_stream(reader, &mut self.write_buf, value) {
+            match exchange_embed_stream(reader, &mut self.write_buf, &mut self.read_buf, value) {
                 Ok(reply) => return Ok(reply),
                 Err(ExchangeError::Service(err)) => return Err(err),
                 Err(ExchangeError::Transport(_)) => {
@@ -124,7 +171,8 @@ impl RemoteEmbedder {
             }
         }
         let mut fresh = open_stream(&self.socket, timeout)?;
-        let reply = exchange_stream(&mut fresh, &mut self.write_buf, value).map_err(WorkerError::from)?;
+        let reply = exchange_embed_stream(&mut fresh, &mut self.write_buf, &mut self.read_buf, value)
+            .map_err(WorkerError::from)?;
         self.stream = Some(fresh);
         Ok(reply)
     }
@@ -134,19 +182,20 @@ impl RemoteEmbedder {
         inputs: &[String],
         budget: u32,
     ) -> Result<Vec<Embedding>, WorkerError> {
-        let mut output = Vec::new();
+        let mut output = Vec::with_capacity(inputs.len());
         for batch in inputs.chunks(if kind == "text" { BATCH } else { 8 }) {
-            let reply = self.exchange(
+            let reply = self.exchange_embed(
                 &json!({"api":API_VERSION,"op":"embed","kind":kind,"inputs":batch,"budget":budget}),
                 Duration::from_secs(115),
             )?;
-            if reply["source"] != self.info.vector_source() {
+            if reply.source.as_deref() != Some(self.source.as_str()) {
                 return Err(WorkerError::Failed(
                     "Recall model version changed; restart the engine".into(),
                 ));
             }
-            let embeddings: Vec<Embedding> = serde_json::from_value(reply["embeddings"].clone())
-                .map_err(|e| WorkerError::Failed(e.to_string()))?;
+            let embeddings = reply
+                .embeddings
+                .ok_or_else(|| WorkerError::Failed("Invalid embedding batch".into()))?;
             if embeddings.len() != batch.len() {
                 return Err(WorkerError::Failed("Invalid embedding batch".into()));
             }
@@ -178,9 +227,10 @@ impl Embedder for RemoteEmbedder {
     fn embed_audio(&mut self, paths: &[String]) -> Result<Vec<Embedding>, WorkerError> {
         self.send("audio", paths, 280)
     }
-    // This client owns no model; drop the idle socket connection so the daemon thread can exit.
+    // This client owns no model; drop the idle socket connection and read buffer so the daemon thread can exit.
     fn close(&mut self) {
         self.stream = None;
+        self.read_buf = Vec::new();
     }
 }
 

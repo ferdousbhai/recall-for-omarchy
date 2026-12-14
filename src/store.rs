@@ -115,8 +115,8 @@ impl Store {
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let mut store = Self { directory: directory.to_path_buf(), file, db, scope: None };
         store.migrate()?;
-        // Not part of the schema version: an index made before this table gets it without starting over, and an
-        // earlier Recall opening the index leaves it alone.
+        // Not part of the schema version: indexes made before these additive objects get them without starting over,
+        // and an earlier Recall opening the index leaves them alone.
         let has_kept: bool = store
             .db
             .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kept'", [], |_| Ok(true))
@@ -131,6 +131,18 @@ impl Store {
                         vec BLOB NOT NULL,        -- its vector, as in segments
                         PRIMARY KEY(file, digest)
                     ) WITHOUT ROWID;",
+                )
+            })?;
+        }
+        let has_segments_meta: bool = store
+            .db
+            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'segments_meta'", [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !has_segments_meta {
+            retry_busy(|| {
+                store.db.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS segments_meta ON segments(file, kind, modality);",
                 )
             })?;
         }
@@ -195,6 +207,7 @@ impl Store {
                         vec BLOB                  -- 768 × float16, L2-normalized
                     );
                     CREATE INDEX segments_file ON segments(file);
+                    CREATE INDEX segments_meta ON segments(file, kind, modality);
                     CREATE VIRTUAL TABLE fts USING fts5(name, body, original UNINDEXED, tokenize = \"{TOKENIZER}\");
                     CREATE TABLE kept(
                         file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -574,7 +587,12 @@ impl Store {
         (counts.unfinished, counts.left) = self.unfinished_count()?;
         let in_scope =
             if self.scope.is_none() { String::new() } else { format!(" AND file IN (SELECT id FROM files WHERE 1{scope})") };
-        let sql = format!("SELECT COUNT(*), COUNT(vec) FROM segments WHERE kind != 'name'{in_scope}");
+        // `add_segment` stores `modality = 'none'` iff `vec IS NULL`, so counting via `modality` is answered straight
+        // from the covering `segments_meta` index without touching 1.5 KB vector BLOB pages.
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN modality != 'none' THEN 1 ELSE 0 END), 0) \
+             FROM segments WHERE kind != 'name'{in_scope}"
+        );
         let (segments, vectors): (i64, i64) =
             self.db.query_row(&sql, params_from_iter(values.iter()), |row| Ok((row.get(0)?, row.get(1)?)))?;
         counts.segments = segments as usize;
@@ -711,5 +729,41 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn counts_uses_covering_segments_meta_index_and_matches_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), MAIN_FILE).unwrap();
+        let a = store
+            .insert(&Candidate { path: "/a/doc.txt".into(), kind: FileKind::Doc, size: 10, mtime: 1.0, inode: 1, device: 1 })
+            .unwrap();
+        let b = store
+            .insert(&Candidate { path: "/b/pic.jpg".into(), kind: FileKind::Image, size: 10, mtime: 1.0, inode: 2, device: 1 })
+            .unwrap();
+        let vec = vec![0.1f32; vectors::DIMENSION];
+        store.add_segment(a, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("hi"), Some(&vec)).unwrap();
+        store.add_segment(a, SegmentKind::Ocr, Modality::Text, None, None, None, Some("ocr"), None).unwrap();
+        store.add_segment(b, SegmentKind::Image, Modality::Image, None, None, None, None, Some(&vec)).unwrap();
+
+        let all = store.counts().unwrap();
+        assert_eq!(all.segments, 3);
+        assert_eq!(all.vectors, 2);
+
+        store.set_scope(Some(vec!["/a".into()]));
+        let scoped = store.counts().unwrap();
+        assert_eq!(scoped.segments, 2);
+        assert_eq!(scoped.vectors, 1);
+
+        let plan: String = store
+            .db
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*), COALESCE(SUM(CASE WHEN modality != 'none' THEN 1 ELSE 0 END), 0) \
+                 FROM segments WHERE kind != 'name'",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("COVERING INDEX segments_meta"), "unexpected query plan: {plan}");
     }
 }

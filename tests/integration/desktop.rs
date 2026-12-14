@@ -1258,6 +1258,7 @@ fn lastbook_is_federated_when_installed_and_opens_directly() {
     drop(store);
 
     let open_log = f.dir.path().join("lastbook-open.log");
+    let spawn_log = f.dir.path().join("lastbook-spawns.log");
     let fake_lb = f.dir.path().join("fake-lastbook");
     let script = format!(
         r#"#!/usr/bin/env python3
@@ -1270,7 +1271,10 @@ if args and args[0] == "open":
     sys.exit(0)
 
 if "--serve" in args:
-    print(json.dumps({{"serving": "search", "version": "1.5.5", "limit": 20, "kind": "any", "idle": 120, "scores": "--scores" in args}}), flush=True)
+    kw = "--keyword-only" in args
+    with open({spawn_log:?}, "a") as out:
+        out.write(("keyword" if kw else "meaning") + "\n")
+    print(json.dumps({{"serving": "search", "version": "1.5.5", "limit": 20, "kind": "any", "idle": 120, "scores": "--scores" in args, "keyword_only": kw}}), flush=True)
     for line in sys.stdin:
         q = line.rstrip("\r\n")
         if "burn" in q:
@@ -1282,7 +1286,7 @@ if "--serve" in args:
             res = [
                 {{"doc_id": "biz-noise", "title": "Power Outage Ready Business Toolkit", "publisher": "Ready.gov", "kind": "pdf", "page": 4, "excerpt": "Continuity checklist.", "score": 17.2, "word_coverage": 0.5, "found_by": {{"keyword": 4}}}},
             ]
-        print(json.dumps({{"query": q, "results": res, "meaning": True}}), flush=True)
+        print(json.dumps({{"query": q, "results": res, "meaning": not kw}}), flush=True)
     sys.exit(0)
 sys.exit(1)
 "#
@@ -1358,6 +1362,18 @@ sys.exit(1)
     assert!(excluded["hits"].as_array().unwrap().is_empty(), "{excluded}");
     let shots = f.rpc(json!({"op":"search","query":"treat a burn","kinds":["screenshot"]}));
     assert!(shots["hits"].as_array().unwrap().is_empty(), "{shots}");
+
+    // Repeated keyword-only searches reuse one `lastbook search --serve --keyword-only` process.
+    let kw1 = f.rpc(json!({"op":"search","query":"burn","meaning":false}));
+    assert_eq!(kw1["hits"].as_array().unwrap().len(), 2, "{kw1}");
+    let kw2 = f.rpc(json!({"op":"search","query":"burn","meaning":false}));
+    assert_eq!(kw2["hits"].as_array().unwrap().len(), 2, "{kw2}");
+    let spawns: Vec<String> = fs::read_to_string(&spawn_log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(spawns.iter().filter(|s| s.as_str() == "keyword").count(), 1, "{spawns:?}");
 
     // Opening a Lastbook hit launches `lastbook open -- <doc_id> <page>` directly.
     assert_eq!(f.rpc(json!({"op":"open","hit":burn_hits[1]}))["ok"], true);

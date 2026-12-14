@@ -637,9 +637,9 @@ impl State {
                 if h.stopping {
                     return Ok(false);
                 }
-                writeln!(h.input, "sync")?;
-                writeln!(h.input, "sync code")?;
-                return Ok(true);
+                if writeln!(h.input, "sync").is_ok() && writeln!(h.input, "sync code").is_ok() {
+                    return Ok(true);
+                }
             }
         }
         *holder = None;
@@ -680,7 +680,11 @@ impl State {
                     }
                 }
                 let kind = event["event"].as_str().unwrap_or("");
-                if ["file", "summary", "idle", "pruned", "rest"].contains(&kind) {
+                let sync_changed = kind == "sync"
+                    && ["added", "changed", "moved", "removed"]
+                        .iter()
+                        .any(|field| event[field].as_u64().unwrap_or(0) > 0);
+                if sync_changed || ["file", "summary", "pruned", "rest", "reindex"].contains(&kind) {
                     state.dirty.store(true, Ordering::Release);
                 }
                 status["line"] = json!(match kind {

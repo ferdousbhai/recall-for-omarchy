@@ -262,6 +262,8 @@ typedef struct recall_embedder {
     mtmd_context * media;
     struct llama_batch_ext * batch;
     const struct llama_vocab * vocab;
+    llama_token * token_buf;
+    int32_t token_cap;
     int embedding_size;
     int row_size;            // the width of encoder rows fed to the text model
     int max_tokens;
@@ -280,6 +282,7 @@ static void set_error(char * error, size_t size, const char * format, ...) {
 
 void recall_close(recall_embedder * e) {
     if (!e) return;
+    free(e->token_buf);
     if (e->batch) llama_batch_ext_free(e->batch);
     if (e->media) mtmd_free(e->media);
     if (e->context) llama_free(e->context);
@@ -364,27 +367,32 @@ static int run(recall_embedder * e, float * out, char * error, size_t error_size
     return 0;
 }
 
-// <bos> text <eos>, cut to max_tokens the way transformers cuts (keeping both special tokens). Returns the count.
-static int tokenize(recall_embedder * e, const char * text, llama_token ** tokens_out) {
+// <bos> text <eos>, cut to max_tokens the way transformers cuts (keeping both special tokens). Writes into
+// `e->token_buf` (reused across calls) and returns the count.
+static int tokenize(recall_embedder * e, const char * text) {
     size_t raw_len = strlen(text);
     int32_t length = raw_len > (size_t) INT32_MAX - 8 ? INT32_MAX - 8 : (int32_t) raw_len;
-    int32_t capacity = length + 8;
-    llama_token * tokens = malloc(sizeof(llama_token) * (size_t) capacity);
-    if (!tokens) { *tokens_out = NULL; return 0; }
-    int32_t count = llama_tokenize(e->vocab, text, length, tokens, capacity, true, true);
+    int32_t needed = length + 8;
+    if (needed > e->token_cap) {
+        llama_token * grown = realloc(e->token_buf, sizeof(llama_token) * (size_t) needed);
+        if (!grown) return 0;
+        e->token_buf = grown;
+        e->token_cap = needed;
+    }
+    int32_t count = llama_tokenize(e->vocab, text, length, e->token_buf, e->token_cap, true, true);
     if (count < 0) {
-        capacity = -count;
-        llama_token * resized = realloc(tokens, sizeof(llama_token) * (size_t) capacity);
-        if (!resized) { free(tokens); *tokens_out = NULL; return 0; }
-        tokens = resized;
-        count = llama_tokenize(e->vocab, text, length, tokens, capacity, true, true);
+        int32_t capacity = -count;
+        llama_token * resized = realloc(e->token_buf, sizeof(llama_token) * (size_t) capacity);
+        if (!resized) return 0;
+        e->token_buf = resized;
+        e->token_cap = capacity;
+        count = llama_tokenize(e->vocab, text, length, e->token_buf, e->token_cap, true, true);
     }
     if (count < 0) count = 0;
     if (count > e->max_tokens) {
         count = e->max_tokens;
-        tokens[count - 1] = llama_vocab_eos(e->vocab);
+        e->token_buf[count - 1] = llama_vocab_eos(e->vocab);
     }
-    *tokens_out = tokens;
     return count;
 }
 
@@ -394,23 +402,20 @@ int recall_embed_texts(recall_embedder * e, const char * const * texts, int coun
     reset(e);
     int done = 0;   // inputs written to `out`
     for (int i = 0; i < count; i++) {
-        llama_token * tokens;
-        int n = tokenize(e, texts[i], &tokens);
+        int n = tokenize(e, texts[i]);
         if (e->sequences == MAX_SEQUENCES || (e->sequences > 0 && e->tokens + n > e->max_tokens)) {
             int ran = e->sequences;
-            if (run(e, out + (size_t) done * e->embedding_size, error, error_size)) { free(tokens); return 1; }
+            if (run(e, out + (size_t) done * e->embedding_size, error, error_size)) return 1;
             done += ran;
         }
         begin(e);
         for (int t = 0; t < n; t++) {
-            if (!place(e, llama_batch_ext_add_token(e->batch, e->sequences - 1, tokens[t]))) {
+            if (!place(e, llama_batch_ext_add_token(e->batch, e->sequences - 1, e->token_buf[t]))) {
                 set_error(error, error_size, "batch full");
-                free(tokens);
                 reset(e);
                 return 1;
             }
         }
-        free(tokens);
     }
     if (e->sequences > 0 && run(e, out + (size_t) done * e->embedding_size, error, error_size)) return 1;
     return 0;
@@ -461,56 +466,139 @@ static mtmd_bitmap * load(recall_embedder * e, const char * path, int image, int
     return prefix;
 }
 
-// One image (`image` = 1, with its token budget) or audio file's vector into `out`. Returns 0 on success.
-int recall_embed_media(recall_embedder * e, const char * path, int image, int budget, float * out,
-                       char * error, size_t error_size) {
-    if (!e->media) { set_error(error, error_size, "this embedder was started text-only"); return 1; }
-    mtmd_bitmap * bitmap = load(e, path, image, budget, error, error_size);
-    if (!bitmap) return 1;
-    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-    mtmd_input_text text = { mtmd_default_marker(), strlen(mtmd_default_marker()), true, true };
-    const mtmd_bitmap * bitmaps[1] = { bitmap };
-    int32_t status = mtmd_tokenize(e->media, chunks, &text, bitmaps, 1);
-    int result = 1;
+static void flush_media(recall_embedder * e, const int * pending, float * out, int * ok_out,
+                        char * errors_out, size_t error_stride) {
+    if (e->sequences <= 0) return;
+    char err[512] = { 0 };
+    int32_t status = llama_process(e->context, LLAMA_PROCESS_TYPE_ENCODE, e->batch);
     if (status != 0) {
-        set_error(error, error_size, "can't tokenize %s (%d)", path, status);
-        goto done;
+        set_error(err, sizeof(err), "llama_process failed (%d)", status);
+        for (int s = 0; s < e->sequences; s++) {
+            int idx = pending[s];
+            ok_out[idx] = 0;
+            set_error(errors_out + (size_t) idx * error_stride, error_stride, "%s", err);
+        }
+        reset(e);
+        return;
+    }
+    for (int s = 0; s < e->sequences; s++) {
+        int idx = pending[s];
+        const float * pooled = llama_get_embeddings_seq(e->context, s);
+        if (!pooled) {
+            ok_out[idx] = 0;
+            set_error(errors_out + (size_t) idx * error_stride, error_stride, "no pooled embedding for input %d", s);
+        } else {
+            memcpy(out + (size_t) idx * (size_t) e->embedding_size, pooled,
+                   sizeof(float) * (size_t) e->embedding_size);
+            ok_out[idx] = 1;
+        }
     }
     reset(e);
-    begin(e);
-    for (size_t index = 0; index < mtmd_input_chunks_size(chunks); index++) {
-        const mtmd_input_chunk * chunk = mtmd_input_chunks_get(chunks, index);
-        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
-            size_t count = 0;
-            const llama_token * tokens = mtmd_input_chunk_get_tokens_text(chunk, &count);
-            for (size_t t = 0; tokens && t < count; t++) {
-                if (!place(e, llama_batch_ext_add_token(e->batch, e->sequences - 1, tokens[t]))) {
-                    set_error(error, error_size, "batch full");
-                    reset(e);
-                    goto done;
+}
+
+// Embeds `count` images (`image` = 1, with `budget`) or audio files into `out` (`count * embedding_size`),
+// packing multiple items into one `llama_process` batch up to `max_tokens` / `MAX_SEQUENCES` while keeping
+// per-file failures isolated in `ok_out` / `errors_out`.
+void recall_embed_media_batch(recall_embedder * e, const char * const * paths, int count, int image, int budget,
+                              float * out, int * ok_out, char * errors_out, size_t error_stride) {
+    if (!e->media) {
+        for (int i = 0; i < count; i++) {
+            ok_out[i] = 0;
+            set_error(errors_out + (size_t) i * error_stride, error_stride, "this embedder was started text-only");
+        }
+        return;
+    }
+    reset(e);
+    int pending[MAX_SEQUENCES];
+    const char * marker = mtmd_default_marker();
+    size_t marker_len = strlen(marker);
+    for (int i = 0; i < count; i++) {
+        char * err = errors_out + (size_t) i * error_stride;
+        if (error_stride > 0) err[0] = '\0';
+        ok_out[i] = 0;
+        mtmd_bitmap * bitmap = load(e, paths[i], image, budget, err, error_stride);
+        if (!bitmap) continue;
+        mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+        mtmd_input_text text = { marker, marker_len, true, true };
+        const mtmd_bitmap * bitmaps[1] = { bitmap };
+        int32_t status = mtmd_tokenize(e->media, chunks, &text, bitmaps, 1);
+        if (status != 0) {
+            set_error(err, error_stride, "can't tokenize %s (%d)", paths[i], status);
+            mtmd_input_chunks_free(chunks);
+            mtmd_bitmap_free(bitmap);
+            continue;
+        }
+        size_t n_chunks = mtmd_input_chunks_size(chunks);
+        int total_tokens = 0;
+        int media_chunks = 0;
+        const mtmd_input_chunk * sole_media = NULL;
+        for (size_t index = 0; index < n_chunks; index++) {
+            const mtmd_input_chunk * chunk = mtmd_input_chunks_get(chunks, index);
+            total_tokens += (int) mtmd_input_chunk_get_n_tokens(chunk);
+            if (mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                media_chunks += 1;
+                sole_media = chunk;
+            }
+        }
+        if (total_tokens <= 0 || total_tokens > e->max_tokens) {
+            set_error(err, error_stride, "batch full");
+            mtmd_input_chunks_free(chunks);
+            mtmd_bitmap_free(bitmap);
+            continue;
+        }
+        if (e->sequences == MAX_SEQUENCES || (e->sequences > 0 && e->tokens + total_tokens > e->max_tokens)
+            || (media_chunks > 1 && e->sequences > 0)) {
+            flush_media(e, pending, out, ok_out, errors_out, error_stride);
+        }
+        // Encode the media chunk before mutating `e->batch` so a broken media file never taints queued neighbors.
+        float * pre_encoded = NULL;
+        if (media_chunks == 1) {
+            if (mtmd_encode_chunk(e->media, sole_media) != 0 || !(pre_encoded = mtmd_get_output_embd(e->media))) {
+                set_error(err, error_stride, "the encoder failed on %s", paths[i]);
+                mtmd_input_chunks_free(chunks);
+                mtmd_bitmap_free(bitmap);
+                continue;
+            }
+        }
+        pending[e->sequences] = i;
+        begin(e);
+        int failed = 0;
+        for (size_t index = 0; index < n_chunks && !failed; index++) {
+            const mtmd_input_chunk * chunk = mtmd_input_chunks_get(chunks, index);
+            if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                size_t tcount = 0;
+                const llama_token * tokens = mtmd_input_chunk_get_tokens_text(chunk, &tcount);
+                for (size_t t = 0; tokens && t < tcount; t++) {
+                    if (!place(e, llama_batch_ext_add_token(e->batch, e->sequences - 1, tokens[t]))) {
+                        set_error(err, error_stride, "batch full");
+                        failed = 1;
+                        break;
+                    }
                 }
-            }
-        } else {
-            float * rows;
-            if (mtmd_encode_chunk(e->media, chunk) != 0 || !(rows = mtmd_get_output_embd(e->media))) {
-                set_error(error, error_size, "the encoder failed on %s", path);
-                reset(e);
-                goto done;
-            }
-            size_t count = mtmd_input_chunk_get_n_tokens(chunk);
-            for (size_t row = 0; row < count; row++) {
-                struct llama_embd embd = { rows + row * (size_t) e->row_size, 1, (size_t) e->row_size };   // copied
-                if (!place(e, llama_batch_ext_add_embd(e->batch, e->sequences - 1, embd))) {
-                    set_error(error, error_size, "batch full");
-                    reset(e);
-                    goto done;
+            } else {
+                float * rows = pre_encoded;
+                if (!rows && (mtmd_encode_chunk(e->media, chunk) != 0 || !(rows = mtmd_get_output_embd(e->media)))) {
+                    set_error(err, error_stride, "the encoder failed on %s", paths[i]);
+                    failed = 1;
+                    break;
+                }
+                size_t rcount = mtmd_input_chunk_get_n_tokens(chunk);
+                for (size_t row = 0; row < rcount; row++) {
+                    struct llama_embd embd = { rows + row * (size_t) e->row_size, 1, (size_t) e->row_size }; // copied
+                    if (!place(e, llama_batch_ext_add_embd(e->batch, e->sequences - 1, embd))) {
+                        set_error(err, error_stride, "batch full");
+                        failed = 1;
+                        break;
+                    }
                 }
             }
         }
+        if (failed) {
+            // Only possible if a multi-chunk item failed (flushed solo above) or batch unexpectedly overflowed.
+            reset(e);
+        }
+        mtmd_input_chunks_free(chunks);
+        mtmd_bitmap_free(bitmap);
     }
-    result = run(e, out, error, error_size);
-done:
-    mtmd_input_chunks_free(chunks);
-    mtmd_bitmap_free(bitmap);
-    return result;
+    flush_media(e, pending, out, ok_out, errors_out, error_stride);
 }

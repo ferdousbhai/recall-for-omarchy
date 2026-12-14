@@ -190,6 +190,19 @@ fn protocol_errors_do_not_load_models_or_accept_ambiguous_records() {
 }
 
 #[test]
+fn validation_errors_keep_the_warm_worker_running() {
+    let f = Fixture::new();
+    assert!(f.request(json!({"api":1,"op":"embed","kind":"text","inputs":["alpha"]})).get("error").is_none());
+    assert_eq!(f.starts(), 1);
+    assert!(f.request(json!({"api":2,"op":"embed","kind":"text","inputs":["alpha"]}))["error"].is_string());
+    assert!(f.request(json!({"api":1,"op":"embed","kind":"text","inputs":[]}))["error"].is_string());
+    assert!(f.rank("../escape", json!([]))["error"].is_string());
+    assert!(f.rank("mail", json!([{"id":"a"},{"id":"a"}]))["error"].is_string());
+    assert!(f.request(json!({"api":1,"op":"embed","kind":"text","inputs":["beta"]})).get("error").is_none());
+    assert_eq!(f.starts(), 1, "caller validation errors must not kill the warm worker");
+}
+
+#[test]
 fn rank_cli_chunks_records_without_starting_another_worker() {
     let f = Fixture::new();
     let records: Vec<_> = (0..65)

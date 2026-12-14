@@ -62,8 +62,8 @@ Item {
       active: root.opened
       onCloseRequested: {
         root.opened = false
-        // Lets the daemon drop the search model from memory once nothing is searching.
-        daemon.send("release")
+        // Vectors, the shared encoder, and Lastbook stay warm for encoder_idle_seconds so reopening the panel is
+        // instant, then release automatically when idle.
       }
     }
   }

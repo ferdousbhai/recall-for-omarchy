@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-use crate::image;
 use crate::ocr;
 use crate::text::{self, PageTextProblem, ARABIC};
 use crate::tools::{self, ExtractError, Result};
@@ -112,6 +113,56 @@ pub struct Read {
     pub title: Option<String>,
 }
 
+enum PageTask {
+    Ready(Page),
+    Render {
+        index: usize,
+        page_text: String,
+        garbled: Option<String>,
+        try_arabic_ocr: bool,
+    },
+}
+
+fn render_page_task(document: &PdfFile, task: PageTask, min_text: usize, render_pixels: u32, folder: &Path) -> Option<Page> {
+    let (index, mut page_text, garbled, try_arabic_ocr) = match task {
+        PageTask::Ready(page) => return Some(page),
+        PageTask::Render { index, page_text, garbled, try_arabic_ocr } => (index, page_text, garbled, try_arabic_ocr),
+    };
+    if try_arabic_ocr {
+        if let Some(image) = document.render(index, 2000, folder) {
+            let read = ocr::text(&image).trim().to_string();
+            let _ = std::fs::remove_file(&image);
+            if text::length_chars(&read) >= min_text
+                && PageTextProblem::check(&read).is_none()
+                && read.chars().any(|ch| ARABIC.contains(&(ch as u32)))
+            {
+                return Some(Page { number: index + 1, text: read, image_path: None, ocr: true, garbled: None });
+            }
+        }
+        if text::length_chars(&page_text) >= min_text {
+            return Some(Page { number: index + 1, text: page_text, image_path: None, ocr: false, garbled: None });
+        }
+    }
+    let image = document.render(index, render_pixels, folder)?;
+    // A scan or a slide: its picture has the meaning, and what's written on it comes from OCR, for search by
+    // words as in screenshots. Not for glyph-order pages: OCR can't read them.
+    let mut read = false;
+    if garbled.is_none() {
+        let found = ocr::text(&image).trim().to_string();
+        if text::length_chars(&found) > text::length_chars(&page_text) {
+            page_text = found;
+            read = true;
+        }
+    }
+    Some(Page {
+        number: index + 1,
+        text: page_text,
+        image_path: Some(image.to_string_lossy().into_owned()),
+        ocr: read,
+        garbled,
+    })
+}
+
 /// Reads the pages in `range(page_count)` (from 0). Pages with real text become text; scans and slides are rendered,
 /// and what's written on them comes from OCR, for search by words. Text layers read garbled are replaced: by OCR
 /// where letters were lost (Arabic ligatures), by the rendered page where the words came out in glyph order (Bengali,
@@ -122,61 +173,61 @@ pub fn pages(path: &Path, range: impl FnOnce(usize) -> Range<usize>, min_text: u
     let total = document.page_count;
     let wanted = range(total);
     let wanted = wanted.start.min(total)..wanted.end.min(total);
-    let mut pages = Vec::new();
+    let mut tasks = Vec::with_capacity(wanted.len());
+    let mut render_count = 0usize;
+    let reads_arabic = ocr::reads_arabic();
     for index in wanted {
         let mut page_text = document.text(index).trim().to_string();
-        let mut garbled = None;
         match PageTextProblem::check(&page_text) {
-            Some(PageTextProblem::LostLetters) => {
-                // OCR's reading replaces the text layer only when it's real Arabic.
-                if ocr::reads_arabic() {
-                    if let Some(image) = document.render(index, 2000, folder) {
-                        let read = ocr::text(&image).trim().to_string();
-                        let _ = std::fs::remove_file(&image);
-                        if text::length_chars(&read) >= min_text
-                            && PageTextProblem::check(&read).is_none()
-                            && read.chars().any(|ch| ARABIC.contains(&(ch as u32)))
-                        {
-                            pages.push(Page { number: index + 1, text: read, image_path: None, ocr: true, garbled: None });
-                            continue;
-                        }
-                    }
-                }
-                if text::length_chars(&page_text) >= min_text {
-                    pages.push(Page { number: index + 1, text: page_text, image_path: None, ocr: false, garbled: None });
-                    continue;
-                }
+            Some(PageTextProblem::LostLetters) if reads_arabic => {
+                render_count += 1;
+                tasks.push(PageTask::Render { index, page_text, garbled: None, try_arabic_ocr: true });
+            }
+            Some(PageTextProblem::LostLetters) | None if text::length_chars(&page_text) >= min_text => {
+                tasks.push(PageTask::Ready(Page { number: index + 1, text: page_text, image_path: None, ocr: false, garbled: None }));
             }
             Some(PageTextProblem::GlyphOrder) => {
-                garbled = Some(std::mem::take(&mut page_text));
+                let garbled = Some(std::mem::take(&mut page_text));
+                render_count += 1;
+                tasks.push(PageTask::Render { index, page_text, garbled, try_arabic_ocr: false });
             }
-            None => {
-                if text::length_chars(&page_text) >= min_text {
-                    pages.push(Page { number: index + 1, text: page_text, image_path: None, ocr: false, garbled: None });
-                    continue;
-                }
-            }
-        }
-        let Some(image) = document.render(index, render_pixels, folder) else { continue };
-        // A scan or a slide: its picture has the meaning, and what's written on it comes from OCR, for search by
-        // words as in screenshots. Not for glyph-order pages: OCR can't read them.
-        let mut read = false;
-        if garbled.is_none() {
-            let found = ocr::text(&image).trim().to_string();
-            if text::length_chars(&found) > text::length_chars(&page_text) {
-                page_text = found;
-                read = true;
+            _ => {
+                render_count += 1;
+                tasks.push(PageTask::Render { index, page_text, garbled: None, try_arabic_ocr: false });
             }
         }
-        let out = folder.join(format!("{}.png", crate::paths::unique_name()));
-        image::write(&image, &out, true)?;
-        pages.push(Page {
-            number: index + 1,
-            text: page_text,
-            image_path: Some(out.to_string_lossy().into_owned()),
-            ocr: read,
-            garbled,
-        });
     }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4)
+        .min(render_count);
+    let pages: Vec<Page> = if workers <= 1 {
+        tasks
+            .into_iter()
+            .filter_map(|task| render_page_task(&document, task, min_text, render_pixels, folder))
+            .collect()
+    } else {
+        let next = AtomicUsize::new(0);
+        let tasks_ref: Vec<Mutex<Option<PageTask>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
+        let results: Vec<Mutex<Option<Page>>> = (0..tasks_ref.len()).map(|_| Mutex::new(None)).collect();
+        let document_ref = &document;
+        std::thread::scope(|scope| {
+            let run = || loop {
+                let slot = next.fetch_add(1, Ordering::Relaxed);
+                if slot >= tasks_ref.len() {
+                    break;
+                }
+                let task = tasks_ref[slot].lock().unwrap().take().unwrap();
+                let page = render_page_task(document_ref, task, min_text, render_pixels, folder);
+                *results[slot].lock().unwrap() = page;
+            };
+            for _ in 1..workers {
+                scope.spawn(run);
+            }
+            run();
+        });
+        results.into_iter().filter_map(|slot| slot.into_inner().unwrap()).collect()
+    };
     Ok(Read { pages, total, title: document.title })
 }
