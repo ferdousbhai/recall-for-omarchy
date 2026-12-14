@@ -68,9 +68,12 @@ Gotchas:
 | `Esc` | Close panel (prompts on unsaved settings; second `Esc` keeps editing) |
 
 ```bash
-recall search "payment error" --kind screenshot --limit 5
+recall files --kind screenshot --after 2026-03-01 --limit 20
+recall search "payment error" --kind screenshot --folder ~/Pictures --limit 5
+recall search '"early termination" AND indemnity' --fts --kind pdf --per-file 3
 recall search "retry with exponential backoff" --code
-recall text 123 --code
+recall text 123 --context 1
+recall segments ~/Documents/contract.pdf --from 12 --to 15 --text
 recall status
 recall doctor
 recall skill install

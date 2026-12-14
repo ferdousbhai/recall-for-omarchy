@@ -108,6 +108,66 @@ fn strong_hits(hits: &[Value]) -> usize {
     }
 }
 
+fn parse_folder_opt(value: &Value, roots: &[String]) -> Result<Option<String>> {
+    let Some(raw) = value.get("folder").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let s = raw.as_str().context("folder must be a path string")?;
+    let expanded = paths::expand(s);
+    if !expanded.is_absolute() || s.contains('\0') {
+        bail!("folder must be an absolute path");
+    }
+    let standardized = paths::standardize(&expanded).to_string_lossy().into_owned();
+    // Keep the standardized path when it sits under a configured root as written (e.g. a symlinked root);
+    // otherwise fall back to canonical path so symlinks pointing into a root still match indexed rows.
+    if roots
+        .iter()
+        .any(|r| standardized == *r || recall::folders::is_inside(&standardized, r))
+    {
+        return Ok(Some(standardized));
+    }
+    let resolved = fs::canonicalize(&expanded)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(standardized);
+    Ok(Some(resolved))
+}
+
+fn parse_bound_opt(value: &Value, key: &str, end_of_day: bool) -> Result<Option<f64>> {
+    let Some(raw) = value.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if let Some(n) = raw.as_f64() {
+        if !n.is_finite() {
+            bail!("Invalid {key} timestamp");
+        }
+        return Ok(Some(n));
+    }
+    let s = raw.as_str().with_context(|| format!("{key} must be a date string"))?;
+    Ok(Some(recall::searcher::parse_timestamp(s, end_of_day)?))
+}
+
+fn parse_kinds_opt(value: &Value, code: bool) -> Result<Option<Vec<String>>> {
+    let Some(kinds) = value.get("kinds").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if code
+        || !kinds.as_array().is_some_and(|a| {
+            a.iter()
+                .all(|k| k.as_str().is_some_and(|s| SEARCH_KINDS.contains(&s)))
+        })
+    {
+        bail!("Invalid kinds or code/kind combination");
+    }
+    Ok(Some(
+        kinds
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|k| k.as_str().map(String::from))
+            .collect(),
+    ))
+}
+
 struct ConfigState {
     config: Arc<Value>,
     main_scope: Arc<Scope>,
@@ -393,34 +453,37 @@ impl State {
                 if !(1..=100).contains(&limit) {
                     bail!("Invalid limit");
                 }
-                let meaning = value["meaning"].as_bool().unwrap_or(true);
+                let fts = value["fts"].as_bool().unwrap_or(false);
+                let meaning = !fts && value["meaning"].as_bool().unwrap_or(true);
                 let allow_lastbook = value["lastbook"].as_bool().unwrap_or(true);
                 let code = recall::model::code_query::text(query).is_some();
                 let lastbook_only = recall::model::lastbook_query::text(query);
-                let kinds: Option<Vec<String>> = if let Some(kinds) = value.get("kinds") {
-                    if code
-                        || !kinds.as_array().is_some_and(|a| {
-                            a.iter().all(|k| {
-                                k.as_str().is_some_and(|s| SEARCH_KINDS.contains(&s))
-                            })
-                        })
-                    {
-                        bail!("Invalid kinds or code/kind combination");
-                    }
-                    Some(
-                        kinds
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .filter_map(|k| k.as_str().map(String::from))
-                            .collect(),
-                    )
-                } else {
-                    None
-                };
                 let config = self.config_snapshot();
+                let active_roots = folders(&config, if code { "code_roots" } else { "roots" });
+                let kinds = parse_kinds_opt(value, code)?;
+                let folder = parse_folder_opt(value, &active_roots)?;
+                let after = parse_bound_opt(value, "after", false)?;
+                let before = parse_bound_opt(value, "before", true)?;
+                if let (Some(a), Some(b)) = (after, before) {
+                    if a > b {
+                        bail!("--after must not be later than --before");
+                    }
+                }
+                let per_file = value
+                    .get("per_file")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_u64().context("Invalid per_file"))
+                    .transpose()?
+                    .unwrap_or(1);
+                if !(1..=20).contains(&per_file) {
+                    bail!("per_file must be between 1 and 20");
+                }
+                let local_only_filter = folder.is_some() || after.is_some() || before.is_some() || fts || per_file > 1;
                 let idle = config["encoder_idle_seconds"].as_u64().unwrap_or(120);
                 if let Some(lb_query) = lastbook_only {
+                    if local_only_filter {
+                        bail!("Cannot combine --lastbook with --folder, --after, --before, --fts, or --per-file");
+                    }
                     if lb_query.is_empty()
                         || !allow_lastbook
                         || !super::lastbook::kinds_compatible(kinds.as_deref())
@@ -457,6 +520,7 @@ impl State {
                 }
                 let has_roots = !folders(&config, if code { "code_roots" } else { "roots" }).is_empty();
                 let want_lastbook = !code
+                    && !local_only_filter
                     && allow_lastbook
                     && super::lastbook::available()
                     && super::lastbook::kinds_compatible(kinds.as_deref());
@@ -477,8 +541,23 @@ impl State {
                         })
                     })
                     .flatten();
+                let mut engine_req = value.clone();
+                if let Some(obj) = engine_req.as_object_mut() {
+                    obj.insert("meaning".into(), json!(meaning));
+                    obj.insert("fts".into(), json!(fts));
+                    obj.insert("per_file".into(), json!(per_file));
+                    if let Some(dir) = &folder {
+                        obj.insert("folder".into(), json!(dir));
+                    }
+                    if let Some(a) = after {
+                        obj.insert("after".into(), json!(a));
+                    }
+                    if let Some(b) = before {
+                        obj.insert("before".into(), json!(b));
+                    }
+                }
                 let mut reply = if has_roots {
-                    self.engine_request(value)?
+                    self.engine_request(&engine_req)?
                 } else {
                     json!({"hits":[],"strong":0,"meaning":false,"code":code})
                 };
@@ -570,10 +649,23 @@ impl State {
                 if value["segment"].as_u64().unwrap_or(0) == 0 {
                     bail!("Segment must be positive");
                 }
+                let context = value
+                    .get("context")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_u64().context("Invalid context"))
+                    .transpose()?
+                    .unwrap_or(0);
+                if context > 10 {
+                    bail!("context must be between 0 and 10");
+                }
                 let code = value["code"].as_bool().unwrap_or(false);
                 let config = self.config_snapshot();
                 if folders(&config, if code { "code_roots" } else { "roots" }).is_empty() {
-                    return Ok(json!({"text":null}));
+                    return Ok(if context > 0 {
+                        json!({"text":null,"before":[],"after":[]})
+                    } else {
+                        json!({"text":null})
+                    });
                 }
                 let mut reply = self.engine_request(value)?;
                 let scope = self.scope_snapshot(code);
@@ -583,9 +675,143 @@ impl State {
                 {
                     // Neither the passage nor where it is. The path of one in scope stays, for the command to
                     // say what it read (`say_sources`).
-                    reply["text"] = Value::Null;
-                    if let Some(object) = reply.as_object_mut() {
-                        object.remove("path");
+                    reply = if context > 0 {
+                        json!({"text":null,"before":[],"after":[]})
+                    } else {
+                        json!({"text":null})
+                    };
+                }
+                Ok(reply)
+            }
+            "segments" => {
+                let raw_path = value["path"].as_str().context("Missing path")?;
+                let expanded = paths::expand(raw_path);
+                if !expanded.is_absolute() || raw_path.contains('\0') {
+                    bail!("path must be absolute");
+                }
+                let code = value["code"].as_bool().unwrap_or(false);
+                let from = value
+                    .get("from")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_f64().filter(|n| n.is_finite()).context("Invalid from"))
+                    .transpose()?;
+                let to = value
+                    .get("to")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_f64().filter(|n| n.is_finite()).context("Invalid to"))
+                    .transpose()?;
+                if let (Some(a), Some(b)) = (from, to) {
+                    if a > b {
+                        bail!("--from must not exceed --to");
+                    }
+                }
+                let limit = value
+                    .get("limit")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_u64().context("Invalid limit"))
+                    .transpose()?
+                    .unwrap_or(50);
+                if !(1..=200).contains(&limit) {
+                    bail!("limit must be between 1 and 200");
+                }
+                let include_text = value["include_text"].as_bool().unwrap_or(false);
+                let config = self.config_snapshot();
+                let active_roots = folders(&config, if code { "code_roots" } else { "roots" });
+                if active_roots.is_empty() {
+                    return Ok(json!({"found":false,"path":raw_path,"code":code,"total":0,"segments":[]}));
+                }
+                let scope = self.scope_snapshot(code);
+                let Ok(canonical) = fs::canonicalize(&expanded) else {
+                    return Ok(json!({"found":false,"path":raw_path,"code":code,"total":0,"segments":[]}));
+                };
+                if !scope.contains_canonical(&canonical) {
+                    return Ok(json!({"found":false,"path":raw_path,"code":code,"total":0,"segments":[]}));
+                }
+                let standardized = paths::standardize(&expanded).to_string_lossy().into_owned();
+                let query_path = if active_roots
+                    .iter()
+                    .any(|r| standardized == *r || recall::folders::is_inside(&standardized, r))
+                {
+                    standardized
+                } else {
+                    canonical.to_string_lossy().into_owned()
+                };
+                let mut req = json!({
+                    "op": "segments",
+                    "path": query_path,
+                    "code": code,
+                    "limit": limit,
+                    "include_text": include_text,
+                });
+                if let Some(a) = from {
+                    req["from"] = json!(a);
+                }
+                if let Some(b) = to {
+                    req["to"] = json!(b);
+                }
+                self.engine_request(&req)
+            }
+            "files" => {
+                let code = value["code"].as_bool().unwrap_or(false);
+                let config = self.config_snapshot();
+                let active_roots = folders(&config, if code { "code_roots" } else { "roots" });
+                let kinds = parse_kinds_opt(value, code)?;
+                let folder = parse_folder_opt(value, &active_roots)?;
+                let after = parse_bound_opt(value, "after", false)?;
+                let before = parse_bound_opt(value, "before", true)?;
+                if let (Some(a), Some(b)) = (after, before) {
+                    if a > b {
+                        bail!("--after must not be later than --before");
+                    }
+                }
+                let sort = value
+                    .get("sort")
+                    .filter(|v| !v.is_null())
+                    .map(|v| {
+                        let s = v.as_str().context("sort must be a string")?;
+                        if recall::searcher::FileSort::parse(s).is_none() {
+                            bail!("sort must be recent, oldest, path, or size");
+                        }
+                        Ok(s.to_string())
+                    })
+                    .transpose()?
+                    .unwrap_or_else(|| "recent".to_string());
+                let limit = value
+                    .get("limit")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_u64().context("Invalid limit"))
+                    .transpose()?
+                    .unwrap_or(50);
+                if !(1..=200).contains(&limit) {
+                    bail!("limit must be between 1 and 200");
+                }
+                if active_roots.is_empty() {
+                    return Ok(json!({"total":0,"code":code,"files":[]}));
+                }
+                let mut req = json!({"op": "files", "code": code, "sort": sort, "limit": limit});
+                if let Some(k) = kinds {
+                    req["kinds"] = json!(k);
+                }
+                if let Some(dir) = folder {
+                    req["folder"] = json!(dir);
+                }
+                if let Some(a) = after {
+                    req["after"] = json!(a);
+                }
+                if let Some(b) = before {
+                    req["before"] = json!(b);
+                }
+                let mut reply = self.engine_request(&req)?;
+                let scope = self.scope_snapshot(code);
+                let dropped_and_len = reply["files"].as_array_mut().map(|files| {
+                    let before_len = files.len();
+                    files.retain(|f| f["path"].as_str().is_some_and(|p| scope.contains(Path::new(p))));
+                    (before_len - files.len(), files.len())
+                });
+                if let Some((dropped, remaining)) = dropped_and_len {
+                    if dropped > 0 {
+                        let total = reply["total"].as_u64().unwrap_or(remaining as u64);
+                        reply["total"] = json!(total.saturating_sub(dropped as u64));
                     }
                 }
                 Ok(reply)

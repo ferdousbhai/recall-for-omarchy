@@ -34,8 +34,8 @@ use serde_json::{json, Value};
 use recall::embed::Embedder;
 use recall::folders;
 use recall::llama::LlamaModels;
-use recall::model::{code_query, prompts, FileKind};
-use recall::searcher::{self, Searcher};
+use recall::model::{code_query, prompts, FileKind, SegmentKind};
+use recall::searcher::{self, FileSort, SearchFilter, Searcher, SegmentItem};
 use recall::store::{self, Store};
 use recall::text;
 
@@ -137,6 +137,47 @@ fn strings(value: &Value) -> Vec<String> {
     value.as_array().map(|list| list.iter().filter_map(|item| item.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
+fn segment_location(kind: SegmentKind, loc: Option<f64>, loc_end: Option<f64>) -> String {
+    let Some(loc) = loc else {
+        return if kind == SegmentKind::Ocr { "text in image".into() } else { String::new() };
+    };
+    let end = loc_end.unwrap_or(loc);
+    match kind {
+        SegmentKind::Page | SegmentKind::PageImage => format!("p. {}", loc as u64),
+        SegmentKind::Audio | SegmentKind::Frame => format!("{}:{:02}", loc as u64 / 60, loc as u64 % 60),
+        SegmentKind::Lines => format!("L{}–{}", loc as u64, end as u64),
+        SegmentKind::Chunk => format!("part {}", loc as u64),
+        SegmentKind::Cells => format!("cell {}", loc as u64),
+        SegmentKind::Ocr => "text in image".into(),
+        SegmentKind::Name | SegmentKind::Image => String::new(),
+    }
+}
+
+fn segment_row(seg: &SegmentItem, include_text: bool) -> Value {
+    let mut row = json!({
+        "segment_id": seg.segment_id,
+        "kind": seg.kind.as_str(),
+        "modality": seg.modality.as_str(),
+        "location": segment_location(seg.kind, seg.loc, seg.loc_end),
+    });
+    if let Some(loc) = seg.loc {
+        row["loc"] = loc.into();
+    }
+    if let Some(end) = seg.loc_end {
+        row["loc_end"] = end.into();
+    }
+    if let Some(excerpt) = &seg.excerpt {
+        row["excerpt"] = excerpt.clone().into();
+    }
+    if include_text {
+        row["text"] = match &seg.text {
+            Some(t) => t.clone().into(),
+            None => Value::Null,
+        };
+    }
+    row
+}
+
 impl Service {
     fn has_vectors(&self) -> bool {
         self.searcher.as_ref().is_some_and(|s| s.vectors_loaded)
@@ -211,16 +252,9 @@ impl Service {
                 Ok(json!({"ok": true}))
             }
             Some("search") => self.search(request),
-            Some("text") => {
-                let code = request["code"].as_bool().unwrap_or(false);
-                let segment = request["segment"].as_i64().ok_or_else(|| anyhow!("which segment?"))?;
-                let searcher = if code { self.code_searcher_if_any()? } else { self.main_searcher()? };
-                let (text, path) = match searcher {
-                    Some(searcher) => (searcher.text_of_segment(segment)?, searcher.path_of_segment(segment)?),
-                    None => (None, None),
-                };
-                Ok(json!({"text": text, "path": path}))
-            }
+            Some("text") => self.text(request),
+            Some("segments") => self.segments(request),
+            Some("files") => self.files(request),
             Some("roots") => Ok(json!({"roots": self.root_summaries(request["code"].as_bool().unwrap_or(false))?})),
             Some("rank") => self.rank(request),
             Some("reload") => {
@@ -254,8 +288,9 @@ impl Service {
         if query.is_empty() || !available {
             return Ok(json!({"hits": [], "strong": 0, "meaning": false, "code": code}));
         }
+        let fts = request["fts"].as_bool().unwrap_or(false);
         let mut vector = None;
-        let wants_meaning = request["meaning"].as_bool().unwrap_or(true);
+        let wants_meaning = !fts && request["meaning"].as_bool().unwrap_or(true);
         let searcher = self.searcher_for(code);
         if wants_meaning && (searcher.vector_count() > 0 || !searcher.vectors_loaded) {
             let prompted = if code { prompts::code_query(&query) } else { prompts::query(&query) };
@@ -264,11 +299,22 @@ impl Service {
         let kinds: Option<HashSet<FileKind>> = request["kinds"]
             .as_array()
             .map(|kinds| kinds.iter().filter_map(|kind| kind.as_str().and_then(FileKind::parse)).collect());
+        let folder = request["folder"].as_str().filter(|s| !s.is_empty());
+        let after = request["after"].as_f64();
+        let before = request["before"].as_f64();
+        let per_file = request["per_file"].as_u64().unwrap_or(1).clamp(1, 20) as usize;
         let limit = request["limit"].as_u64().unwrap_or(40) as usize;
         let prefix_last = request["prefix_last"].as_bool().unwrap_or(false);
+        let filter = SearchFilter {
+            kinds: if code { None } else { kinds.as_ref() },
+            folder,
+            after,
+            before,
+            fts,
+            per_file,
+        };
         let searcher = self.searcher_for(code);
-        let hits = searcher.search(&query, vector.as_deref(), if code { None } else { kinds.as_ref() }, limit, 2.0,
-                                   None, prefix_last)?;
+        let hits = searcher.search_filtered(&query, vector.as_deref(), &filter, limit, 2.0, None, prefix_last)?;
         let text_scale = searcher.last_text_scale;
         let (folders, skips) = if code { (&self.code_roots, &self.code_skipped) } else { (&self.roots, &self.skipped) };
         let hits: Vec<_> = hits
@@ -294,6 +340,135 @@ impl Service {
             reply["text_scale"] = json!([offset, std]);
         }
         Ok(reply)
+    }
+
+    fn text(&mut self, request: &Value) -> Result<Value> {
+        let code = request["code"].as_bool().unwrap_or(false);
+        let segment = request["segment"].as_i64().ok_or_else(|| anyhow!("which segment?"))?;
+        let context = request["context"].as_u64().unwrap_or(0).min(10) as usize;
+        let searcher = if code { self.code_searcher_if_any()? } else { self.main_searcher()? };
+        if context == 0 {
+            let (text, path) = match searcher {
+                Some(searcher) => (searcher.text_of_segment(segment)?, searcher.path_of_segment(segment)?),
+                None => (None, None),
+            };
+            return Ok(json!({"text": text, "path": path}));
+        }
+        let Some(ctx) = searcher.and_then(|s| s.text_with_context(segment, context).transpose()).transpose()? else {
+            return Ok(json!({"text": null, "path": null, "before": [], "after": []}));
+        };
+        let mut reply = json!({
+            "segment_id": ctx.segment_id,
+            "path": ctx.path,
+            "kind": ctx.kind.as_str(),
+            "location": segment_location(ctx.kind, ctx.loc, ctx.loc_end),
+            "text": ctx.text,
+            "before": ctx.before.iter().map(|seg| segment_row(seg, true)).collect::<Vec<_>>(),
+            "after": ctx.after.iter().map(|seg| segment_row(seg, true)).collect::<Vec<_>>(),
+        });
+        if let Some(loc) = ctx.loc {
+            reply["loc"] = loc.into();
+        }
+        if let Some(end) = ctx.loc_end {
+            reply["loc_end"] = end.into();
+        }
+        Ok(reply)
+    }
+
+    fn segments(&mut self, request: &Value) -> Result<Value> {
+        let code = request["code"].as_bool().unwrap_or(false);
+        let path = request["path"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("which path?"))?;
+        let from = request["from"].as_f64();
+        let to = request["to"].as_f64();
+        let limit = request["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+        let include_text = request["include_text"].as_bool().unwrap_or(false);
+        let searcher = if code { self.code_searcher_if_any()? } else { self.main_searcher()? };
+        let Some(found) = searcher
+            .and_then(|s| s.file_segments(path, from, to, limit, include_text).transpose())
+            .transpose()?
+        else {
+            return Ok(json!({"found": false, "path": path, "code": code, "total": 0, "segments": []}));
+        };
+        let p = Path::new(&found.path);
+        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let folder = p.parent().unwrap_or(Path::new("")).to_string_lossy().to_string();
+        Ok(json!({
+            "found": true,
+            "path": found.path,
+            "name": name,
+            "folder": folder,
+            "kind": found.kind.as_str(),
+            "modified": found.modified,
+            "size": found.size,
+            "info": found.info,
+            "code": code,
+            "total": found.total,
+            "segments": found.segments.iter().map(|seg| segment_row(seg, include_text)).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn files(&mut self, request: &Value) -> Result<Value> {
+        let code = request["code"].as_bool().unwrap_or(false);
+        let folder = request["folder"].as_str().filter(|s| !s.is_empty());
+        let kinds: Option<HashSet<FileKind>> = request["kinds"]
+            .as_array()
+            .map(|kinds| kinds.iter().filter_map(|kind| kind.as_str().and_then(FileKind::parse)).collect());
+        let after = request["after"].as_f64();
+        let before = request["before"].as_f64();
+        let sort = request["sort"]
+            .as_str()
+            .and_then(FileSort::parse)
+            .unwrap_or(FileSort::Recent);
+        let limit = request["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+        let available = if code { self.code_searcher_if_any()?.is_some() } else { self.main_searcher()?.is_some() };
+        if !available {
+            return Ok(json!({"total": 0, "code": code, "files": []}));
+        }
+        let folders = if code { self.code_roots.clone() } else { self.roots.clone() };
+        let skips = if code { self.code_skipped.clone() } else { self.skipped.clone() };
+        let types = self.types.clone();
+        let searcher = self.searcher_for(code);
+        let (total, files) = searcher.list_files(
+            folder,
+            if code { None } else { kinds.as_ref() },
+            after,
+            before,
+            sort,
+            limit,
+            |path| {
+                let extension = Path::new(path)
+                    .extension()
+                    .map(|ext| ext.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                (folders.is_empty() || folders::is_searched(path, &folders, &skips))
+                    && (code || !types.contains(&extension))
+                    && Path::new(path).exists()
+            },
+        )?;
+        let rows: Vec<Value> = files
+            .into_iter()
+            .map(|f| {
+                let p = Path::new(&f.path);
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let dir = p.parent().unwrap_or(Path::new("")).to_string_lossy().to_string();
+                let mut row = json!({
+                    "path": f.path,
+                    "name": name,
+                    "folder": dir,
+                    "kind": f.kind.as_str(),
+                    "size": f.size,
+                    "modified": f.modified,
+                    "state": f.state,
+                    "info": f.info,
+                    "segments": f.segments,
+                });
+                if let Some(taken) = f.taken {
+                    row["taken"] = taken.into();
+                }
+                row
+            })
+            .collect();
+        Ok(json!({"total": total, "code": code, "files": rows}))
     }
 
     /// How well each of `texts` (a page's sentences, a screenshot's lines) matches the query: the preview marks the

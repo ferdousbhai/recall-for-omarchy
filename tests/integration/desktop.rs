@@ -1384,3 +1384,170 @@ sys.exit(1)
     }
     assert_eq!(fs::read_to_string(&open_log).unwrap(), "open\n--\nclinical-burn\n22\n");
 }
+
+#[test]
+fn closed_loop_cli_filters_fts_segments_files_and_scope_isolation() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::UNIX_EPOCH;
+
+    let mut f = Fixture::new();
+    let root = fs::canonicalize(f.dir.path()).unwrap().join("docs");
+    let tax = root.join("tax");
+    let other = root.join("other");
+    let outside = fs::canonicalize(f.dir.path()).unwrap().join("outside");
+    fs::create_dir_all(&tax).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let jan = recall::searcher::parse_timestamp("2026-01-10T10:00:00Z", false).unwrap();
+    let mar = recall::searcher::parse_timestamp("2026-03-15T10:00:00Z", false).unwrap();
+    let write_at = |path: &std::path::Path, ts: f64| {
+        let file = fs::File::create(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(ts as u64)).unwrap();
+    };
+
+    let contract = tax.join("contract.pdf");
+    let receipt = tax.join("Screenshot_receipt.png");
+    let note = other.join("note.txt");
+    let secret = outside.join("secret.txt");
+    write_at(&contract, mar);
+    write_at(&receipt, jan);
+    write_at(&note, mar);
+    write_at(&secret, mar);
+
+    let mut config: Value = serde_json::from_slice(
+        &fs::read(f.dir.path().join("config/recall/settings.json")).unwrap(),
+    )
+    .unwrap();
+    config["roots"] = json!([root]);
+    fs::write(
+        f.dir.path().join("config/recall/settings.json"),
+        config.to_string(),
+    )
+    .unwrap();
+
+    // Seed SQLite rows with each file's real size/mtime/inode/device so background sync treats them as unchanged.
+    let candidate = |path: &std::path::Path, kind: recall::model::FileKind| {
+        let meta = fs::metadata(path).unwrap();
+        recall::crawler::Candidate {
+            path: path.to_string_lossy().into_owned(),
+            kind,
+            size: meta.len() as i64,
+            mtime: meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9,
+            inode: meta.ino(),
+            device: meta.dev(),
+        }
+    };
+    let store = recall::store::Store::open(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap();
+
+    let pdf_id = store.insert(&candidate(&contract, recall::model::FileKind::Pdf)).unwrap();
+    store
+        .add_segment(pdf_id, recall::model::SegmentKind::Page, recall::model::Modality::Text, Some(1.0), None, Some("p1"), Some("early termination overview"), None)
+        .unwrap();
+    store
+        .add_segment(pdf_id, recall::model::SegmentKind::Page, recall::model::Modality::Text, Some(2.0), None, Some("p2"), Some("early termination requires indemnity notice"), None)
+        .unwrap();
+    store
+        .add_segment(pdf_id, recall::model::SegmentKind::Page, recall::model::Modality::Text, Some(3.0), None, Some("p3"), Some("closing signatures and appendix"), None)
+        .unwrap();
+    let pdf_segs: Vec<i64> = store
+        .db
+        .prepare("SELECT id FROM segments WHERE file = ? AND kind != 'name' ORDER BY loc, id")
+        .unwrap()
+        .query_map([pdf_id], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let (p1, p2, p3) = (pdf_segs[0], pdf_segs[1], pdf_segs[2]);
+    store.finish(pdf_id, "done", None, &recall::store::Info::from([("pages".into(), "3".into())])).unwrap();
+
+    let shot_id = store.insert(&candidate(&receipt, recall::model::FileKind::Screenshot)).unwrap();
+    store
+        .add_segment(shot_id, recall::model::SegmentKind::Ocr, recall::model::Modality::Text, None, None, None, Some("early termination receipt K7Q2LM"), None)
+        .unwrap();
+    store.finish(shot_id, "done", None, &recall::store::Info::new()).unwrap();
+
+    let other_id = store.insert(&candidate(&note, recall::model::FileKind::Doc)).unwrap();
+    store
+        .add_segment(other_id, recall::model::SegmentKind::Chunk, recall::model::Modality::Text, Some(1.0), None, None, Some("early termination indemnity in other folder"), None)
+        .unwrap();
+    store.finish(other_id, "done", None, &recall::store::Info::new()).unwrap();
+
+    let secret_id = store.insert(&candidate(&secret, recall::model::FileKind::Doc)).unwrap();
+    store
+        .add_segment(secret_id, recall::model::SegmentKind::Chunk, recall::model::Modality::Text, Some(1.0), None, None, Some("early termination indemnity top secret"), None)
+        .unwrap();
+    let secret_seg: i64 = store
+        .db
+        .query_row("SELECT id FROM segments WHERE file = ? AND kind != 'name'", [secret_id], |r| r.get(0))
+        .unwrap();
+    store.finish(secret_id, "done", None, &recall::store::Info::new()).unwrap();
+    drop(store);
+
+    f.start();
+
+    let run = |args: &[&str], sources: Option<&std::path::Path>| -> Value {
+        let mut cmd = f.command();
+        cmd.args(args);
+        if let Some(path) = sources {
+            cmd.env("GHOST_SOURCES", path);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "args={args:?} stderr={}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. `recall files` scopes to folder/date and never leaks out-of-scope files.
+    let sources_file = f.dir.path().join("sources.jsonl");
+    let files = run(
+        &["files", "--folder", tax.to_str().unwrap(), "--after", "2026-02-01", "--sort", "recent"],
+        Some(&sources_file),
+    );
+    assert_eq!(files["total"], 1, "{files}");
+    assert_eq!(files["files"][0]["name"], "contract.pdf");
+    let all_files = run(&["files", "--limit", "20"], None);
+    assert_eq!(all_files["total"], 3, "{all_files}");
+    assert!(all_files["files"].as_array().unwrap().iter().all(|v| v["name"] != "secret.txt"));
+
+    // 2. `recall search --fts --folder --per-file` returns exact multi-page matches inside scope only.
+    let fts = run(
+        &[
+            "search", "\"early termination\"", "--fts",
+            "--folder", tax.to_str().unwrap(),
+            "--after", "2026-03-01", "--per-file", "3",
+        ],
+        None,
+    );
+    let hits = fts["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{fts}");
+    assert_eq!(fts["meaning"], false);
+    assert!(hits.iter().all(|h| h["name"] == "contract.pdf"));
+
+    // 3. `recall text <ID> --context 1` returns target + surrounding pages; out-of-scope returns null.
+    let ctx = run(&["text", &p2.to_string(), "--context", "1"], Some(&sources_file));
+    assert_eq!(ctx["segment_id"], p2);
+    assert_eq!(ctx["before"][0]["segment_id"], p1);
+    assert_eq!(ctx["after"][0]["segment_id"], p3);
+    assert!(ctx["after"][0]["text"].as_str().unwrap().contains("appendix"));
+    let leaked_text = run(&["text", &secret_seg.to_string(), "--context", "1"], None);
+    assert!(leaked_text["text"].is_null(), "{leaked_text}");
+    assert!(leaked_text["before"].as_array().unwrap().is_empty());
+
+    // 4. `recall segments <PATH> --from 2 --to 3 --text` reads page slice; out-of-scope returns found: false.
+    let segs = run(
+        &["segments", contract.to_str().unwrap(), "--from", "2", "--to", "3", "--text"],
+        Some(&sources_file),
+    );
+    assert_eq!(segs["found"], true, "{segs}");
+    assert_eq!(segs["total"], 3);
+    assert_eq!(segs["segments"].as_array().unwrap().len(), 2);
+    assert!(segs["segments"][0]["text"].as_str().unwrap().contains("indemnity"));
+    let leaked_segs = run(&["segments", secret.to_str().unwrap(), "--text"], None);
+    assert_eq!(leaked_segs["found"], false, "{leaked_segs}");
+    assert!(leaked_segs["segments"].as_array().unwrap().is_empty());
+
+    // 5. GHOST_SOURCES recorded listed files and read passages.
+    let logged = fs::read_to_string(&sources_file).unwrap();
+    assert!(logged.contains("\"how\":\"listed\""), "{logged}");
+    assert!(logged.contains("\"how\":\"read\""), "{logged}");
+}
