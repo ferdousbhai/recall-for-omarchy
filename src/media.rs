@@ -283,8 +283,9 @@ pub fn keyframes_with_probe(path: &Path, probe: &Probe, interval: f64, max_pixel
     let mut start = 0.5f64.min(duration / 2.0);
     let prefix = crate::paths::unique_name();
     let pattern = folder.join(format!("{prefix}-%06d.jpg"));
+    // `eof_action=pass` keeps a single-frame or short clip from rounding down to zero frames on ffmpeg 6.x.
     let graph = format!(
-        "[0:v]fps=fps={},split=2[big][small];[big]{}[frames];[small]scale=8:8:flags=area,format=rgb24[hashes]",
+        "[0:v]fps=fps={}:eof_action=pass,split=2[big][small];[big]{}[frames];[small]scale=8:8:flags=area,format=rgb24[hashes]",
         1.0 / step,
         image::fit(max_pixel)
     );
