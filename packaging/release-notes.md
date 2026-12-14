@@ -1,7 +1,6 @@
-Recall for Omarchy v0.8.10 hardens the package installer and makes coding-agent skill registration opt-in.
+Recall for Omarchy v0.8.11 refines the search panel hierarchy, tonal contrast, and spacing.
 
-- Release-bound initial package installation: `install.sh` now fetches the signing key and initial package from `v0.8.10` before switching `/etc/pacman.d/recall-for-omarchy*.conf` to signed latest releases for ongoing `omarchy update` (pass `--pin-release` to stay on `v0.8.10`), using the unified atomic `add_signed_repo` implementation shared across the Omarchy app suite.
-- Opt-in coding-agent skill registration: `install.sh` and `recall setup` no longer write `~/.agents/skills/recall` by default. Pass `--with-skill` to `install.sh` or run `recall skill install`; already-installed skills still refresh automatically when the service updates.
+- Refined search panel card framing, result row rhythm, filter pills, and empty-state typography.
 - Install command:
 
   ```
