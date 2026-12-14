@@ -606,9 +606,12 @@ fn setup_and_the_service_leave_a_panel_added_with_omarchy_plugin_add_alone() {
     assert!(commands.contains("omarchy plugin enable ferdousbhai.recall"), "{commands}");
     assert!(home.join(".local/bin/recall").is_file());
 
-    // The restarted service refreshes what setup copied (the skill), and still not the checkout. It sees to the
-    // panel before the skill, so a refreshed skill means the panel's turn has passed.
+    // `recall setup` leaves coding-agent skill registration opt-in; the restarted service refreshes
+    // an already-installed skill, and still not the checkout. It sees to the panel before the skill,
+    // so a refreshed skill means the panel's turn has passed.
     let skill = home.join(".agents/skills/recall/SKILL.md");
+    assert!(!skill.exists(), "setup must not install the coding-agent skill unsolicited");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
     fs::write(&skill, "skill from the previous version").unwrap();
     let mut daemon = Command::new(&installed);
     daemon
@@ -727,9 +730,10 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
     )
     .unwrap();
     let skill = home.join(".agents/skills/recall/SKILL.md");
+    assert!(!skill.exists(), "setup must not install the coding-agent skill unsolicited");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
     fs::write(&skill, "skill from the previous version").unwrap();
     let marker = home.join(".agents/skills/recall/.managed-by-recall");
-    fs::remove_file(&marker).unwrap();
     let mut daemon = Command::new(&installed);
     daemon
         .envs(environment.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))

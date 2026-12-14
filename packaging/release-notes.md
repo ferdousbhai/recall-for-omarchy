@@ -1,14 +1,13 @@
-Recall for Omarchy v0.8.9 fixes cross-modal ranking so photos, videos, and audio compete fairly against long documents and chats.
+Recall for Omarchy v0.8.10 hardens the package installer and makes coding-agent skill registration opt-in.
 
-- Per-modality z-score spread: EmbeddingGemma-2 image and audio cosine scores sit in a 15-30% tighter spread than text scores, so dividing every modality by one pooled standard deviation compressed photo and audio ranks downward. Modalities with at least 20 vectors now normalize by their own spread (still clamped at `0.02` so bunched-up scores never inflate).
-- Segment-local word coverage: multi-word queries now measure word coverage per matching segment plus the file name instead of unioning words scattered hundreds of pages apart across a whole book or chat log, preventing long text files from claiming an unearned `+2.0` keyword bonus over visual matches.
-- Stronger kind hints: queries that name a kind (`photos of ...`, `video of ...`, `screenshot of ...`) now boost matching file kinds by `+2.0` instead of `+1.0`, matching the keyword weight.
-- Install command (`install.sh` is unchanged, so it stays pinned to `v0.8.7`):
+- Release-bound initial package installation: `install.sh` now fetches the signing key and initial package from `v0.8.10` before switching `/etc/pacman.d/recall-for-omarchy*.conf` to signed latest releases for ongoing `omarchy update` (pass `--pin-release` to stay on `v0.8.10`), using the unified atomic `add_signed_repo` implementation shared across the Omarchy app suite.
+- Opt-in coding-agent skill registration: `install.sh` and `recall setup` no longer write `~/.agents/skills/recall` by default. Pass `--with-skill` to `install.sh` or run `recall skill install`; already-installed skills still refresh automatically when the service updates.
+- Install command:
 
   ```
   sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-    curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.8.7/install.sh &&
-    echo "9ea35228410c9cc275d723bbde98d3abf640c2dd41802706e47227cb2a1d1af0  $f" | sha256sum -c && bash "$f"'
+    curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.8.10/install.sh &&
+    echo "e393c7b630f84bc7d06860f4557c26a0da7816203aa9ac155a262f0fb204df78  $f" | sha256sum -c && bash "$f"'
   ```
 
 Based on pdstn12/Recall (MIT), inspired by ARahim3/DigUp.

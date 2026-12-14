@@ -361,7 +361,6 @@ pub(super) fn desktop() -> Result<()> {
             shell_quote(&shell)
         ),
     )?;
-    skill()?;
     if !config_path().exists() {
         save_config(&defaults())?;
     }

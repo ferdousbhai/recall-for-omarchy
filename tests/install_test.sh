@@ -79,6 +79,7 @@ exit 0
 STUB
 cat >"$work/bin/curl" <<'STUB'
 #!/bin/sh
+echo "curl $*" >>"$CURL_LOG"
 while [ $# -gt 0 ]; do [ "$1" = -o ] && : >"$2"; shift; done
 STUB
 cat >"$work/bin/uname" <<'STUB'
@@ -106,19 +107,19 @@ STUB
 fingerprint=$(sed -n 's/^SIGNING_KEY_FINGERPRINT=//p' install.sh)
 printf '#!/bin/sh\necho "pub:u:4096:1:A89CA1A6A1E74251:1:::u:::scESC:"\necho "fpr:::::::::%s:"\n' "$fingerprint" >"$work/bin/gpg"
 chmod 755 "$work/bin/"*
-export PATH="$work/bin:$PATH" PACMAN_LOG="$work/pacman.log" SETUP_LOG="$work/setup.log" SUDO_USER=root
+export PATH="$work/bin:$PATH" PACMAN_LOG="$work/pacman.log" CURL_LOG="$work/curl.log" SETUP_LOG="$work/setup.log" SUDO_USER=root
 
 # A fresh scratch /etc, /root, /run/user and home for each scenario.
 setup() {
   local s="$work/scene"
   umount -q /etc/pacman.conf /etc/pacman.d /root /sys/firmware 2>/dev/null || true
-  rm -rf "${s:?}" "${work:?}/home" "${work:?}/run-user/4242" "$PACMAN_LOG" "$SETUP_LOG"
+  rm -rf "${s:?}" "${work:?}/home" "${work:?}/run-user/4242" "$PACMAN_LOG" "$CURL_LOG" "$SETUP_LOG"
   mkdir -p "$s/pacman.d" "$s/root/.config/omarchy/hooks/pre-refresh-pacman.d" "$alice_home"
   printf '[options]\nArchitecture = auto\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n' >"$s/pacman.conf"
   mount --bind "$s/pacman.conf" /etc/pacman.conf
   mount --bind "$s/pacman.d" /etc/pacman.d
   mount --bind "$s/root" /root
-  touch "$SETUP_LOG"
+  touch "$SETUP_LOG" "$CURL_LOG"
 }
 # Usage: firmware <device-tree model, or empty for no device tree>
 firmware() {
@@ -138,23 +139,30 @@ hooks=/root/.config/omarchy/hooks/pre-refresh-pacman.d
 installed() { grep -E '^(pacman -Syu|omarchy-pkg-add) ' "$PACMAN_LOG" | tail -1 | sed -E 's/^(pacman -Syu --needed --noconfirm|omarchy-pkg-add) //'; }
 count_include() { grep -cxF "Include = /etc/pacman.d/$1.conf" /etc/pacman.conf || true; }
 
+release_tag=$(sed -n 's/^RELEASE_TAG=//p' install.sh)
 setup
 bash install.sh >"$work/out" 2>&1
 check "install.sh installs recall-for-omarchy" [ "$(installed)" = "recall-for-omarchy" ]
-check "the repository config is written" grep -qx 'Server = https://github.com/ferdousbhai/recall-for-omarchy/releases/latest/download' /etc/pacman.d/recall-for-omarchy.conf
+check "initial key fetch uses the pinned release" grep -q "releases/download/$release_tag/recall-for-omarchy-signing-key.asc" "$CURL_LOG"
+check "the repository config switches to latest for ongoing updates" grep -qx 'Server = https://github.com/ferdousbhai/recall-for-omarchy/releases/latest/download' /etc/pacman.d/recall-for-omarchy.conf
 check "the repository requires signatures" grep -qx 'SigLevel = Required DatabaseRequired' /etc/pacman.d/recall-for-omarchy.conf
 check "the Include line is added" [ "$(count_include recall-for-omarchy)" = 1 ]
 check "the Omarchy hook is installed" [ -x "$hooks/recall-for-omarchy" ]
 check "as root with no desktop user, setup is left to the user" grep -q 'as your desktop user: recall setup' "$work/out"
 check "as root with no desktop user, nothing runs setup" [ ! -s "$SETUP_LOG" ]
 check "updates come through omarchy update" grep -q 'omarchy update' "$work/out"
+check "by default, the skill is opt-in and only hinted" grep -qx 'Optional coding-agent skill: recall skill install' "$work/out"
 bash install.sh --yes >/dev/null 2>&1
 check "re-running (with the old --yes) keeps one Include line" [ "$(count_include recall-for-omarchy)" = 1 ]
 check "on Omarchy it never runs pacman -Syu (Omarchy's update guard aborts it)" not grep -q '^pacman -Syu' "$PACMAN_LOG"
 # omarchy-pkg-add only adds what is missing, so an installed Recall is then brought to the repository's version.
 check "on Omarchy an installed Recall is brought up to date, after omarchy-pkg-add" \
   [ "$(grep -E '^(omarchy-pkg-add|pacman -S ) ?' "$PACMAN_LOG" | tail -2 | tr '\n' '|')" = 'omarchy-pkg-add recall-for-omarchy|pacman -S --needed --noconfirm recall-for-omarchy|' ]
-check "as root with no desktop user, the skill is left to the user" grep -qx 'Agent skill, as your desktop user: recall skill install' "$work/out"
+bash install.sh --with-skill >"$work/out" 2>&1
+check "as root with --with-skill and no desktop user, the skill is left to the user" grep -qx 'Agent skill, as your desktop user: recall skill install' "$work/out"
+setup
+bash install.sh --pin-release >/dev/null 2>&1
+check "--pin-release keeps the repository pinned to this release" grep -qx "Server = https://github.com/ferdousbhai/recall-for-omarchy/releases/download/$release_tag" /etc/pacman.d/recall-for-omarchy.conf
 
 setup
 status=0
@@ -213,7 +221,7 @@ PATH="$work/plain" bash install.sh >"$work/plain.out" 2>&1 || true
 check "without Omarchy it installs in one pacman -Syu" grep -qx 'pacman -Syu --needed --noconfirm recall-for-omarchy' "$PACMAN_LOG"
 check "without Omarchy that is the only install" not grep -q '^pacman -S ' "$PACMAN_LOG"
 
-# The desktop user who ran sudo: setup runs as them, in their systemd session.
+# The desktop user who ran sudo: setup runs as them, in their systemd session; skill is opt-in.
 setup
 session
 SUDO_USER=alice bash install.sh >"$work/out" 2>&1
@@ -221,13 +229,18 @@ check "setup runs as the desktop user" grep -qx 'runuser -u alice -- env XDG_RUN
 check "setup reaches the user's session bus" grep -q '^systemd-run XDG_RUNTIME_DIR=/run/user/4242 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/4242/bus ' "$SETUP_LOG"
 check "setup keeps the keybinding by default" not grep -q RECALL_NO_KEYBINDING "$SETUP_LOG"
 check "the installer says it is done" grep -q '^Done' "$work/out"
-check "the agent skill is installed as the desktop user, in their home" grep -qx "runuser -u alice -- env HOME=$alice_home PATH=$PATH:/usr/bin recall skill install" "$SETUP_LOG"
-check "the skill's command got that home" grep -qx "recall skill install HOME=$alice_home" "$SETUP_LOG"
-check "the installer says where the skill is" grep -qx "Coding agents have Recall's skill: $alice_home/.agents/skills/recall" "$work/out"
+check "without --with-skill, the agent skill is not installed" not grep -q 'recall skill install' "$SETUP_LOG"
+check "without --with-skill, the installer prints the opt-in hint" grep -qx 'Optional coding-agent skill: recall skill install' "$work/out"
+setup
+session
+SUDO_USER=alice bash install.sh --with-skill >"$work/out" 2>&1
+check "with --with-skill, the agent skill is installed as the desktop user, in their home" grep -qx "runuser -u alice -- env HOME=$alice_home PATH=$PATH:/usr/bin recall skill install" "$SETUP_LOG"
+check "with --with-skill, the skill's command got that home" grep -qx "recall skill install HOME=$alice_home" "$SETUP_LOG"
+check "with --with-skill, the installer says where the skill is" grep -qx "Coding agents have Recall's skill: $alice_home/.agents/skills/recall" "$work/out"
 setup
 session
 status=0
-SUDO_USER=alice STUB_SKILL_STATUS=1 bash install.sh >"$work/out" 2>&1 || status=$?
+SUDO_USER=alice STUB_SKILL_STATUS=1 bash install.sh --with-skill >"$work/out" 2>&1 || status=$?
 check "a refused skill does not fail the installer" [ "$status" = 0 ]
 check "a refused skill is said, with how to see why" grep -qx 'The agent skill was not installed. To see why: recall skill install' "$work/out"
 check "a refused skill still leaves setup to run" grep -q '/usr/bin/recall setup$' "$SETUP_LOG"
@@ -247,11 +260,11 @@ echo '{"roots":[]}' >"$alice_home/.config/recall/settings.json"
 echo index >"$alice_home/.local/share/recall/index/index.sqlite"
 find "$alice_home" -type f -exec sha256sum {} + | sort >"$work/before"
 status=0
-SUDO_USER=alice bash install.sh >"$work/out" 2>&1 || status=$?
+SUDO_USER=alice bash install.sh --with-skill >"$work/out" 2>&1 || status=$?
 check "migration: without a session the install still succeeds" [ "$status" = 0 ]
 check "migration: without a session it asks for setup after login" grep -q 'After logging in, run: recall setup' "$work/out"
 check "migration: without a session nothing runs setup" not grep -q 'recall setup' "$SETUP_LOG"
-check "migration: without a session the skill is still installed" grep -qx "recall skill install HOME=$alice_home" "$SETUP_LOG"
+check "migration: without a session --with-skill still installs the skill" grep -qx "recall skill install HOME=$alice_home" "$SETUP_LOG"
 check "migration: the installer itself leaves the old install, settings and index alone" \
   [ "$(find "$alice_home" -type f -exec sha256sum {} + | sort)" = "$(cat "$work/before")" ]
 session
