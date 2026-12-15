@@ -40,16 +40,59 @@ fn launcher(path: &Path, body: &str) -> Result<()> {
 /// Beside the skill, saying whose it is, as other tools' skills do: what syncs a person's own skills between their
 /// computers (Omacloud) leaves a marked folder to the Recall installed on each.
 const SKILL_MARKER: &str = ".managed-by-recall";
+/// Distinct from `.managed-by-recall`, which pre-0.8.10 installers created automatically.
+/// Daemon upgrades refresh `SKILL.md` only when this explicit opt-in marker is also present.
+const SKILL_OPT_IN_MARKER: &str = ".opted-in-by-recall";
+
+fn ensure_regular_or_missing(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() => bail!("{} exists and is not a regular file", path.display()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn skill() -> Result<Value> {
-    let shared = paths::home().join(".agents/skills/recall");
-    fs::create_dir_all(&shared)?;
-    atomic_write(&shared.join("SKILL.md"), SKILL.as_bytes())?;
-    atomic_write(&shared.join(SKILL_MARKER), b"")?;
-    let codex = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| paths::home().join(".codex"))
+    skill_in(&paths::home(), std::env::var_os("CODEX_HOME").map(PathBuf::from))
+}
+
+fn skill_in(home: &Path, codex_home: Option<PathBuf>) -> Result<Value> {
+    let shared = home.join(".agents/skills/recall");
+    match fs::symlink_metadata(&shared) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(&shared)?,
+        Err(e) => return Err(e.into()),
+        Ok(m) if !m.is_dir() => {
+            bail!(
+                "{} exists and is not a directory; move it aside to let recall install its skill there",
+                shared.display()
+            );
+        }
+        Ok(_) => {
+            let owns = fs::symlink_metadata(shared.join(SKILL_MARKER)).is_ok_and(|m| m.is_file());
+            if !owns && fs::read_dir(&shared)?.next().is_some() {
+                bail!(
+                    "{} exists and was not installed by recall; move it aside to let recall install its skill there",
+                    shared.display()
+                );
+            }
+        }
+    }
+    let skill_path = shared.join("SKILL.md");
+    let marker_path = shared.join(SKILL_MARKER);
+    let opt_in_path = shared.join(SKILL_OPT_IN_MARKER);
+    ensure_regular_or_missing(&marker_path)?;
+    ensure_regular_or_missing(&skill_path)?;
+    ensure_regular_or_missing(&opt_in_path)?;
+    atomic_write(&marker_path, b"")?;
+    atomic_write(&skill_path, SKILL.as_bytes())?;
+    atomic_write(
+        &opt_in_path,
+        b"Explicit opt-in recorded by `recall skill install`. Upgrades may refresh SKILL.md.\n",
+    )?;
+    let codex = codex_home
+        .unwrap_or_else(|| home.join(".codex"))
         .join("skills/recall");
-    let claude = paths::home().join(".claude/skills/recall");
+    let claude = home.join(".claude/skills/recall");
     let mut links = Vec::new();
     for entry in [codex, claude] {
         if entry.symlink_metadata().is_err() {
@@ -58,7 +101,25 @@ pub(super) fn skill() -> Result<Value> {
             links.push(entry);
         }
     }
-    Ok(json!({"installed":shared.join("SKILL.md"),"links":links}))
+    Ok(json!({"installed":skill_path,"links":links}))
+}
+
+fn refresh_skill_in(home: &Path) -> Result<()> {
+    let shared = home.join(".agents/skills/recall");
+    let skill = shared.join("SKILL.md");
+    let marker = shared.join(SKILL_MARKER);
+    let opt_in = shared.join(SKILL_OPT_IN_MARKER);
+    let is_real_dir = fs::symlink_metadata(&shared).is_ok_and(|m| m.is_dir());
+    let is_regular = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    if is_real_dir
+        && is_regular(&marker)
+        && is_regular(&opt_in)
+        && is_regular(&skill)
+        && fs::read(&skill)? != SKILL.as_bytes()
+    {
+        atomic_write(&skill, SKILL.as_bytes())?;
+    }
+    Ok(())
 }
 /// The running Omarchy shell's root (an `omarchy dev link` checkout, say), else $OMARCHY_PATH or /usr/share/omarchy.
 fn shell_root() -> Result<PathBuf> {
@@ -309,17 +370,7 @@ pub(super) fn refresh() -> Result<()> {
     if desktop_file().is_file() {
         install_desktop_entry()?;
     }
-    let skill = paths::home().join(".agents/skills/recall/SKILL.md");
-    if skill.is_file() {
-        if fs::read(&skill)? != SKILL.as_bytes() {
-            atomic_write(&skill, SKILL.as_bytes())?;
-        }
-        // A skill installed before the marker existed gets it now.
-        let marker = skill.with_file_name(SKILL_MARKER);
-        if !marker.exists() {
-            atomic_write(&marker, b"")?;
-        }
-    }
+    refresh_skill_in(&paths::home())?;
     Ok(())
 }
 fn unit(executable: &str) -> String {
@@ -515,5 +566,51 @@ mod tests {
         assert_eq!(after["plugins"], json!(["ferdousbhai.recall", "other.plugin"]));
         assert_eq!(after["disabledPlugins"], json!(["ferdousbhai.recall"]));
         assert!(!migrate_shell_json(&path).unwrap(), "second pass is a no-op");
+    }
+
+    #[test]
+    fn skill_refresh_requires_explicit_opt_in_and_refuses_symlinks_and_unmanaged_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let shared = home.join(".agents/skills/recall");
+        fs::create_dir_all(&shared).unwrap();
+
+        // 1. Unmarked user-authored SKILL.md is neither overwritten nor adopted on refresh or install.
+        fs::write(shared.join("SKILL.md"), "my custom skill\n").unwrap();
+        refresh_skill_in(home).unwrap();
+        assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), "my custom skill\n");
+        assert!(!shared.join(SKILL_MARKER).exists());
+        assert!(!shared.join(SKILL_OPT_IN_MARKER).exists());
+        assert!(skill_in(home, Some(home.join("codex"))).is_err());
+        assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), "my custom skill\n");
+
+        // 2. Legacy `.managed-by-recall` copy without `.opted-in-by-recall` is left untouched on refresh.
+        fs::write(shared.join(SKILL_MARKER), "").unwrap();
+        refresh_skill_in(home).unwrap();
+        assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), "my custom skill\n");
+        assert!(!shared.join(SKILL_OPT_IN_MARKER).exists());
+
+        // 3. Explicit `recall skill install` records opt-in, writes SKILL.md, and enables future refreshes.
+        skill_in(home, Some(home.join("codex"))).unwrap();
+        assert!(shared.join(SKILL_OPT_IN_MARKER).is_file());
+        assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), SKILL);
+        fs::write(shared.join("SKILL.md"), "stale opted-in\n").unwrap();
+        refresh_skill_in(home).unwrap();
+        assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), SKILL);
+
+        // 4. Symlink skill directory is never followed on refresh or install.
+        let sym_home = tempfile::tempdir().unwrap();
+        let outside = sym_home.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("SKILL.md"), "outside\n").unwrap();
+        fs::write(outside.join(SKILL_MARKER), "").unwrap();
+        fs::write(outside.join(SKILL_OPT_IN_MARKER), "opt-in\n").unwrap();
+        let link = sym_home.path().join(".agents/skills/recall");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&outside, &link).unwrap();
+        refresh_skill_in(sym_home.path()).unwrap();
+        assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside\n");
+        assert!(skill_in(sym_home.path(), Some(sym_home.path().join("codex"))).is_err());
+        assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside\n");
     }
 }

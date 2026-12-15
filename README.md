@@ -26,8 +26,8 @@ Omarchy / Arch Linux (`x86_64`, `aarch64`):
 
 ```bash
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.8.10/install.sh &&
-  echo "e393c7b630f84bc7d06860f4557c26a0da7816203aa9ac155a262f0fb204df78  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.8.12/install.sh &&
+  echo "147e08011fb10b6f6e314186f7c7823c905b97af037285c47fe25d0e68ee46ae  $f" | sha256sum -c && bash "$f"'
 ```
 
 Adds the signed pacman repo (pinned signing key in `install.sh`), installs `recall-for-omarchy` (and `vulkan-asahi` on Apple Silicon Linux) from this release, switches the repo to signed latest releases for `omarchy update` (pass `--pin-release` to stay on this release), and runs `recall setup` (user service, panel, marked `Super+Ctrl+Shift+F` block in `~/.config/hypr/bindings.lua`; set `RECALL_NO_KEYBINDING=1` to skip). Coding-agent skill registration is opt-in: pass `--with-skill` to the installer or run `recall skill install`.

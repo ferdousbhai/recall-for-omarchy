@@ -41,7 +41,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 REPO=recall-for-omarchy
-RELEASE_TAG=v0.8.10
+RELEASE_TAG=v0.8.12
 PINNED_RELEASES=https://github.com/ferdousbhai/recall-for-omarchy/releases/download/$RELEASE_TAG
 UPDATES_RELEASES=https://github.com/ferdousbhai/recall-for-omarchy/releases/latest/download
 RELEASES=${RECALL_RELEASES:-$PINNED_RELEASES}
