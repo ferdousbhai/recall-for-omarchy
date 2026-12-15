@@ -33,8 +33,40 @@ pub struct File {
     pub cells: Option<usize>,
 }
 
-/// The model reads 2,048 tokens of an input at most; a single line longer than this is cut here.
-const LONGEST_PIECE: usize = 4000;
+/// Splits a single line longer than `size` characters into pieces of at most `size` characters,
+/// breaking at whitespace in the second half when possible so words stay intact for FTS5 and
+/// semantic search without truncating any text.
+fn split_long_line(line: &str, size: usize) -> Vec<String> {
+    let limit = size.max(1);
+    let mut out = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let mut split_at = rest.len();
+        let mut last_ws: Option<(usize, usize)> = None;
+        for (char_idx, (byte_idx, ch)) in rest.char_indices().enumerate() {
+            if char_idx == limit {
+                split_at = byte_idx;
+                break;
+            }
+            if ch.is_whitespace() {
+                last_ws = Some((byte_idx, char_idx));
+            }
+        }
+        if split_at < rest.len() {
+            if let Some((ws_byte, ws_chars)) = last_ws {
+                if ws_chars > limit / 2 {
+                    split_at = ws_byte;
+                }
+            }
+        }
+        let piece = rest[..split_at].trim_end();
+        if !piece.is_empty() {
+            out.push(piece.to_string());
+        }
+        rest = rest[split_at..].trim_start();
+    }
+    out
+}
 
 pub fn read(path: &Path, options: &IndexOptions) -> Result<File> {
     let data = std::fs::read(path).map_err(|error| ExtractError::Unreadable(error.to_string()))?;
@@ -112,7 +144,8 @@ fn split_lines(text: &str) -> Vec<&str> {
 /// Lines that close a block (shell, Ruby, Lua, Objective-C, the C preprocessor).
 const CLOSERS: [&str; 8] = ["end", "fi", "done", "esac", "@end", "#endif", "end;", "end)"];
 
-/// Stretches of whole lines, each at most `size` characters (a longer line is a stretch of its own). A stretch ends,
+/// Stretches of whole lines, each at most `size` characters (a longer line is split into multiple pieces
+/// pointing at that line so no text is lost from FTS5 or embeddings). A stretch ends,
 /// when it can, where the code does: before a line that starts a new block at the left margin, or after a blank line,
 /// in its last 60%. One that had to stop in the middle of a block hands its last two lines on to the next, so whatever
 /// spans the cut is read whole once.
@@ -194,12 +227,16 @@ pub fn lines(text: &str, size: usize) -> Vec<Piece> {
         while last > start + 1 && blank(last - 1) {
             last -= 1; // blank lines at its end don't count
         }
-        let mut body = lines[start..last].join("\n");
         // `offsets[last] - offsets[start] - 1` is the exact character length of `lines[start..last].join("\n")`.
-        if offsets[last] - offsets[start] - 1 > LONGEST_PIECE {
-            body = body.chars().take(LONGEST_PIECE).collect();
+        // Only a single line (`last == start + 1`) can exceed `size`; split it across pieces pointing at that line
+        // rather than truncating, so soft-wrapped prose/docs keep all text in FTS5 and semantic embeddings.
+        if last == start + 1 && offsets[last] - offsets[start] - 1 > size.max(1) {
+            for chunk in split_long_line(lines[start], size) {
+                pieces.push(Piece { text: chunk, first: start + 1, last });
+            }
+        } else {
+            pieces.push(Piece { text: lines[start..last].join("\n"), first: start + 1, last });
         }
-        pieces.push(Piece { text: body, first: start + 1, last });
         start = if natural { end } else { (end.saturating_sub(2)).max(start + 1) };
     }
     pieces
@@ -692,10 +729,23 @@ mod tests {
     }
 
     #[test]
-    fn a_very_long_line_is_cut_for_the_model() {
+    fn a_very_long_line_is_split_without_dropping_text() {
         let pieces = lines(&format!("let a = 1\n{}\nlet b = 2\n", "y".repeat(9000)), 1800);
-        assert_eq!(pieces.iter().map(|piece| piece.first).collect::<Vec<_>>(), [1, 2, 3]);
-        assert_eq!(pieces[1].text.chars().count(), LONGEST_PIECE);
+        assert_eq!(pieces.iter().map(|piece| piece.first).collect::<Vec<_>>(), [1, 2, 2, 2, 2, 2, 3]);
+        assert_eq!(pieces.iter().map(|piece| piece.last).collect::<Vec<_>>(), [1, 2, 2, 2, 2, 2, 3]);
+        let line2: String = pieces.iter().filter(|p| p.first == 2).map(|p| p.text.as_str()).collect();
+        assert_eq!(line2.len(), 9000);
+        assert!(pieces.iter().all(|p| p.text.chars().count() <= 1800));
+
+        // Soft-wrapped prose paragraph keeps words intact across pieces (including past 4,000 chars).
+        let words: Vec<String> = (0..900).map(|i| format!("token{i:04}")).collect();
+        let paragraph = words.join(" ");
+        assert!(paragraph.len() > 8000);
+        let md_pieces = lines(&paragraph, 1800);
+        assert!(md_pieces.len() >= 5);
+        assert!(md_pieces.iter().all(|p| p.first == 1 && p.last == 1 && p.text.chars().count() <= 1800));
+        let reconstructed = md_pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert_eq!(reconstructed, paragraph);
     }
 
     #[test]

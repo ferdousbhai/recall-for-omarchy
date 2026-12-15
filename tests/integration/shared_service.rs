@@ -227,6 +227,133 @@ fn rank_cli_chunks_records_without_starting_another_worker() {
     );
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["meaning"], true);
+    assert_eq!(reply["total"], 65);
     assert_eq!(reply["hits"].as_array().unwrap().len(), 65);
     assert_eq!(f.starts(), 1);
+}
+
+#[test]
+fn large_valid_batches_oversized_error_frames_and_unbounded_forget_work() {
+    let f = Fixture::new();
+
+    // 1. A valid 32-record batch exceeding the old 1 MiB socket limit (~1.6 MiB JSON) succeeds cleanly.
+    let big_text = format!("alpha {}", "x".repeat(50_000));
+    let big_records: Vec<_> = (0..32)
+        .map(|i| json!({"id": format!("big-{i}"), "title": "alpha", "text": big_text}))
+        .collect();
+    let ranked = f.rank("cli:big", Value::Array(big_records));
+    assert!(ranked.get("error").is_none(), "{ranked}");
+    assert_eq!(ranked["hits"].as_array().unwrap().len(), 32);
+
+    // 2. An oversized request line (> MAX_REQUEST_BYTES) returns a JSON error frame instead of silently closing.
+    {
+        let mut stream = UnixStream::connect(f.dir.path().join("recall-for-omarchy.sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let oversized = format!(
+            "{{\"api\":1,\"op\":\"capabilities\",\"pad\":\"{}\"}}\n",
+            "a".repeat(recall::shared::MAX_REQUEST_BYTES)
+        );
+        let _ = stream.write_all(oversized.as_bytes());
+        let mut line = String::new();
+        let n = BufReader::new(stream).read_line(&mut line).unwrap();
+        assert!(n > 0, "daemon must return a JSON error frame instead of silently closing");
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert!(reply["error"].is_string(), "{reply}");
+    }
+
+    // 3. `records.forget` deletes > 256 IDs in one request and rejects malformed non-array `ids`.
+    let db = rusqlite::Connection::open(f.dir.path().join("index/collections.sqlite")).unwrap();
+    let zero_vec = vec![0u8; 768 * 4];
+    for i in 0..310 {
+        db.execute(
+            "INSERT OR REPLACE INTO vectors(collection, id, source, digest, vector) VALUES(?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params!["bulk:purge", format!("id-{i}"), "src", "dig", &zero_vec],
+        )
+        .unwrap();
+    }
+    let bad = f.request(json!({"api":1,"op":"records.forget","collection":"bulk:purge","ids":"not-an-array"}));
+    assert!(bad["error"].is_string(), "{bad}");
+    let after_bad: i64 = db
+        .query_row("SELECT count(*) FROM vectors WHERE collection='bulk:purge'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after_bad, 310, "malformed non-array ids must not wipe the collection");
+
+    let forget_ids: Vec<String> = (0..300).map(|i| format!("id-{i}")).collect();
+    let ok = f.request(json!({"api":1,"op":"records.forget","collection":"bulk:purge","ids":forget_ids}));
+    assert_eq!(ok["ok"], true, "{ok}");
+    let remaining: i64 = db
+        .query_row("SELECT count(*) FROM vectors WHERE collection='bulk:purge'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 10);
+}
+
+#[test]
+fn rank_cli_returns_all_hits_by_default_and_honors_limit() {
+    let f = Fixture::new();
+    let records: Vec<_> = (0..120)
+        .map(|i| json!({"id": i.to_string(), "title": "item", "text": if i % 2 == 0 { "alpha" } else { "beta" }}))
+        .collect();
+    let run_rank = |extra: &[&str]| -> Value {
+        let mut child = Command::new(f.dir.path().join("recall"))
+            .arg("rank")
+            .args(["cli:many", "alpha"])
+            .args(extra)
+            .env("HOME", f.dir.path())
+            .env("XDG_RUNTIME_DIR", f.dir.path())
+            .env("XDG_CONFIG_HOME", f.dir.path().join("config"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &records).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let all = run_rank(&[]);
+    assert_eq!(all["total"], 120);
+    assert_eq!(all["hits"].as_array().unwrap().len(), 120, "default rank must not truncate at 100");
+
+    let limited = run_rank(&["--limit", "15"]);
+    assert_eq!(limited["total"], 120);
+    assert_eq!(limited["hits"].as_array().unwrap().len(), 15);
+}
+
+#[test]
+fn serve_rank_scores_past_400_texts_and_past_1000_graphemes() {
+    let f = Fixture::new();
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_recall-engine"))
+        .args(["serve", "--index"])
+        .arg(f.dir.path().join("index"))
+        .env("RECALL_SHARED_SOCKET", f.dir.path().join("recall-for-omarchy.sock"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = serve.stdin.take().unwrap();
+    let mut stdout = BufReader::new(serve.stdout.take().unwrap());
+
+    let mut texts: Vec<String> = (0..419).map(|_| "beta".to_string()).collect();
+    // Place "alpha" past grapheme 1,500 in the 420th text so both `.take(400)` and `prefix(1000)` would miss it.
+    texts.push(format!("{} alpha", "beta ".repeat(400)));
+    writeln!(
+        stdin,
+        "{}",
+        json!({"id": 1, "op": "rank", "query": "alpha", "texts": texts})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    let scores = reply["scores"].as_array().unwrap();
+    assert_eq!(scores.len(), 420, "serve rank must score all supplied texts without dropping past 400");
+    assert!(scores[419].as_f64().unwrap() > 0.9, "text past 1,000 graphemes must not be truncated: {}", scores[419]);
+    assert!(scores[0].as_f64().unwrap() < 0.1);
+
+    let _ = writeln!(stdin, "{}", json!({"id": 2, "op": "quit"}));
+    let _ = serve.wait();
 }

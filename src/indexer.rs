@@ -116,7 +116,8 @@ enum Payload {
     /// `read`: the pages read (from 0) of the PDF's `total`.
     Pdf { pages: Vec<pdf::Page>, read: Range<usize>, total: usize, title: Option<String> },
     /// `chunks`: the ones in `read` (from 0) of the document's `total` (counted up to `max_chunks` + 1).
-    Doc { chunks: Vec<String>, read: Range<usize>, total: usize, characters: usize },
+    /// `truncated`: true when extraction itself stopped at the chunk budget (e.g. a huge spreadsheet).
+    Doc { chunks: Vec<String>, read: Range<usize>, total: usize, characters: usize, truncated: bool },
     Audio { pieces: Vec<Piece>, duration: f64 },
     Video { frames: Vec<Piece>, sound: Vec<Piece>, duration: f64 },
     Code(code::File),
@@ -138,6 +139,21 @@ fn clamped(range: Range<usize>, end: usize) -> Range<usize> {
 
 fn stem(path: &str) -> String {
     Path::new(path).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Builds a PDF page embedding prompt without a tighter character heuristic: `llama_shim.c` applies
+/// EmbeddingGemma 2's authoritative 2,048-token window directly, and this caps only at the shared IPC
+/// wire limit (`MAX_TEXT_BYTES`, 64 KiB, well above 2,048 tokens).
+fn pdf_embed_input(title: &str, body: &str) -> String {
+    let mut prompt = prompts::document(Some(title), body);
+    if prompt.len() > crate::shared::MAX_TEXT_BYTES {
+        let mut end = crate::shared::MAX_TEXT_BYTES;
+        while !prompt.is_char_boundary(end) {
+            end -= 1;
+        }
+        prompt.truncate(end);
+    }
+    prompt
 }
 
 pub struct Indexer {
@@ -510,8 +526,9 @@ impl Indexer {
             Payload::Pdf { pages, read, total, title } => {
                 self.pdf(&batch[0], &pages, read, total, title, later).map(|result| results[0] = result)
             }
-            Payload::Doc { chunks, read, total, characters } => {
-                self.doc(&batch[0], &chunks, read, total, characters, later).map(|result| results[0] = result)
+            Payload::Doc { chunks, read, total, characters, truncated } => {
+                self.doc(&batch[0], &chunks, read, total, characters, truncated, later)
+                    .map(|result| results[0] = result)
             }
             Payload::Audio { pieces, duration } => self.audio(&batch[0], &pieces, duration).map(|r| results[0] = r),
             Payload::Video { frames, sound, duration } => {
@@ -613,7 +630,7 @@ impl Indexer {
             let worker = self.full_worker()?;
             let inputs: Vec<String> = word_pages
                 .iter()
-                .map(|page| prompts::document(Some(&title), text::prefix(&page.text, 4000)))
+                .map(|page| pdf_embed_input(&title, &page.text))
                 .collect();
             let vectors = worker.embed_texts(&inputs)?;
             text_vectors = word_pages.iter().map(|page| page.number).zip(vectors).collect();
@@ -621,7 +638,7 @@ impl Indexer {
             image_vectors = worker.embed_images(&images, page_budget)?;
             let inputs: Vec<String> = garbled_pages
                 .iter()
-                .map(|page| prompts::document(Some(&title), text::prefix(page.garbled.as_deref().unwrap_or(""), 4000)))
+                .map(|page| pdf_embed_input(&title, page.garbled.as_deref().unwrap_or("")))
                 .collect();
             garbled_vectors = worker.embed_texts(&inputs)?;
         }
@@ -706,8 +723,9 @@ impl Indexer {
     }
 
     /// Chunks `read` of a document (all of a short one, a step of a long one), the way `pdf` reads pages.
+    #[allow(clippy::too_many_arguments)]
     fn doc(&mut self, file: &FileRecord, chunks: &[String], read: Range<usize>, total: usize, characters: usize,
-           later: bool) -> Result<Outcome> {
+           truncated: bool, later: bool) -> Result<Outcome> {
         if total == 0 {
             self.store.finish(file.id, "skipped", Some("no text"), &Info::new())?;
             return Ok(("skipped".into(), Some("no text".into())));
@@ -736,7 +754,7 @@ impl Indexer {
             }
             let detail = if unread {
                 Some(format!("read to chunk {} of {end}", read.end))
-            } else if end < total {
+            } else if end < total || truncated {
                 Some(format!("the first {end} chunks"))
             } else {
                 None
@@ -950,14 +968,15 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
             }
             FileKind::Doc => {
                 // The chunks are cut the same way every time, so a later step goes on where the last one stopped.
-                let text = docs::text_of(&path)?;
-                let chunks = docs::chunks(&text, 1800, 200, options.max_chunks + 1);
+                let extracted = docs::extract_text(&path, options.max_chunks)?;
+                let chunks = docs::chunks(&extracted.text, docs::CHUNK_SIZE, docs::CHUNK_OVERLAP, options.max_chunks + 1);
                 let read = clamped(job.step.clone().unwrap_or(0..options.doc_step), chunks.len().min(options.max_chunks));
                 Payload::Doc {
                     chunks: chunks[read.clone()].to_vec(),
                     read,
                     total: chunks.len(),
-                    characters: text::length_chars(&text),
+                    characters: text::length_chars(&extracted.text),
+                    truncated: extracted.truncated,
                 }
             }
             FileKind::Audio => {
@@ -1031,4 +1050,22 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
         }
     }
     prepared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_embed_input_keeps_dense_pages_past_4000_graphemes_and_bounds_at_wire_limit() {
+        let dense = format!("{}TAIL_CLAUSE", "word ".repeat(1_800)); // 9,000+ chars
+        let prompt = pdf_embed_input("contract", &dense);
+        assert!(prompt.contains("TAIL_CLAUSE"), "dense 9k-char page must not be truncated at 4,000 chars");
+
+        // Pathological page larger than the 64 KiB wire limit truncates cleanly on a UTF-8 boundary.
+        let giant = "বাংলা ".repeat(15_000);
+        let bounded = pdf_embed_input("giant", &giant);
+        assert!(bounded.len() <= crate::shared::MAX_TEXT_BYTES);
+        assert!(bounded.len() >= crate::shared::MAX_TEXT_BYTES - 16);
+    }
 }

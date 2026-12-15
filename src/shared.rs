@@ -11,6 +11,59 @@ use serde_json::{Value, json};
 
 pub const API_VERSION: u64 = 1;
 pub const BATCH: usize = 32;
+pub const MEDIA_BATCH: usize = 8;
+/// Maximum UTF-8 byte length of a single text input accepted by `embed` and `records.search` (64 KiB, well above
+/// EmbeddingGemma 2's 2,048-token context window).
+pub const MAX_TEXT_BYTES: usize = 65_536;
+/// Maximum UTF-8 byte length of a record ID or title in `records.search`.
+pub const MAX_META_BYTES: usize = 4_096;
+/// Maximum serialized JSON request line accepted by the daemon socket: derived from the largest valid
+/// `BATCH`-record `records.search` / `embed` payload (`32 * (MAX_TEXT_BYTES + 2 * MAX_META_BYTES)`)
+/// with headroom for JSON escaping and framing (8 MiB).
+pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum serialized JSON response line returned by the daemon or engine workers (16 MiB).
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Exact UTF-8 byte length of `s` when serialized as a JSON string by `serde_json`.
+pub fn json_string_len(s: &str) -> usize {
+    let mut len = 2;
+    for &b in s.as_bytes() {
+        len += match b {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+/// Splits `items` into contiguous batches of at most `max_items` elements whose combined serialized bytes stay within
+/// `max_payload_bytes` (always advancing by at least one item so a single oversized item still reaches validation).
+pub fn byte_budgeted_batches<T>(
+    items: &[T],
+    max_items: usize,
+    max_payload_bytes: usize,
+    item_bytes: impl Fn(&T) -> usize,
+) -> Vec<&[T]> {
+    let max_items = max_items.max(1);
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < items.len() {
+        let mut end = start;
+        let mut used = 0usize;
+        while end < items.len() && end - start < max_items {
+            let extra = item_bytes(&items[end]) + usize::from(end > start);
+            if end > start && used.saturating_add(extra) > max_payload_bytes {
+                break;
+            }
+            used = used.saturating_add(extra);
+            end += 1;
+        }
+        batches.push(&items[start..end]);
+        start = end;
+    }
+    batches
+}
 
 pub fn socket_path() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
@@ -45,7 +98,7 @@ fn exchange_line(
     reader.get_mut().write_all(write_buf).map_err(transport)?;
     read_buf.clear();
     reader
-        .take(10_485_761)
+        .take((MAX_RESPONSE_BYTES + 1) as u64)
         .read_until(b'\n', read_buf)
         .map_err(transport)?;
     if read_buf.is_empty() {
@@ -53,7 +106,7 @@ fn exchange_line(
             "Recall service closed the connection".into(),
         )));
     }
-    if read_buf.len() > 10_485_760 || read_buf.last() != Some(&b'\n') {
+    if read_buf.len() > MAX_RESPONSE_BYTES || read_buf.last() != Some(&b'\n') {
         return Err(ExchangeError::Transport(WorkerError::Failed(
             "Invalid Recall response".into(),
         )));
@@ -183,7 +236,9 @@ impl RemoteEmbedder {
         budget: u32,
     ) -> Result<Vec<Embedding>, WorkerError> {
         let mut output = Vec::with_capacity(inputs.len());
-        for batch in inputs.chunks(if kind == "text" { BATCH } else { 8 }) {
+        let max_items = if kind == "text" { BATCH } else { MEDIA_BATCH };
+        let payload_budget = MAX_REQUEST_BYTES.saturating_sub(512);
+        for batch in byte_budgeted_batches(inputs, max_items, payload_budget, |s| json_string_len(s)) {
             let reply = self.exchange_embed(
                 &json!({"api":API_VERSION,"op":"embed","kind":kind,"inputs":batch,"budget":budget}),
                 Duration::from_secs(115),
@@ -286,6 +341,54 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
         assert_eq!(embedder.embed_texts(&["four".into()]).unwrap().len(), 1);
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        embedder.close();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn byte_budgeted_batches_and_json_string_len_bound_oversized_escaped_batches() {
+        for sample in ["", "plain ascii", "quote\"slash\\nl\n\r\t", "\x00\x01\x1f", "বাংলা 😀 café"] {
+            assert_eq!(json_string_len(sample), serde_json::to_string(sample).unwrap().len());
+        }
+        let items = vec!["a".repeat(100), "b".repeat(100), "c".repeat(100), "d".repeat(500)];
+        let batches = byte_budgeted_batches(&items, 32, 250, |s| json_string_len(s));
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(batches[1].len(), 1);
+        assert_eq!(batches[2].len(), 1); // single item over budget still advances
+
+        // End-to-end: 32 strings of 64 KiB control characters expand to ~12 MiB in JSON (> 8 MiB MAX_REQUEST_BYTES),
+        // so RemoteEmbedder must split them into multiple requests each under MAX_REQUEST_BYTES.
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("budget.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        let source = crate::llama::model_info().vector_source();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                assert!(line.len() <= MAX_REQUEST_BYTES, "batch exceeded MAX_REQUEST_BYTES: {}", line.len());
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let count = req["inputs"].as_array().unwrap().len();
+                let embeddings: Vec<Value> = (0..count).map(|_| json!({"vector":[1.0,0.0]})).collect();
+                let reply = json!({"api":API_VERSION,"source":source,"embeddings":embeddings});
+                writeln!(reader.get_mut(), "{reply}").unwrap();
+            }
+        });
+
+        let escaped = "\x01".repeat(MAX_TEXT_BYTES); // 6x JSON expansion (~393 KiB serialized each)
+        let inputs = vec![escaped; BATCH];
+        let mut embedder = RemoteEmbedder::new(sock);
+        let vectors = embedder.embed_texts(&inputs).unwrap();
+        assert_eq!(vectors.len(), BATCH);
+        assert!(requests.load(Ordering::SeqCst) >= 2, "must split heavily escaped batch across multiple frames");
         embedder.close();
         handle.join().unwrap();
     }

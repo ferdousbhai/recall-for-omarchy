@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 const SKILL: &str = include_str!("../../omarchy/skills/recall/SKILL.md");
-const LIMIT: usize = 1_048_576;
 
 pub(super) fn config_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -202,7 +201,7 @@ fn exchange(mut socket: UnixStream, value: &Value) -> Result<Value> {
     socket.set_read_timeout(Some(Duration::from_secs(115)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     write_json_line(&mut socket, value)?;
-    read_json(&mut BufReader::new(socket), 10 * LIMIT)
+    read_json(&mut BufReader::new(socket), recall::shared::MAX_RESPONSE_BYTES)
 }
 pub(super) fn write_json_line(writer: &mut impl Write, value: &Value) -> Result<()> {
     // Serialize into one contiguous buffer so the Unix socket / pipe gets a single write() syscall
@@ -212,15 +211,40 @@ pub(super) fn write_json_line(writer: &mut impl Write, value: &Value) -> Result<
     writer.write_all(&buf)?;
     Ok(())
 }
-pub(super) fn read_json(reader: &mut impl BufRead, limit: usize) -> Result<Value> {
+#[derive(Debug)]
+pub(super) enum ReadJsonError {
+    Eof,
+    Oversized,
+    Invalid(String),
+    Io(std::io::Error),
+}
+pub(super) fn read_json_checked(
+    reader: &mut impl BufRead,
+    limit: usize,
+) -> std::result::Result<Value, ReadJsonError> {
     let mut line = Vec::new();
     reader
         .take((limit + 1) as u64)
-        .read_until(b'\n', &mut line)?;
-    if line.is_empty() || line.len() > limit || line.last() != Some(&b'\n') {
-        bail!("Invalid or oversized JSON response");
+        .read_until(b'\n', &mut line)
+        .map_err(ReadJsonError::Io)?;
+    if line.is_empty() {
+        return Err(ReadJsonError::Eof);
     }
-    Ok(serde_json::from_slice(&line)?)
+    if line.len() > limit {
+        return Err(ReadJsonError::Oversized);
+    }
+    if line.last() != Some(&b'\n') {
+        return Err(ReadJsonError::Invalid("Unterminated JSON message".into()));
+    }
+    serde_json::from_slice(&line).map_err(|err| ReadJsonError::Invalid(format!("Invalid JSON: {err}")))
+}
+pub(super) fn read_json(reader: &mut impl BufRead, limit: usize) -> Result<Value> {
+    match read_json_checked(reader, limit) {
+        Ok(value) => Ok(value),
+        Err(ReadJsonError::Eof | ReadJsonError::Oversized) => bail!("Invalid or oversized JSON response"),
+        Err(ReadJsonError::Invalid(message)) => bail!("{message}"),
+        Err(ReadJsonError::Io(err)) => Err(err.into()),
+    }
 }
 /// Omarchy's command contract: stdout carries only what succeeded, and a failure is one JSON object on stderr,
 /// `{"error": message, "kind": kind}`, with exit status 1. The object is what the output format calls for (JSON by
@@ -238,7 +262,7 @@ fn output(reply: Value) -> Result<i32> {
     println!("{reply}");
     Ok(0)
 }
-const HELP: &str = "recall — local semantic + FTS5 search for media, binary docs, files, code, and Lastbook (JSON output)\n\nCommands:\n  search QUERY [--code] [--lastbook | --no-lastbook] [--kind KIND] [--folder DIR]\n               [--after DATE] [--before DATE] [--limit 1..100] [--per-file 1..20]\n               [--keyword-only | --fts]\n  text SEGMENT_ID [--code] [--context 0..10]\n  segments PATH [--code] [--from N] [--to N] [--limit 1..200] [--text]\n  files [--code] [--folder DIR] [--kind KIND] [--after DATE] [--before DATE]\n        [--sort recent|oldest|path|size] [--limit 1..200]\n  status | doctor | pause | resume\n  capabilities                        shared API and model revision\n  rank COLLECTION QUERY               rank JSON records from stdin (32 MiB maximum)\n  forget COLLECTION                   delete that collection’s cached vectors\n  models [download]                   pinned model manifest with local paths; download the files now\n  settings | toggle\n  config [set KEY JSON_VALUE]\n  skill [install]\n  setup [--skip-ocr]\n  ocr                                 system OCR languages and availability\n\nExit status: 0 success (including no matches), 1 any failure. Results go to stdout; a failure is one JSON object\non stderr, {\"error\": message, \"kind\": \"usage\" | \"unavailable\" | \"service\" | \"failed\"}.\nSearch requires recall-for-omarchy.service and automatically includes Lastbook when installed with a library. Settings opens the native Omarchy panel.";
+const HELP: &str = "recall — local semantic + FTS5 search for media, binary docs, files, code, and Lastbook (JSON output)\n\nCommands:\n  search QUERY [--code] [--lastbook | --no-lastbook] [--kind KIND] [--folder DIR]\n               [--after DATE] [--before DATE] [--limit 1..100] [--per-file 1..20]\n               [--keyword-only | --fts]\n  text SEGMENT_ID [--code] [--context N]\n  segments PATH [--code] [--from N] [--to N] [--limit 1..200] [--text]\n  files [--code] [--folder DIR] [--kind KIND] [--after DATE] [--before DATE]\n        [--sort recent|oldest|path|size] [--limit 1..200] [--offset N]\n  status | doctor | pause | resume\n  capabilities                        shared API and model revision\n  rank COLLECTION QUERY [--limit N]   rank JSON records from stdin (32 MiB maximum)\n  forget COLLECTION                   delete that collection’s cached vectors\n  models [download]                   pinned model manifest with local paths; download the files now\n  settings | toggle\n  config [set KEY JSON_VALUE]\n  skill [install]\n  setup [--skip-ocr]\n  ocr                                 system OCR languages and availability\n\nExit status: 0 success (including no matches), 1 any failure. Results go to stdout; a failure is one JSON object\non stderr, {\"error\": message, \"kind\": \"usage\" | \"unavailable\" | \"service\" | \"failed\"}.\nSearch requires recall-for-omarchy.service and automatically includes Lastbook when installed with a library. Settings opens the native Omarchy panel.";
 
 fn cli_path(raw: &str, label: &str) -> Result<String> {
     if raw.trim().is_empty() || raw.contains('\0') {
@@ -390,14 +414,11 @@ fn payload(args: &[String]) -> Result<Value> {
                         at += 1;
                         let next = args.get(at).context("Option needs a value")?;
                         context = next.parse::<u64>().context("Invalid context")?;
-                        if context > 10 {
-                            bail!("--context must be between 0 and 10");
-                        }
                     }
                     s if s.starts_with('-') => bail!("Unknown option: {s}"),
                     raw => {
                         if id.is_some() {
-                            bail!("Usage: recall text ID [--code] [--context 0..10]");
+                            bail!("Usage: recall text ID [--code] [--context N]");
                         }
                         let parsed = raw.parse::<u64>().context("Invalid segment ID")?;
                         if parsed == 0 {
@@ -409,7 +430,7 @@ fn payload(args: &[String]) -> Result<Value> {
                 at += 1;
             }
             let Some(id) = id else {
-                bail!("Usage: recall text ID [--code] [--context 0..10]");
+                bail!("Usage: recall text ID [--code] [--context N]");
             };
             value = json!({"op":"text", "segment":id, "code":code});
             if context > 0 {
@@ -499,13 +520,14 @@ fn payload(args: &[String]) -> Result<Value> {
             let mut after: Option<(String, f64)> = None;
             let mut before: Option<(String, f64)> = None;
             let mut sort = "recent".to_string();
-            let mut limit = 50u64;
+            let mut limit = recall::searcher::FILES_DEFAULT_LIMIT as u64;
+            let mut offset = 0u64;
             let mut at = 1;
             while at < args.len() {
                 match args[at].as_str() {
                     "--code" => code = true,
                     "--json" => (),
-                    "--kind" | "--folder" | "--after" | "--before" | "--sort" | "--limit" => {
+                    "--kind" | "--folder" | "--after" | "--before" | "--sort" | "--limit" | "--offset" => {
                         let flag = args[at].as_str();
                         at += 1;
                         let next = args.get(at).context("Option needs a value")?;
@@ -536,6 +558,9 @@ fn payload(args: &[String]) -> Result<Value> {
                             "--limit" => {
                                 limit = next.parse::<u64>().context("Invalid limit")?;
                             }
+                            "--offset" => {
+                                offset = next.parse::<u64>().context("Invalid offset")?;
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -543,7 +568,7 @@ fn payload(args: &[String]) -> Result<Value> {
                 }
                 at += 1;
             }
-            if !(1..=200).contains(&limit) || (code && !kinds.is_empty()) {
+            if !(1..=recall::searcher::FILES_MAX_LIMIT as u64).contains(&limit) || (code && !kinds.is_empty()) {
                 bail!("Invalid limit or --code/--kind combination");
             }
             if let (Some((_, a)), Some((_, b))) = (&after, &before) {
@@ -552,6 +577,9 @@ fn payload(args: &[String]) -> Result<Value> {
                 }
             }
             value = json!({"op":"files", "code":code, "sort":sort, "limit":limit});
+            if offset > 0 {
+                value["offset"] = json!(offset);
+            }
             if !kinds.is_empty() {
                 value["kinds"] = json!(kinds);
             }
@@ -593,7 +621,43 @@ pub fn run(args: Vec<String>) -> Result<i32> {
         "capabilities" if args.len() == 1 => {
             output(request(&json!({"api":1,"op":"capabilities"}))?)
         }
-        "rank" if args.len() == 3 => {
+        "rank" => {
+            let mut positional = Vec::new();
+            let mut limit: Option<usize> = None;
+            let mut at = 1;
+            let mut rest_positional = false;
+            while at < args.len() {
+                let arg = &args[at];
+                if rest_positional {
+                    positional.push(arg.clone());
+                } else {
+                    match arg.as_str() {
+                        "--" => rest_positional = true,
+                        "--json" => (),
+                        "--limit" => {
+                            at += 1;
+                            let next = args
+                                .get(at)
+                                .ok_or_else(|| usage("Option needs a value"))?;
+                            let parsed = next
+                                .parse::<usize>()
+                                .map_err(|_| usage("Invalid limit"))?;
+                            if parsed == 0 {
+                                return Err(usage("--limit must be at least 1"));
+                            }
+                            limit = Some(parsed);
+                        }
+                        s if s.starts_with('-') => return Err(usage(format!("Unknown option: {s}"))),
+                        _ => positional.push(arg.clone()),
+                    }
+                }
+                at += 1;
+            }
+            if positional.len() != 2 {
+                return Err(usage("Usage: recall rank COLLECTION QUERY [--limit N]"));
+            }
+            let collection = &positional[0];
+            let query = &positional[1];
             let mut bytes = Vec::new();
             const RECORD_LIMIT: usize = 32 * 1024 * 1024;
             std::io::stdin()
@@ -606,11 +670,32 @@ pub fn run(args: Vec<String>) -> Result<i32> {
             let records = value
                 .as_array()
                 .context("Supply a JSON array of records on stdin")?;
+            let record_sizes: Vec<usize> = records
+                .iter()
+                .map(|r| serde_json::to_vec(r).map(|v| v.len()))
+                .collect::<std::result::Result<_, _>>()?;
+            let indexed_records: Vec<(&Value, usize)> = records.iter().zip(record_sizes).collect();
+            let envelope = 128
+                + recall::shared::json_string_len(collection)
+                + recall::shared::json_string_len(query);
+            let payload_budget = recall::shared::MAX_REQUEST_BYTES.saturating_sub(envelope);
             let mut hits = Vec::new();
-            for batch in records.chunks(32) {
-                let reply = request(
-                    &json!({"api":1,"op":"records.search","collection":args[1],"query":args[2],"records":batch,"limit":32}),
-                )?;
+            for batch in recall::shared::byte_budgeted_batches(
+                &indexed_records,
+                recall::shared::BATCH,
+                payload_budget,
+                |&(_, size)| size,
+            ) {
+                let batch_records: Vec<&Value> = batch.iter().map(|&(r, _)| r).collect();
+                let batch_limit = batch_records.len();
+                let reply = request(&json!({
+                    "api": recall::shared::API_VERSION,
+                    "op": "records.search",
+                    "collection": collection,
+                    "query": query,
+                    "records": batch_records,
+                    "limit": batch_limit,
+                }))?;
                 if reply.get("error").is_some() {
                     return output(reply);
                 }
@@ -628,8 +713,11 @@ pub fn run(args: Vec<String>) -> Result<i32> {
                     .unwrap_or(0.0)
                     .total_cmp(&a["score"].as_f64().unwrap_or(0.0))
             });
-            hits.truncate(100);
-            output(json!({"api":1,"meaning":true,"hits":hits}))
+            let total = hits.len();
+            if let Some(limit) = limit {
+                hits.truncate(limit);
+            }
+            output(json!({"api":1,"meaning":true,"total":total,"hits":hits}))
         }
         "forget" if args.len() == 2 => output(request(
             &json!({"api":1,"op":"records.forget","collection":args[1]}),
@@ -1004,7 +1092,7 @@ impl ClientConnection {
         self.write_buf.push(b'\n');
         let stream = self.reader.get_mut();
         stream.write_all(&self.write_buf)?;
-        read_json(&mut self.reader, 10 * LIMIT)
+        read_json(&mut self.reader, recall::shared::MAX_RESPONSE_BYTES)
     }
     fn send_fresh(conn: &mut Option<ClientConnection>, value: &Value) -> Result<Value> {
         let mut fresh = ClientConnection::open()?;
@@ -1031,7 +1119,7 @@ fn run_client() -> Result<i32> {
         let mut input = std::io::stdin().lock();
         let (lock, cond) = &*reader_inbox;
         loop {
-            match read_json(&mut input, LIMIT) {
+            match read_json(&mut input, recall::shared::MAX_REQUEST_BYTES) {
                 Ok(v) => {
                     lock.lock().unwrap().queue.push_back(Ok(v));
                     cond.notify_one();
@@ -1277,7 +1365,11 @@ mod tests {
             payload(&args(&["text", "42", "--context", "2"])).unwrap(),
             json!({"op":"text","segment":42,"code":false,"context":2})
         );
-        assert!(payload(&args(&["text", "42", "--context", "11"])).is_err());
+        assert_eq!(
+            payload(&args(&["text", "42", "--context", "25"])).unwrap(),
+            json!({"op":"text","segment":42,"code":false,"context":25})
+        );
+        assert!(payload(&args(&["text", "42", "--context", "-1"])).is_err());
         assert_eq!(
             payload(&args(&["segments", "/tmp/a.pdf", "--from", "2", "--to", "5", "--text", "--limit", "10"])).unwrap(),
             json!({"op":"segments","path":"/tmp/a.pdf","code":false,"from":2.0,"to":5.0,"limit":10,"include_text":true})
@@ -1287,6 +1379,11 @@ mod tests {
             payload(&args(&["files", "--folder", "/tmp/tax", "--kind", "pdf", "--after", "2026-01-01", "--sort", "oldest", "--limit", "25"])).unwrap(),
             json!({"op":"files","code":false,"folder":"/tmp/tax","kinds":["pdf"],"after":"2026-01-01","sort":"oldest","limit":25})
         );
+        assert_eq!(
+            payload(&args(&["files", "--limit", "25", "--offset", "50"])).unwrap(),
+            json!({"op":"files","code":false,"sort":"recent","limit":25,"offset":50})
+        );
+        assert!(payload(&args(&["files", "--offset", "-1"])).is_err());
         assert!(payload(&args(&["files", "--sort", "invalid"])).is_err());
         assert!(payload(&args(&["files", "--code", "--kind", "pdf"])).is_err());
     }

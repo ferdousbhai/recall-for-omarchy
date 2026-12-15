@@ -173,7 +173,7 @@ fn matches_in_folded(word: &str, text: &str, folded: &Folded) -> Vec<Range<usize
     let prefix = inflects(word);
     let mut found: Vec<Range<usize>> = Vec::new();
     let mut from = 0;
-    while found.len() < 500 && from + needle.len() <= folded.chars.len() {
+    while from + needle.len() <= folded.chars.len() {
         let Some(offset) = folded.chars[from..].windows(needle.len()).position(|window| window == needle.as_slice())
         else {
             break;
@@ -405,6 +405,8 @@ mod tests {
         assert_eq!(found("cafe", "Le Café du port"), ["Café"]);
         let turkish = "İ".repeat(60) + " son kelime";
         assert_eq!(found("kelime", &turkish), ["kelime"]);
+        let repeated = "alpha ".repeat(650);
+        assert_eq!(matches("alpha", &repeated).len(), 650);
     }
 
     #[test]

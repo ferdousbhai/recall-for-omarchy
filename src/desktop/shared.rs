@@ -184,8 +184,13 @@ impl Owner {
                 let kind = request["kind"].as_str().context("Missing embedding kind")?;
                 if !["text", "image", "audio"].contains(&kind)
                     || inputs.is_empty()
-                    || inputs.len() > if kind == "text" { 32 } else { 8 }
-                    || inputs.iter().any(|s| s.len() > 65536)
+                    || inputs.len()
+                        > if kind == "text" {
+                            recall::shared::BATCH
+                        } else {
+                            recall::shared::MEDIA_BATCH
+                        }
+                    || inputs.iter().any(|s| s.len() > recall::shared::MAX_TEXT_BYTES)
                 {
                     bail!("Invalid embedding batch");
                 }
@@ -244,10 +249,8 @@ impl Owner {
             Some("records.forget") => {
                 let collection = collection(request)?;
                 let db = self.database(config)?;
-                if let Some(ids) = request["ids"].as_array() {
-                    if ids.len() > 256 {
-                        bail!("Too many record IDs");
-                    }
+                if let Some(raw_ids) = request.get("ids").filter(|v| !v.is_null()) {
+                    let ids = raw_ids.as_array().context("ids must be an array")?;
                     let validated: Vec<&str> = ids
                         .iter()
                         .map(|id| id.as_str().context("Invalid record ID"))
@@ -278,21 +281,28 @@ impl Owner {
             .context("Invalid query")?;
         let records = request["records"]
             .as_array()
-            .filter(|v| v.len() <= 32)
-            .context("Supply at most 32 records per batch")?;
-        let limit = request["limit"].as_u64().unwrap_or(10).clamp(1, 32) as usize;
+            .filter(|v| v.len() <= recall::shared::BATCH)
+            .with_context(|| format!("Supply at most {} records per batch", recall::shared::BATCH))?;
+        let limit = request["limit"]
+            .as_u64()
+            .unwrap_or(10)
+            .clamp(1, recall::shared::BATCH as u64) as usize;
         let mut ids = HashSet::new();
         // Validate the whole batch before embedding or changing its cache.
         for record in records {
             let id = record["id"]
                 .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 4096)
+                .filter(|s| !s.is_empty() && s.len() <= recall::shared::MAX_META_BYTES)
                 .context("Invalid record ID")?;
             if !ids.insert(id) {
                 bail!("Duplicate record ID");
             }
-            if record["text"].as_str().is_some_and(|s| s.len() > 65536)
-                || record["title"].as_str().is_some_and(|s| s.len() > 4096)
+            if record["text"]
+                .as_str()
+                .is_some_and(|s| s.len() > recall::shared::MAX_TEXT_BYTES)
+                || record["title"]
+                    .as_str()
+                    .is_some_and(|s| s.len() > recall::shared::MAX_META_BYTES)
             {
                 bail!("Record is too large");
             }

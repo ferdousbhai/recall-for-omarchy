@@ -1560,3 +1560,140 @@ fn closed_loop_cli_filters_fts_segments_files_and_scope_isolation() {
     assert!(logged.contains("\"how\":\"listed\""), "{logged}");
     assert!(logged.contains("\"how\":\"read\""), "{logged}");
 }
+
+#[test]
+fn files_pagination_excludes_symlink_escapes_and_text_context_exceeds_10() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut f = Fixture::new();
+    let root = fs::canonicalize(f.dir.path()).unwrap().join("docs");
+    let outside = fs::canonicalize(f.dir.path()).unwrap().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let mut valid_paths = Vec::new();
+    for i in 0..5 {
+        let p = root.join(format!("doc_{i:02}.txt"));
+        fs::write(&p, format!("valid document {i}")).unwrap();
+        valid_paths.push(p);
+    }
+    let outside_secret = outside.join("secret.txt");
+    fs::write(&outside_secret, "escaped secret").unwrap();
+    // Place symlink alphabetically first so post-truncation filtering would steal a slot on page 1.
+    let escape_link = root.join("aaa_escape.txt");
+    std::os::unix::fs::symlink(&outside_secret, &escape_link).unwrap();
+
+    let mut config: Value = serde_json::from_slice(
+        &fs::read(f.dir.path().join("config/recall/settings.json")).unwrap(),
+    )
+    .unwrap();
+    config["roots"] = json!([root]);
+    fs::write(f.dir.path().join("config/recall/settings.json"), config.to_string()).unwrap();
+
+    let candidate = |path: &std::path::Path| {
+        let meta = fs::metadata(path).unwrap();
+        recall::crawler::Candidate {
+            path: path.to_string_lossy().into_owned(),
+            kind: recall::model::FileKind::Doc,
+            size: meta.len() as i64,
+            mtime: meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9,
+            inode: meta.ino(),
+            device: meta.dev(),
+        }
+    };
+    let store = recall::store::Store::open(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap();
+    // Seed the symlink escape row and the 5 valid files; add 25 pages to doc_00 for --context > 10.
+    let esc_id = store.insert(&candidate(&escape_link)).unwrap();
+    store.finish(esc_id, "done", None, &recall::store::Info::new()).unwrap();
+    let mut doc0_id = 0i64;
+    for (i, path) in valid_paths.iter().enumerate() {
+        let id = store.insert(&candidate(path)).unwrap();
+        if i == 0 {
+            doc0_id = id;
+            for page in 1..=25 {
+                store
+                    .add_segment(
+                        id,
+                        recall::model::SegmentKind::Page,
+                        recall::model::Modality::Text,
+                        Some(page as f64),
+                        None,
+                        None,
+                        Some(&format!("chapter page {page}")),
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        store.finish(id, "done", None, &recall::store::Info::new()).unwrap();
+    }
+    let page_ids: Vec<i64> = store
+        .db
+        .prepare("SELECT id FROM segments WHERE file = ? AND kind != 'name' ORDER BY loc")
+        .unwrap()
+        .query_map([doc0_id], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    drop(store);
+
+    f.start();
+
+    let run = |args: &[&str]| -> Value {
+        let out = f.command().args(args).output().unwrap();
+        assert!(out.status.success(), "args={args:?} stderr={}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Paginate 5 in-scope files in pages of 2; symlink escape must be excluded BEFORE total & slicing.
+    let p0 = run(&["files", "--sort", "path", "--limit", "2", "--offset", "0"]);
+    let p1 = run(&["files", "--sort", "path", "--limit", "2", "--offset", "2"]);
+    let p2 = run(&["files", "--sort", "path", "--limit", "2", "--offset", "4"]);
+    assert_eq!(p0["total"], 5, "{p0}");
+    assert_eq!(p0["offset"], 0);
+    assert_eq!(p0["files"].as_array().unwrap().len(), 2, "symlink escape must not steal a page slot: {p0}");
+    assert_eq!(p1["total"], 5);
+    assert_eq!(p1["offset"], 2);
+    assert_eq!(p1["files"].as_array().unwrap().len(), 2);
+    assert_eq!(p2["total"], 5);
+    assert_eq!(p2["offset"], 4);
+    assert_eq!(p2["files"].as_array().unwrap().len(), 1);
+
+    let names: Vec<String> = [p0, p1, p2]
+        .iter()
+        .flat_map(|page| page["files"].as_array().unwrap().iter())
+        .map(|row| row["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["doc_00.txt", "doc_01.txt", "doc_02.txt", "doc_03.txt", "doc_04.txt"]);
+
+    // `recall text --context 12` works past the old arbitrary ceiling of 10.
+    let mid = page_ids[12];
+    let ctx = run(&["text", &mid.to_string(), "--context", "12"]);
+    assert_eq!(ctx["before"].as_array().unwrap().len(), 12);
+    assert_eq!(ctx["after"].as_array().unwrap().len(), 12);
+
+    // `recall-engine serve` rejects invalid `files` limit instead of silently clamping.
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_recall-engine"))
+        .args(["serve", "--index"])
+        .arg(f.dir.path().join("index"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = serve.stdin.take().unwrap();
+    let mut stdout = BufReader::new(serve.stdout.take().unwrap());
+    writeln!(stdin, "{}", json!({"id": 1, "op": "files", "limit": 201})).unwrap();
+    writeln!(stdin, "{}", json!({"id": 2, "op": "text", "segment": mid, "context": "bad"})).unwrap();
+    writeln!(stdin, "{}", json!({"id": 3, "op": "quit"})).unwrap();
+    stdin.flush().unwrap();
+    let mut r1 = String::new();
+    let mut r2 = String::new();
+    stdout.read_line(&mut r1).unwrap();
+    stdout.read_line(&mut r2).unwrap();
+    let v1: Value = serde_json::from_str(&r1).unwrap();
+    let v2: Value = serde_json::from_str(&r2).unwrap();
+    assert!(v1["error"].is_string(), "serve must reject limit > 200 instead of clamping: {v1}");
+    assert!(v2["error"].is_string(), "serve must reject invalid context instead of clamping: {v2}");
+    let _ = serve.wait();
+}

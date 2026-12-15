@@ -102,7 +102,6 @@ fn estimate(args: &Arguments) -> Result<()> {
             // One line per folder, as soon as it's done (the app's onboarding shows them as they come).
             let rows: Vec<serde_json::Value> = subfolders
                 .iter()
-                .take(500)
                 .map(|(path, part)| {
                     json!({"folder": path, "seconds": part.seconds, "files": files_json(part),
                            "long_files": part.long_files, "later_seconds": part.later_seconds, "bytes": part.bytes})

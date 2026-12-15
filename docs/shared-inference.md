@@ -22,5 +22,5 @@ Owner-only Unix socket: `$XDG_RUNTIME_DIR/recall-for-omarchy.sock` (fallback `/r
 - **`records.search`**: `{api: 1, op: "records.search", collection, query, records, limit}` (max 32 records/batch, max 32 limit). Each record needs unique string `id`, `title`, `text`, plus optional `kind: "image"|"audio"` with absolute local `path`. Returns `{api, meaning: true, source, hits}` or `{error}` (trigger fallback).
   - **Authorization boundary**: Always pass the caller's fresh authorized record set; Recall only scores and returns supplied IDs, keeping account/album/date filtering in the caller. Validate returned IDs against the supplied set.
   - **Cache**: Keyed by `collection` (`[A-Za-z0-9-_.:]`, <=128 chars). Stores vectors, IDs, source fingerprints, and content digests (never plaintext). Recomputes automatically when content, media metadata, or model changes.
-- **`records.forget`**: Clears cached vectors for `collection`, or only specified `ids` (max 256/request). CLI equivalent: `recall forget COLLECTION`.
-- **`recall rank COLLECTION QUERY`**: Reads a JSON record array on stdin (<=32 MiB), batches `records.search`, and returns top 100 hits without indexing files.
+- **`records.forget`**: Clears cached vectors for `collection`, or only specified `ids`. CLI equivalent: `recall forget COLLECTION`.
+- **`recall rank COLLECTION QUERY [--limit N]`**: Reads a JSON record array on stdin (<=32 MiB), byte-budgets batches of `records.search`, and returns all scored hits (or top `N` with `--limit`) with `total`, without indexing files.

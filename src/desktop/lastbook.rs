@@ -343,7 +343,7 @@ fn read_line_timeout(reader: &mut BufReader<ChildStdout>, timeout: Duration) -> 
             return None;
         }
     }
-    read_json(reader, 2 * LIMIT).ok()
+    read_json(reader, recall::shared::MAX_RESPONSE_BYTES).ok()
 }
 
 fn oneshot_search(

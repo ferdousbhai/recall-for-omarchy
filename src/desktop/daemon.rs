@@ -43,7 +43,7 @@ impl Rpc {
                 bail!("Search worker timed out");
             }
         }
-        read_json(&mut self.output, 10 * LIMIT)
+        read_json(&mut self.output, recall::shared::MAX_RESPONSE_BYTES)
     }
 }
 impl Drop for Rpc {
@@ -655,9 +655,6 @@ impl State {
                     .map(|v| v.as_u64().context("Invalid context"))
                     .transpose()?
                     .unwrap_or(0);
-                if context > 10 {
-                    bail!("context must be between 0 and 10");
-                }
                 let code = value["code"].as_bool().unwrap_or(false);
                 let config = self.config_snapshot();
                 if folders(&config, if code { "code_roots" } else { "roots" }).is_empty() {
@@ -781,14 +778,20 @@ impl State {
                     .filter(|v| !v.is_null())
                     .map(|v| v.as_u64().context("Invalid limit"))
                     .transpose()?
-                    .unwrap_or(50);
-                if !(1..=200).contains(&limit) {
-                    bail!("limit must be between 1 and 200");
+                    .unwrap_or(recall::searcher::FILES_DEFAULT_LIMIT as u64);
+                if !(1..=recall::searcher::FILES_MAX_LIMIT as u64).contains(&limit) {
+                    bail!("limit must be between 1 and {}", recall::searcher::FILES_MAX_LIMIT);
                 }
+                let offset = value
+                    .get("offset")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_u64().context("Invalid offset"))
+                    .transpose()?
+                    .unwrap_or(0);
                 if active_roots.is_empty() {
-                    return Ok(json!({"total":0,"code":code,"files":[]}));
+                    return Ok(json!({"total":0,"offset":offset,"code":code,"files":[]}));
                 }
-                let mut req = json!({"op": "files", "code": code, "sort": sort, "limit": limit});
+                let mut req = json!({"op": "files", "code": code, "sort": sort, "limit": limit, "offset": offset});
                 if let Some(k) = kinds {
                     req["kinds"] = json!(k);
                 }
@@ -1365,18 +1368,41 @@ pub(super) fn run() -> Result<i32> {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut reader = BufReader::new(stream);
-            while let Ok(value) = read_json(&mut reader, LIMIT) {
-                let mut reply = state
-                    .dispatch(&value)
-                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
-                if ["capabilities", "embed", "records.search", "records.forget"]
-                    .contains(&value["op"].as_str().unwrap_or(""))
-                {
-                    reply["api"] = json!(1);
-                }
-                reply["id"] = value.get("id").cloned().unwrap_or(Value::Null);
-                if write_json_line(reader.get_mut(), &reply).is_err() {
-                    break;
+            loop {
+                match read_json_checked(&mut reader, recall::shared::MAX_REQUEST_BYTES) {
+                    Ok(value) => {
+                        let mut reply = state
+                            .dispatch(&value)
+                            .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                        if ["capabilities", "embed", "records.search", "records.forget"]
+                            .contains(&value["op"].as_str().unwrap_or(""))
+                        {
+                            reply["api"] = json!(recall::shared::API_VERSION);
+                        }
+                        reply["id"] = value.get("id").cloned().unwrap_or(Value::Null);
+                        if write_json_line(reader.get_mut(), &reply).is_err() {
+                            break;
+                        }
+                    }
+                    Err(ReadJsonError::Eof | ReadJsonError::Io(_)) => break,
+                    Err(ReadJsonError::Oversized) => {
+                        let reply = json!({
+                            "api": recall::shared::API_VERSION,
+                            "error": format!("Request exceeds {} byte limit", recall::shared::MAX_REQUEST_BYTES),
+                            "id": Value::Null,
+                        });
+                        let _ = write_json_line(reader.get_mut(), &reply);
+                        break;
+                    }
+                    Err(ReadJsonError::Invalid(message)) => {
+                        let reply = json!({
+                            "api": recall::shared::API_VERSION,
+                            "error": message,
+                            "id": Value::Null,
+                        });
+                        let _ = write_json_line(reader.get_mut(), &reply);
+                        break;
+                    }
                 }
             }
             state.connections.fetch_sub(1, Ordering::Release);

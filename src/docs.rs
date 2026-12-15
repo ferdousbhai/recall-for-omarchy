@@ -13,19 +13,46 @@ use unicode_segmentation::UnicodeSegmentation;
 mod office;
 use office::{Archive, CellType, Rows};
 
+use crate::model::IndexOptions;
 use crate::rules;
 use crate::tools::{self, ExtractError, Result};
 
+/// Document chunk size and overlap (in grapheme clusters) used when indexing text documents.
+pub const CHUNK_SIZE: usize = 1800;
+pub const CHUNK_OVERLAP: usize = 200;
+
+/// Extracted document text together with whether extraction stopped early at the chunk budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedText {
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Grapheme-cluster budget required to produce `max_chunks + 1` chunks from a spreadsheet so multi-byte
+/// scripts reach the full `max_chunks` policy cap and any omitted rows/sheets remain observable.
+pub fn sheet_grapheme_budget(max_chunks: usize) -> usize {
+    max_chunks.saturating_add(1).saturating_mul(CHUNK_SIZE)
+}
+
 pub fn text_of(path: &Path) -> Result<String> {
+    extract_text(path, IndexOptions::default().max_chunks).map(|extracted| extracted.text)
+}
+
+pub fn extract_text(path: &Path, max_chunks: usize) -> Result<ExtractedText> {
     match rules::extension(path).as_str() {
-        "docx" => office::text(Archive::open(path)?.member("word/document.xml")?, "w:p", "w:tab", "w:br", None, false),
-        "odt" => office::text(Archive::open(path)?.member("content.xml")?, "text:p|text:h", "text:tab", "text:line-break", Some("text:s"), false),
-        "rtf" => Ok(rtf(&std::fs::read(path).map_err(|e| ExtractError::Unreadable(e.to_string()))?)),
-        "pptx" => slides(path),
-        "xlsx" => spreadsheet(path),
-        "doc" => old_word(path),
-        "html" | "htm" => Ok(plain_text_from_html(&read_text(path)?)),
-        _ => read_text(path),
+        "xlsx" => spreadsheet(path, sheet_grapheme_budget(max_chunks)),
+        _ => {
+            let text = match rules::extension(path).as_str() {
+                "docx" => office::text(Archive::open(path)?.member("word/document.xml")?, "w:p", "w:tab", "w:br", None, false)?,
+                "odt" => office::text(Archive::open(path)?.member("content.xml")?, "text:p|text:h", "text:tab", "text:line-break", Some("text:s"), false)?,
+                "rtf" => rtf(&std::fs::read(path).map_err(|e| ExtractError::Unreadable(e.to_string()))?),
+                "pptx" => slides(path)?,
+                "doc" => old_word(path)?,
+                "html" | "htm" => plain_text_from_html(&read_text(path)?),
+                _ => read_text(path)?,
+            };
+            Ok(ExtractedText { text, truncated: false })
+        }
     }
 }
 
@@ -196,9 +223,6 @@ fn slides(path: &Path) -> Result<String> {
 
 // MARK: Spreadsheets
 
-/// Text past this is left out: a sheet of a million rows is data, and the chunks would stop at the cap anyway.
-const MAX_SHEET_TEXT: usize = 8_000_000;
-
 /// Collapses runs of whitespace to single spaces and trims ends, returning `None` for empty/blank text,
 /// reusing the owned `String` with zero allocations when it is already normalized.
 fn clean_cell_value(value: String) -> Option<String> {
@@ -227,8 +251,8 @@ fn clean_cell_value(value: String) -> Option<String> {
 
 /// A workbook's visible sheets: "Sheet: Name", then each row as "Header: value · Header: value" under the first row's
 /// column headers (when the first row looks like headers), so a row reads as a sentence about one thing. Dates are
-/// written as dates.
-fn spreadsheet(path: &Path) -> Result<String> {
+/// written as dates. Stops pulling rows once extracted grapheme clusters exceed `grapheme_cap`.
+fn spreadsheet(path: &Path, grapheme_cap: usize) -> Result<ExtractedText> {
     let mut archive = Archive::open(path)?;
     let workbook = archive.xml("xl/workbook.xml")?;
     let rels = relationships(&mut archive, "xl/workbook.xml");
@@ -254,6 +278,7 @@ fn spreadsheet(path: &Path) -> Result<String> {
         }
     }
     let mut out = String::new();
+    let mut graphemes = 0usize;
     for (name, member) in sheets {
         let Ok(input) = archive.member(&member) else { continue };
         let mut failure = None;
@@ -291,28 +316,33 @@ fn spreadsheet(path: &Path) -> Result<String> {
             }
             (!cells.is_empty()).then_some(cells)
         });
-        let capped = render_sheet_rows(&mut out, &name, rows, MAX_SHEET_TEXT);
+        let capped = render_sheet_rows(&mut out, &mut graphemes, &name, rows, grapheme_cap);
         if let Some(error) = failure { return Err(error); }
-        if capped { return Ok(out); }
+        if capped {
+            return Ok(ExtractedText { text: out, truncated: true });
+        }
     }
-    Ok(out.trim_end().to_string())
+    Ok(ExtractedText { text: out.trim_end().to_string(), truncated: false })
 }
 
 /// Writes a sheet's rows (under its header row, when the first row is words and another follows); stops pulling rows
-/// once `out` passes `cap`, returning whether it did.
+/// once extracted grapheme clusters pass `cap`, returning whether it did.
 #[cfg(test)]
 fn render_sheet(out: &mut String, name: &str, rows: impl Iterator<Item = Vec<(usize, String)>>, cap: usize) -> bool {
-    render_sheet_rows(out, name, rows, cap)
+    let mut graphemes = crate::text::length_chars(out);
+    render_sheet_rows(out, &mut graphemes, name, rows, cap)
 }
 
 fn render_sheet_rows<S: AsRef<str>>(
     out: &mut String,
+    graphemes: &mut usize,
     name: &str,
     rows: impl Iterator<Item = Vec<(usize, S)>>,
     cap: usize,
 ) -> bool {
     let mut rows = rows.peekable();
     let Some(first) = rows.next() else { return false };
+    let header_start = out.len();
     out.push_str("Sheet: ");
     out.push_str(name);
     out.push('\n');
@@ -339,8 +369,10 @@ fn render_sheet_rows<S: AsRef<str>>(
         }
         out.push('\n');
     }
+    *graphemes += crate::text::length_chars(&out[header_start..]);
     let first = (!has_headers).then_some(first);
     for row in first.into_iter().chain(rows) {
+        let row_start = out.len();
         for (idx, (column, value)) in row.iter().enumerate() {
             if idx > 0 {
                 out.push_str(" · ");
@@ -359,11 +391,13 @@ fn render_sheet_rows<S: AsRef<str>>(
             out.push_str(value.as_ref());
         }
         out.push('\n');
-        if out.len() > cap {
+        *graphemes += crate::text::length_chars(&out[row_start..]);
+        if *graphemes > cap {
             return true;
         }
     }
     out.push('\n');
+    *graphemes += 1;
     false
 }
 
@@ -1174,5 +1208,24 @@ mod tests {
         assert_eq!(clean_cell_value("already clean text".into()).as_deref(), Some("already clean text"));
         assert_eq!(clean_cell_value("  too   many\tspaces \n".into()).as_deref(), Some("too many spaces"));
         assert_eq!(clean_cell_value("   \t\n  ".into()), None);
+    }
+
+    #[test]
+    fn render_sheet_budget_counts_graphemes_not_utf8_bytes() {
+        // Each Bengali cluster "কা" is 6 UTF-8 bytes (2 scalar values) but 1 grapheme cluster.
+        let word = "কা".repeat(5); // 5 graphemes, 30 UTF-8 bytes
+        let rows = std::iter::once(vec![(0, "H".to_string())]).chain((0..5).map(|_| vec![(0, word.clone())]));
+        let mut out = String::new();
+        // "Sheet: BN\nColumns: H\n" (21 graphemes) + 5 * ("H: কাকাকাকাকা\n" = 9 graphemes) = 66 graphemes, ~186 UTF-8 bytes.
+        assert!(!render_sheet(&mut out, "BN", rows, 80));
+        assert!(out.len() > 160, "UTF-8 byte length exceeds cap while grapheme count fits");
+        assert_eq!(crate::text::length_chars(&out), 67); // + trailing sheet separator newline
+
+        // Adding enough rows to pass the grapheme cap stops pulling rows early.
+        let many = std::iter::once(vec![(0, "H".to_string())]).chain((0..100).map(|_| vec![(0, word.clone())]));
+        let mut capped_out = String::new();
+        assert!(render_sheet(&mut capped_out, "BN", many, 80));
+        assert!(crate::text::length_chars(&capped_out) > 80);
+        assert!(crate::text::length_chars(&capped_out) < 95);
     }
 }

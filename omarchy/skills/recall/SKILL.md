@@ -16,7 +16,7 @@ Queries the owner's existing local index via `recall` (JSON on stdout, never ope
 recall status
 recall doctor                                                               # device/backends without loading weights
 recall config                                                               # inspect roots, code_roots, settings
-recall files --kind screenshot --after 2026-03-01 --limit 20                # list indexed files by folder/kind/date
+recall files --kind screenshot --after 2026-03-01 --limit 20 --offset 0     # list indexed files by folder/kind/date (paginate with --offset)
 recall search "a dog running on a beach" --kind image --after 2025-01-01
 recall search "payment declined error" --kind screenshot --folder ~/Pictures --limit 5
 recall search "discussion about the release deadline" --kind audio --kind video

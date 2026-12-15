@@ -376,6 +376,70 @@ fn machine_made_giants_stop_at_the_cap() {
     assert_eq!(detail, "the first 45 of 120 pages");
 }
 
+#[test]
+fn spreadsheet_budget_follows_max_chunks_and_surfaces_truncation() {
+    use std::io::Write;
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+    let write_xlsx = |path: &std::path::Path, rows_sheet1: usize, rows_sheet2: usize| {
+        let mut writer = ZipWriter::new(std::fs::File::create(path).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let sheet_xml = |n: usize, tag: &str| {
+            // Each Bengali row is ~28 graphemes (~140 UTF-8 bytes), so byte count is ~5x grapheme count.
+            let body: String = (0..n)
+                .map(|i| format!(r#"<row><c t="inlineStr"><is><t>কলকাতায় বৃষ্টি হচ্ছে {tag} {i:04}</t></is></c></row>"#))
+                .collect();
+            format!("<worksheet><sheetData>{body}</sheetData></worksheet>")
+        };
+        for (name, content) in [
+            ("xl/workbook.xml", r#"<workbook><sheets><sheet name="First" r:id="r1"/><sheet name="Second" r:id="r2"/></sheets></workbook>"#.to_string()),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/><Relationship Id="r2" Target="worksheets/sheet2.xml"/></Relationships>"#.to_string()),
+            ("xl/worksheets/sheet1.xml", sheet_xml(rows_sheet1, "প্রথম")),
+            ("xl/worksheets/sheet2.xml", sheet_xml(rows_sheet2, "দ্বিতীয়")),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+    };
+
+    // 1. Multi-sheet Bengali workbook fitting inside `max_chunks = 2` indexes both sheets cleanly with detail = None.
+    let setup = Setup::new();
+    let fit_path = setup.files().join("bengali_fit.xlsx");
+    write_xlsx(&fit_path, 20, 20);
+    let extracted_fit = docs::extract_text(&fit_path, 2).unwrap();
+    assert!(!extracted_fit.truncated);
+    assert!(extracted_fit.text.contains("Sheet: Second"));
+    assert!(extracted_fit.text.len() > docs::CHUNK_SIZE * 3, "UTF-8 bytes exceed 3 chunks while graphemes fit in 2");
+    let mut indexer = setup.indexer(IndexOptions { max_chunks: 2, ..IndexOptions::default() });
+    indexer.sync(&[setup.files()]).unwrap();
+    run(&mut indexer);
+    finish(&mut indexer);
+    let detail_fit: Option<String> = indexer
+        .store
+        .db
+        .query_row("SELECT detail FROM files WHERE path = ?", [fit_path.to_string_lossy().as_ref()], |r| r.get(0))
+        .unwrap();
+    assert_eq!(detail_fit, None);
+
+    // 2. Oversized Bengali workbook exceeding `max_chunks = 2` reports truncation explicitly (never silent detail = None).
+    let setup2 = Setup::new();
+    let big_path = setup2.files().join("bengali_big.xlsx");
+    write_xlsx(&big_path, 250, 50);
+    let extracted_big = docs::extract_text(&big_path, 2).unwrap();
+    assert!(extracted_big.truncated);
+    let mut indexer2 = setup2.indexer(IndexOptions { max_chunks: 2, ..IndexOptions::default() });
+    indexer2.sync(&[setup2.files()]).unwrap();
+    run(&mut indexer2);
+    finish(&mut indexer2);
+    let detail_big: Option<String> = indexer2
+        .store
+        .db
+        .query_row("SELECT detail FROM files WHERE path = ?", [big_path.to_string_lossy().as_ref()], |r| r.get(0))
+        .unwrap();
+    assert_eq!(detail_big.as_deref(), Some("the first 2 chunks"));
+}
+
 fn candidate(path: &str, kind: FileKind, inode: u64) -> Candidate {
     Candidate { path: path.into(), kind, size: 10, mtime: 1.0, inode, device: 1 }
 }

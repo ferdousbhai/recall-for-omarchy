@@ -35,9 +35,10 @@ use recall::embed::Embedder;
 use recall::folders;
 use recall::llama::LlamaModels;
 use recall::model::{code_query, prompts, FileKind, SegmentKind};
+use recall::paths;
 use recall::searcher::{self, FileSort, SearchFilter, Searcher, SegmentItem};
+use recall::shared;
 use recall::store::{self, Store};
-use recall::text;
 
 use super::{emit, hit_row, make_embedder, Arguments};
 
@@ -345,7 +346,13 @@ impl Service {
     fn text(&mut self, request: &Value) -> Result<Value> {
         let code = request["code"].as_bool().unwrap_or(false);
         let segment = request["segment"].as_i64().ok_or_else(|| anyhow!("which segment?"))?;
-        let context = request["context"].as_u64().unwrap_or(0).min(10) as usize;
+        let context = match request.get("context").filter(|v| !v.is_null()) {
+            None => 0usize,
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| anyhow!("Invalid context"))?;
+                usize::try_from(n).map_err(|_| anyhow!("Invalid context"))?
+            }
+        };
         let searcher = if code { self.code_searcher_if_any()? } else { self.main_searcher()? };
         if context == 0 {
             let (text, path) = match searcher {
@@ -371,6 +378,12 @@ impl Service {
         }
         if let Some(end) = ctx.loc_end {
             reply["loc_end"] = end.into();
+        }
+        if serde_json::to_vec(&reply)?.len() + 1 > shared::MAX_RESPONSE_BYTES {
+            anyhow::bail!(
+                "Response exceeds {} byte limit; use a smaller --context or `recall segments`",
+                shared::MAX_RESPONSE_BYTES
+            );
         }
         Ok(reply)
     }
@@ -419,13 +432,43 @@ impl Service {
             .as_str()
             .and_then(FileSort::parse)
             .unwrap_or(FileSort::Recent);
-        let limit = request["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+        let limit = match request.get("limit").filter(|v| !v.is_null()) {
+            None => searcher::FILES_DEFAULT_LIMIT,
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| anyhow!("Invalid limit"))?;
+                if !(1..=searcher::FILES_MAX_LIMIT as u64).contains(&n) {
+                    anyhow::bail!("limit must be between 1 and {}", searcher::FILES_MAX_LIMIT);
+                }
+                n as usize
+            }
+        };
+        let offset = match request.get("offset").filter(|v| !v.is_null()) {
+            None => 0usize,
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| anyhow!("Invalid offset"))?;
+                usize::try_from(n).map_err(|_| anyhow!("Invalid offset"))?
+            }
+        };
         let available = if code { self.code_searcher_if_any()?.is_some() } else { self.main_searcher()?.is_some() };
         if !available {
-            return Ok(json!({"total": 0, "code": code, "files": []}));
+            return Ok(json!({"total": 0, "offset": offset, "code": code, "files": []}));
         }
         let folders = if code { self.code_roots.clone() } else { self.roots.clone() };
         let skips = if code { self.code_skipped.clone() } else { self.skipped.clone() };
+        let canon_folders: Vec<String> = folders
+            .iter()
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect();
+        let canon_skips: Vec<String> = skips
+            .iter()
+            .map(|dir| {
+                std::fs::canonicalize(dir)
+                    .unwrap_or_else(|_| paths::standardize(Path::new(dir)))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
         let types = self.types.clone();
         let searcher = self.searcher_for(code);
         let (total, files) = searcher.list_files(
@@ -435,14 +478,24 @@ impl Service {
             before,
             sort,
             limit,
+            offset,
             |path| {
-                let extension = Path::new(path)
-                    .extension()
-                    .map(|ext| ext.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                (folders.is_empty() || folders::is_searched(path, &folders, &skips))
-                    && (code || !types.contains(&extension))
-                    && Path::new(path).exists()
+                let Ok(canonical) = std::fs::canonicalize(path) else {
+                    return false;
+                };
+                if !canonical.is_file() {
+                    return false;
+                }
+                if !code && !types.is_empty() {
+                    let extension = canonical
+                        .extension()
+                        .map(|ext| ext.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if types.contains(&extension) {
+                        return false;
+                    }
+                }
+                folders.is_empty() || folders::is_searched(&canonical.to_string_lossy(), &canon_folders, &canon_skips)
             },
         )?;
         let rows: Vec<Value> = files
@@ -468,7 +521,7 @@ impl Service {
                 row
             })
             .collect();
-        Ok(json!({"total": total, "code": code, "files": rows}))
+        Ok(json!({"total": total, "offset": offset, "code": code, "files": rows}))
     }
 
     /// How well each of `texts` (a page's sentences, a screenshot's lines) matches the query: the preview marks the
@@ -480,8 +533,7 @@ impl Service {
         if let Some(code) = &code {
             query = code.clone();
         }
-        let texts: Vec<String> =
-            strings(&request["texts"]).iter().take(400).map(|text| text::prefix(text, 1000).to_string()).collect();
+        let texts = strings(&request["texts"]);
         if query.is_empty() || texts.is_empty() {
             return Ok(json!({"scores": []}));
         }

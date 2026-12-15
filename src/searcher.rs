@@ -237,11 +237,55 @@ pub struct SearchHit {
     pub focus: Option<f64>,
 }
 
+/// Default and maximum page sizes for `recall files` (shared across CLI, daemon, and `serve`).
+pub const FILES_DEFAULT_LIMIT: usize = 50;
+pub const FILES_MAX_LIMIT: usize = 200;
+
 /// How much finding the query's words counts against meaning (`search`). Code's words count for less: they're
 /// everywhere in code ("app", "running", "location"), and a stretch that shares a few of them beat the one that does
 /// what the query says.
 pub const WORD_WEIGHT: f64 = 2.0;
 pub const CODE_WORD_WEIGHT: f64 = 1.0;
+
+/// Bitset over all query patterns without a 64-term ceiling.
+/// Keeps <= 64 patterns inline with zero heap allocation and spills to `Vec<u64>` for longer queries.
+#[derive(Clone, Debug)]
+enum PatternBits {
+    Small(u64),
+    Large(Vec<u64>),
+}
+
+impl PatternBits {
+    fn new(pattern_count: usize) -> Self {
+        if pattern_count <= 64 {
+            Self::Small(0)
+        } else {
+            Self::Large(vec![0; pattern_count.div_ceil(64)])
+        }
+    }
+
+    fn set(&mut self, bit: usize) {
+        match self {
+            Self::Small(mask) => *mask |= 1u64 << bit,
+            Self::Large(words) => words[bit >> 6] |= 1u64 << (bit & 63),
+        }
+    }
+
+    fn count_ones(&self) -> u32 {
+        match self {
+            Self::Small(mask) => mask.count_ones(),
+            Self::Large(words) => words.iter().map(|w| w.count_ones()).sum(),
+        }
+    }
+
+    fn union_count(&self, other: &Self) -> u32 {
+        match (self, other) {
+            (Self::Small(a), Self::Small(b)) => (a | b).count_ones(),
+            (Self::Large(a), Self::Large(b)) => a.iter().zip(b).map(|(x, y)| (x | y).count_ones()).sum(),
+            _ => unreachable!("PatternBits variants always match within one search"),
+        }
+    }
+}
 
 /// Packed per-row metadata bits: low 2 bits hold `Modality as u8` (0..=3), bit 2 marks whether the row sets the scale.
 const MODALITY_MASK: u8 = 0x03;
@@ -302,6 +346,20 @@ struct SegmentMeta {
     loc: Option<f64>,
     loc_end: Option<f64>,
     excerpt: Option<String>,
+}
+
+struct SegmentMetaMap {
+    /// `segment_id -> (file_id, is_name)` loaded from the covering `segments_meta` index.
+    by_seg: HashMap<i64, (i64, bool)>,
+    min_seg: i64,
+    max_seg: i64,
+}
+
+struct SegmentFileMap {
+    /// `segment_id -> file_id` loaded from the covering `segments_file` index.
+    by_seg: HashMap<i64, i64>,
+    min_seg: i64,
+    max_seg: i64,
 }
 
 impl Searcher {
@@ -545,142 +603,171 @@ impl Searcher {
         let mut extra_word_segs: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut coverage: HashMap<i64, f64> = HashMap::new(); // best single-segment (+ filename) share of query words
         let mut file_to_word_slot: HashMap<i64, usize> = HashMap::new();
-        let mut name_mask: Vec<u64> = Vec::new();
-        let mut seg_mask: HashMap<i64, (u16, u64)> = HashMap::new();
+        let mut name_mask: Vec<PatternBits> = Vec::new();
+        let mut seg_mask: HashMap<i64, (u32, PatternBits)> = HashMap::new();
         let patterns = match &identifier {
             Some(identifier) => vec![code::phrase(identifier)],
             None => patterns(&terms, prefix_last),
         };
         let multi_pattern = patterns.len() >= 2;
-        let pattern_denom = patterns.len().min(64) as f64;
+        let pattern_count = patterns.len();
+        let pattern_denom = pattern_count as f64;
         let fts_expr = if patterns.is_empty() { String::new() } else { patterns.join(" OR ") };
         if !patterns.is_empty() {
-            let mut seen = HashSet::with_capacity(128);
-            let fts_limit: i64 = if has_file_filter || per_file > 1 { 5000 } else { 1000 };
-            // Rank the top FTS hits before probing `segments` (whose pages hold 1.5 KB vector blobs),
-            // so rows past the cap never touch `segments`.
-            let mut statement = self.store.db.prepare_cached(
-                "SELECT s.file, top.id FROM \
-                 (SELECT rowid AS id, bm25(fts, 3.0, 1.0) AS r FROM fts WHERE fts MATCH ? ORDER BY r LIMIT ?) top \
-                 JOIN segments s ON s.id = top.id ORDER BY top.r",
-            )?;
-            let mut cursor = statement.query(params![&fts_expr, fts_limit])?;
-            while let Some(row) = cursor.next()? {
-                let file: i64 = row.get(0)?;
-                let seg_id: i64 = row.get(1)?;
-                let allowed = !has_file_filter
-                    || self.file_idx.get(&file).is_some_and(|&idx| {
-                        file_matches(
-                            idx as usize,
-                            allowed_mask,
-                            folder,
-                            after,
-                            before,
-                            &self.file_kinds,
-                            &self.file_paths,
-                            &self.file_timestamps,
-                        )
-                    });
-                if !allowed {
-                    continue;
-                }
-                if seen.insert(file) {
-                    if words.len() >= 100 {
-                        if per_file <= 1 {
-                            break;
+            let allowed_files = if has_file_filter {
+                Some(self.allowed_file_ids(allowed_mask, folder, after, before))
+            } else {
+                None
+            };
+            if allowed_files.as_ref().is_none_or(|ids| !ids.is_empty()) {
+                let mut seen = HashSet::with_capacity(128);
+                let mut record_match = |file: i64, seg_id: i64| {
+                    if seen.insert(file) {
+                        words.push(WordMatch { file, segment: seg_id });
+                    } else if per_file > 1 {
+                        let extras = extra_word_segs.entry(file).or_default();
+                        if extras.len() < per_file && !extras.contains(&seg_id) {
+                            extras.push(seg_id);
                         }
-                        continue;
                     }
-                    words.push(WordMatch { file, segment: seg_id });
-                } else if per_file > 1 {
-                    let extras = extra_word_segs.entry(file).or_default();
-                    if extras.len() + 1 < per_file && !extras.contains(&seg_id) {
-                        extras.push(seg_id);
-                    }
-                }
-                if per_file <= 1 && words.len() >= 100 {
-                    break;
-                }
-            }
-            drop(cursor);
-            drop(statement);
-            if !words.is_empty() {
-                if !multi_pattern {
-                    coverage.reserve(words.len());
-                    for word in &words {
-                        coverage.insert(word.file, 1.0);
-                    }
-                } else {
-                    // Measure word coverage per segment (plus the file's own filename/folder `name` segment) via the
-                    // covering `segments_meta` index so a 250-page book with one query word on page 3 and another on
-                    // page 211 does not claim full coverage.
-                    file_to_word_slot.reserve(words.len());
-                    let mut seg_sql = String::with_capacity(56 + words.len() * 8);
-                    seg_sql.push_str("SELECT id, file, kind FROM segments WHERE file IN (");
-                    for (i, word) in words.iter().enumerate() {
-                        file_to_word_slot.insert(word.file, i);
-                        if i > 0 {
-                            seg_sql.push(',');
-                        }
-                        let _ = write!(seg_sql, "{}", word.file);
-                    }
-                    seg_sql.push(')');
-                    let mut seg_to_slot: HashMap<i64, (u16, bool)> = HashMap::with_capacity(words.len() * 8);
-                    let mut min_seg = i64::MAX;
-                    let mut max_seg = i64::MIN;
-                    {
-                        let mut seg_stmt = self.store.db.prepare(&seg_sql)?;
-                        let mut seg_rows = seg_stmt.query([])?;
-                        while let Some(row) = seg_rows.next()? {
+                };
+                // Resolve segment -> file via the covering `segments_meta` index whenever filtering to a subset or
+                // handling many FTS rows, avoiding per-row probes into `segments` (which hold 1.5 KB vector blobs)
+                // without imposing any pre-filter or pre-coverage row cap.
+                let mut loaded_meta: Option<HashMap<i64, (i64, bool)>> = None;
+                let selective_filter = allowed_files
+                    .as_ref()
+                    .is_some_and(|ids| ids.len().saturating_mul(2) <= self.file_ids.len());
+                if selective_filter {
+                    let meta = self.load_segment_meta_map(allowed_files.as_deref())?;
+                    if !meta.by_seg.is_empty() {
+                        let mut statement = self.store.db.prepare_cached(
+                            "SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY bm25(fts, 3.0, 1.0)",
+                        )?;
+                        let mut cursor = statement.query([&fts_expr])?;
+                        while let Some(row) = cursor.next()? {
                             let seg_id: i64 = row.get(0)?;
-                            let file_id: i64 = row.get(1)?;
-                            let is_name = row.get_ref(2)?.as_str_or_null()? == Some("name");
+                            if seg_id < meta.min_seg || seg_id > meta.max_seg {
+                                continue;
+                            }
+                            if let Some(&(file, _)) = meta.by_seg.get(&seg_id) {
+                                record_match(file, seg_id);
+                            }
+                        }
+                    }
+                    loaded_meta = Some(meta.by_seg);
+                } else {
+                    let mut fts_seg_ids: Vec<i64> = Vec::new();
+                    {
+                        let mut statement = self.store.db.prepare_cached(
+                            "SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY bm25(fts, 3.0, 1.0)",
+                        )?;
+                        let mut cursor = statement.query([&fts_expr])?;
+                        while let Some(row) = cursor.next()? {
+                            fts_seg_ids.push(row.get(0)?);
+                        }
+                    }
+                    // For a small FTS result set, point lookups on `segments(id)` avoid scanning the whole index;
+                    // above 256 rows, one covering-index scan of `segments_meta` avoids touching vector pages.
+                    if fts_seg_ids.len() <= 256 {
+                        let mut file_stmt = self.store.db.prepare_cached("SELECT file FROM segments WHERE id = ?")?;
+                        for seg_id in fts_seg_ids {
+                            let Some(file): Option<i64> = file_stmt.query_row([seg_id], |r| r.get(0)).optional()?
+                            else {
+                                continue;
+                            };
+                            if self.file_id_allowed(file, has_file_filter, allowed_mask, folder, after, before) {
+                                record_match(file, seg_id);
+                            }
+                        }
+                    } else {
+                        let meta = self.load_segment_meta_map(None)?;
+                        for seg_id in fts_seg_ids {
+                            let Some(&(file, _)) = meta.by_seg.get(&seg_id) else {
+                                continue;
+                            };
+                            if self.file_id_allowed(file, has_file_filter, allowed_mask, folder, after, before) {
+                                record_match(file, seg_id);
+                            }
+                        }
+                        loaded_meta = Some(meta.by_seg);
+                    }
+                }
+                if !words.is_empty() {
+                    if !multi_pattern {
+                        coverage.reserve(words.len());
+                        for word in &words {
+                            coverage.insert(word.file, 1.0);
+                        }
+                    } else {
+                        // Measure word coverage per segment (plus the file's own filename/folder `name` segment) via
+                        // the covering `segments_meta` index so a 250-page book with one query word on page 3 and
+                        // another on page 211 does not claim full coverage.
+                        file_to_word_slot.reserve(words.len());
+                        let mut word_file_ids = Vec::with_capacity(words.len());
+                        for (i, word) in words.iter().enumerate() {
+                            file_to_word_slot.insert(word.file, i);
+                            word_file_ids.push(word.file);
+                        }
+                        let mut seg_to_slot: HashMap<i64, (u32, bool)> = HashMap::with_capacity(words.len() * 8);
+                        let mut min_seg = i64::MAX;
+                        let mut max_seg = i64::MIN;
+                        let seg_meta = match loaded_meta {
+                            Some(map) => map,
+                            None => self.load_segment_meta_map(Some(&word_file_ids))?.by_seg,
+                        };
+                        for (seg_id, (file_id, is_name)) in seg_meta {
                             if let Some(&slot) = file_to_word_slot.get(&file_id) {
-                                seg_to_slot.insert(seg_id, (slot as u16, is_name));
+                                seg_to_slot.insert(seg_id, (slot as u32, is_name));
                                 min_seg = min_seg.min(seg_id);
                                 max_seg = max_seg.max(seg_id);
                             }
                         }
-                    }
-                    name_mask.resize(words.len(), 0);
-                    let mut fts_stmt = self.store.db.prepare_cached("SELECT rowid FROM fts WHERE fts MATCH ?")?;
-                    for (pat_idx, pattern) in patterns.iter().take(64).enumerate() {
-                        let bit = 1u64 << pat_idx;
-                        let mut rows = fts_stmt.query([pattern])?;
-                        while let Some(row) = rows.next()? {
-                            let seg_id: i64 = row.get(0)?;
-                            if seg_id < min_seg || seg_id > max_seg {
-                                continue;
-                            }
-                            if let Some(&(slot, is_name)) = seg_to_slot.get(&seg_id) {
-                                if is_name {
-                                    name_mask[slot as usize] |= bit;
-                                } else {
-                                    seg_mask.entry(seg_id).or_insert((slot, 0)).1 |= bit;
+                        name_mask.resize(words.len(), PatternBits::new(pattern_count));
+                        if !seg_to_slot.is_empty() {
+                            let mut fts_stmt = self.store.db.prepare_cached("SELECT rowid FROM fts WHERE fts MATCH ?")?;
+                            for (pat_idx, pattern) in patterns.iter().enumerate() {
+                                let mut rows = fts_stmt.query([pattern])?;
+                                while let Some(row) = rows.next()? {
+                                    let seg_id: i64 = row.get(0)?;
+                                    if seg_id < min_seg || seg_id > max_seg {
+                                        continue;
+                                    }
+                                    if let Some(&(slot, is_name)) = seg_to_slot.get(&seg_id) {
+                                        if is_name {
+                                            name_mask[slot as usize].set(pat_idx);
+                                        } else {
+                                            seg_mask
+                                                .entry(seg_id)
+                                                .or_insert_with(|| (slot, PatternBits::new(pattern_count)))
+                                                .1
+                                                .set(pat_idx);
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                    let mut best_key: Vec<(u32, bool, std::cmp::Reverse<i64>)> = words
-                        .iter()
-                        .enumerate()
-                        .map(|(s, w)| (name_mask[s].count_ones(), true, std::cmp::Reverse(w.segment)))
-                        .collect();
-                    let mut best_seg: Vec<i64> = words.iter().map(|w| w.segment).collect();
-                    for (&seg_id, &(slot, mask)) in &seg_mask {
-                        let s = slot as usize;
-                        let hits = (mask | name_mask[s]).count_ones();
-                        let key = (hits, seg_id == words[s].segment, std::cmp::Reverse(seg_id));
-                        if key > best_key[s] {
-                            best_key[s] = key;
-                            best_seg[s] = seg_id;
+                        let mut best_key: Vec<(u32, bool, std::cmp::Reverse<i64>)> = words
+                            .iter()
+                            .enumerate()
+                            .map(|(s, w)| (name_mask[s].count_ones(), true, std::cmp::Reverse(w.segment)))
+                            .collect();
+                        let mut best_seg: Vec<i64> = words.iter().map(|w| w.segment).collect();
+                        for (&seg_id, (slot, mask)) in &seg_mask {
+                            let s = *slot as usize;
+                            let hits = mask.union_count(&name_mask[s]);
+                            let key = (hits, seg_id == words[s].segment, std::cmp::Reverse(seg_id));
+                            if key > best_key[s] {
+                                best_key[s] = key;
+                                best_seg[s] = seg_id;
+                            }
                         }
-                    }
-                    coverage.reserve(words.len());
-                    for (slot, word) in words.iter_mut().enumerate() {
-                        word.segment = best_seg[slot];
-                        if best_key[slot].0 > 0 {
-                            coverage.insert(word.file, f64::from(best_key[slot].0) / pattern_denom);
+                        coverage.reserve(words.len());
+                        for (slot, word) in words.iter_mut().enumerate() {
+                            word.segment = best_seg[slot];
+                            if best_key[slot].0 > 0 {
+                                coverage.insert(word.file, f64::from(best_key[slot].0) / pattern_denom);
+                            }
                         }
                     }
                 }
@@ -801,8 +888,10 @@ impl Searcher {
                         .and_then(|s| {
                             let slot = *file_to_word_slot.get(&file)?;
                             let seg_id = self.row_segment[s.row];
-                            let smask = seg_mask.get(&seg_id).map_or(0, |&(_, m)| m);
-                            let hits = (smask | name_mask[slot]).count_ones();
+                            let hits = match seg_mask.get(&seg_id) {
+                                Some((_, smask)) => smask.union_count(&name_mask[slot]),
+                                None => name_mask[slot].count_ones(),
+                            };
                             Some(f64::from(hits) / pattern_denom)
                         })
                         .unwrap_or(0.0);
@@ -977,6 +1066,115 @@ impl Searcher {
         Ok(hits)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn file_id_allowed(
+        &self,
+        file: i64,
+        has_file_filter: bool,
+        allowed_mask: u8,
+        folder: Option<&str>,
+        after: Option<f64>,
+        before: Option<f64>,
+    ) -> bool {
+        !has_file_filter
+            || self.file_idx.get(&file).is_some_and(|&idx| {
+                file_matches(
+                    idx as usize,
+                    allowed_mask,
+                    folder,
+                    after,
+                    before,
+                    &self.file_kinds,
+                    &self.file_paths,
+                    &self.file_timestamps,
+                )
+            })
+    }
+
+    fn allowed_file_ids(
+        &self,
+        allowed_mask: u8,
+        folder: Option<&str>,
+        after: Option<f64>,
+        before: Option<f64>,
+    ) -> Vec<i64> {
+        (0..self.file_ids.len())
+            .filter(|&idx| {
+                file_matches(
+                    idx,
+                    allowed_mask,
+                    folder,
+                    after,
+                    before,
+                    &self.file_kinds,
+                    &self.file_paths,
+                    &self.file_timestamps,
+                )
+            })
+            .map(|idx| self.file_ids[idx])
+            .collect()
+    }
+
+    /// Loads `seg_id -> (file_id, is_name)` using the covering `segments_meta` index (no vector BLOB reads).
+    fn load_segment_meta_map(&self, files: Option<&[i64]>) -> Result<SegmentMetaMap> {
+        // Chunk `IN (...)` clauses to stay well below SQLite's SQL length limit while returning all matching rows.
+        const SQL_IN_CHUNK: usize = 500;
+        let mut by_seg: HashMap<i64, (i64, bool)> = HashMap::new();
+        let mut min_seg = i64::MAX;
+        let mut max_seg = i64::MIN;
+        match files {
+            Some(file_ids) => {
+                for chunk in file_ids.chunks(SQL_IN_CHUNK) {
+                    let sql = sql_in_list("SELECT id, file, kind FROM segments WHERE file IN (", chunk);
+                    let mut stmt = self.store.db.prepare(&sql)?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let seg_id: i64 = row.get(0)?;
+                        let file_id: i64 = row.get(1)?;
+                        let is_name = row.get_ref(2)?.as_str_or_null()? == Some("name");
+                        by_seg.insert(seg_id, (file_id, is_name));
+                        min_seg = min_seg.min(seg_id);
+                        max_seg = max_seg.max(seg_id);
+                    }
+                }
+            }
+            None => {
+                let mut stmt = self.store.db.prepare_cached("SELECT id, file, kind FROM segments")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let seg_id: i64 = row.get(0)?;
+                    let file_id: i64 = row.get(1)?;
+                    let is_name = row.get_ref(2)?.as_str_or_null()? == Some("name");
+                    by_seg.insert(seg_id, (file_id, is_name));
+                    min_seg = min_seg.min(seg_id);
+                    max_seg = max_seg.max(seg_id);
+                }
+            }
+        }
+        Ok(SegmentMetaMap { by_seg, min_seg, max_seg })
+    }
+
+    /// Loads `seg_id -> file_id` for `file_ids` using the covering `segments_file` index (no vector BLOB reads).
+    fn load_segment_file_map(&self, file_ids: &[i64]) -> Result<SegmentFileMap> {
+        const SQL_IN_CHUNK: usize = 500;
+        let mut by_seg: HashMap<i64, i64> = HashMap::new();
+        let mut min_seg = i64::MAX;
+        let mut max_seg = i64::MIN;
+        for chunk in file_ids.chunks(SQL_IN_CHUNK) {
+            let sql = sql_in_list("SELECT id, file FROM segments WHERE file IN (", chunk);
+            let mut stmt = self.store.db.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let seg_id: i64 = row.get(0)?;
+                let file_id: i64 = row.get(1)?;
+                by_seg.insert(seg_id, file_id);
+                min_seg = min_seg.min(seg_id);
+                max_seg = max_seg.max(seg_id);
+            }
+        }
+        Ok(SegmentFileMap { by_seg, min_seg, max_seg })
+    }
+
     /// Raw SQLite FTS5 query mode (`--fts`): runs `fts MATCH ?` directly without natural-language rewriting,
     /// supporting exact phrases, `AND`/`OR`/`NOT`, `NEAR(...)`, and column prefixes over extracted text/OCR.
     #[allow(clippy::too_many_arguments)]
@@ -995,11 +1193,36 @@ impl Searcher {
             return Ok(Vec::new());
         }
         let has_file_filter = allowed_mask != u8::MAX || folder.is_some() || after.is_some() || before.is_some();
+        let allowed_files = if has_file_filter {
+            Some(self.allowed_file_ids(allowed_mask, folder, after, before))
+        } else {
+            None
+        };
+        if allowed_files.as_ref().is_some_and(Vec::is_empty) {
+            // Still parse the FTS5 expression so invalid syntax fails consistently even when no files match filters.
+            let mut check = self.store.db.prepare_cached("SELECT rowid FROM fts WHERE fts MATCH ? LIMIT 1")?;
+            let mut rows = check
+                .query([query])
+                .map_err(|err| anyhow::anyhow!("Invalid FTS5 query: {err}"))?;
+            let _ = rows
+                .next()
+                .map_err(|err| anyhow::anyhow!("Invalid FTS5 query: {err}"))?;
+            return Ok(Vec::new());
+        }
+        let selective_filter = allowed_files
+            .as_ref()
+            .is_some_and(|ids| ids.len().saturating_mul(2) <= self.file_ids.len());
+        let preloaded = if selective_filter {
+            Some(self.load_segment_file_map(allowed_files.as_deref().unwrap())?)
+        } else {
+            None
+        };
+        // Stream FTS5 matches in BM25 order with no pre-filter LIMIT so filtered and deduplicated queries never
+        // drop matching files behind high-volume matches outside the filter or inside one large document.
         let mut statement = self.store.db.prepare_cached(
-            "SELECT s.file, top.id, top.r FROM \
-             (SELECT rowid AS id, bm25(fts, 3.0, 1.0) AS r FROM fts WHERE fts MATCH ? ORDER BY r LIMIT 5000) top \
-             JOIN segments s ON s.id = top.id ORDER BY top.r",
+            "SELECT rowid, bm25(fts, 3.0, 1.0) AS r FROM fts WHERE fts MATCH ? ORDER BY r",
         )?;
+        let mut file_stmt = self.store.db.prepare_cached("SELECT file FROM segments WHERE id = ?")?;
         let mut rows = statement
             .query([query])
             .map_err(|err| anyhow::anyhow!("Invalid FTS5 query: {err}"))?;
@@ -1009,25 +1232,25 @@ impl Searcher {
             .next()
             .map_err(|err| anyhow::anyhow!("Invalid FTS5 query: {err}"))?
         {
-            let file: i64 = row.get(0)?;
-            let segment_id: i64 = row.get(1)?;
-            let bm25_rank: f64 = row.get(2)?;
-            if has_file_filter
-                && !self.file_idx.get(&file).is_some_and(|&idx| {
-                    file_matches(
-                        idx as usize,
-                        allowed_mask,
-                        folder,
-                        after,
-                        before,
-                        &self.file_kinds,
-                        &self.file_paths,
-                        &self.file_timestamps,
-                    )
-                })
-            {
-                continue;
-            }
+            let segment_id: i64 = row.get(0)?;
+            let bm25_rank: f64 = row.get(1)?;
+            let file = if let Some(pre) = &preloaded {
+                if segment_id < pre.min_seg || segment_id > pre.max_seg {
+                    continue;
+                }
+                let Some(&file) = pre.by_seg.get(&segment_id) else {
+                    continue;
+                };
+                file
+            } else {
+                let Some(file): Option<i64> = file_stmt.query_row([segment_id], |r| r.get(0)).optional()? else {
+                    continue;
+                };
+                if !self.file_id_allowed(file, has_file_filter, allowed_mask, folder, after, before) {
+                    continue;
+                }
+                file
+            };
             let count = seen_per_file.entry(file).or_insert(0);
             if *count >= per_file {
                 continue;
@@ -1040,6 +1263,7 @@ impl Searcher {
         }
         drop(rows);
         drop(statement);
+        drop(file_stmt);
 
         let is_code = self.is_code();
         let terms = terms(query);
@@ -1167,7 +1391,7 @@ impl Searcher {
             let mut best: Option<(i64, usize, u8)> = None;
             let mut statement = self.store.db.prepare_cached(
                 "SELECT s.id, s.loc, coalesce(fts.original, fts.body) FROM fts JOIN segments s ON s.id = fts.rowid \
-                 WHERE fts MATCH ? AND s.file = ? ORDER BY s.loc LIMIT 300",
+                 WHERE fts MATCH ? AND s.file = ? ORDER BY s.loc",
             )?;
             let mut cursor = statement.query(params![code::phrase(identifier), file])?;
             while let Some(row) = cursor.next()? {
@@ -1276,7 +1500,7 @@ impl Searcher {
                 .collect::<rusqlite::Result<_>>()?;
             if let Some(pos) = ordered.iter().position(|seg| seg.segment_id == id) {
                 let start = pos.saturating_sub(context);
-                let end = (pos + 1 + context).min(ordered.len());
+                let end = pos.saturating_add(1).saturating_add(context).min(ordered.len());
                 (ordered[start..pos].to_vec(), ordered[pos + 1..end].to_vec())
             } else {
                 (Vec::new(), ordered.into_iter().take(context).collect())
@@ -1370,7 +1594,7 @@ impl Searcher {
     }
 
     /// Lists indexed files filtered by folder, kind, date bounds, and caller-supplied path scope, without touching
-    /// vectors or the embedding model. Returns `(total_matching, files_up_to_limit)`.
+    /// vectors or the embedding model. Returns `(total_matching, files_from_offset_up_to_limit)`.
     #[allow(clippy::too_many_arguments)]
     pub fn list_files(
         &self,
@@ -1380,6 +1604,7 @@ impl Searcher {
         before: Option<f64>,
         sort: FileSort,
         limit: usize,
+        offset: usize,
         is_allowed_path: impl Fn(&str) -> bool,
     ) -> Result<(usize, Vec<IndexedFile>)> {
         let folder = folder.map(|f| f.trim_end_matches('/')).filter(|f| !f.is_empty());
@@ -1459,9 +1684,22 @@ impl Searcher {
             FileSort::Size => rows_out.sort_by(|a, b| b.1.size.cmp(&a.1.size).then(a.1.path.cmp(&b.1.path))),
         }
         let total = rows_out.len();
-        let files = rows_out.into_iter().take(limit).map(|(_, f)| f).collect();
+        let files = rows_out.into_iter().skip(offset).take(limit).map(|(_, f)| f).collect();
         Ok((total, files))
     }
+}
+
+fn sql_in_list(prefix: &str, ids: &[i64]) -> String {
+    let mut sql = String::with_capacity(prefix.len() + ids.len() * 8 + 1);
+    sql.push_str(prefix);
+    for (i, &id) in ids.iter().enumerate() {
+        if i > 0 {
+            sql.push(',');
+        }
+        let _ = write!(sql, "{id}");
+    }
+    sql.push(')');
+    sql
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2283,11 +2521,286 @@ mod tests {
 
         // `list_files` honors folder, kind, date bounds (EXIF taken), and sort order without loading vectors.
         let (total, files) = searcher
-            .list_files(Some("/d/tax"), None, Some(jan - 1.0), Some(jan + 1.0), FileSort::Recent, 10, |_| true)
+            .list_files(Some("/d/tax"), None, Some(jan - 1.0), Some(jan + 1.0), FileSort::Recent, 10, 0, |_| true)
             .unwrap();
         assert_eq!(total, 1);
         assert_eq!(files[0].path, "/d/tax/receipt.jpg");
         assert_eq!(files[0].taken.as_deref(), Some("2026:01:15 10:00:00"));
         assert!(!searcher.vectors_loaded);
+    }
+
+    #[test]
+    fn fts_raw_and_keyword_filters_do_not_drop_hits_behind_large_noise_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+
+        // One large noise file outside `/d/target` with 5,500 short segments matching "indemnity"
+        // (surpassing the old 5,000-row FTS5 cap).
+        let noise_id = store
+            .insert(&crate::crawler::Candidate {
+                path: "/d/noise/big.txt".into(),
+                kind: FileKind::Doc,
+                size: 100_000,
+                mtime: 10.0,
+                inode: 1,
+                device: 1,
+            })
+            .unwrap();
+        store
+            .transaction(|| {
+                for page in 1..=5_500 {
+                    store.add_segment(
+                        noise_id,
+                        SegmentKind::Chunk,
+                        Modality::Text,
+                        Some(page as f64),
+                        None,
+                        None,
+                        Some("indemnity"),
+                        None,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Target file inside `/d/target` with longer text so its BM25 score sits behind all 5,500 short segments.
+        let target_id = store
+            .insert(&crate::crawler::Candidate {
+                path: "/d/target/agreement.txt".into(),
+                kind: FileKind::Doc,
+                size: 500,
+                mtime: 20.0,
+                inode: 2,
+                device: 1,
+            })
+            .unwrap();
+        store
+            .add_segment(
+                target_id,
+                SegmentKind::Chunk,
+                Modality::Text,
+                Some(1.0),
+                None,
+                None,
+                Some("long preamble section clause details schedule appendix notes indemnity"),
+                None,
+            )
+            .unwrap();
+
+        let mut searcher = Searcher::new(store, false).unwrap();
+
+        // Raw `--fts` with `--folder` finds the target even behind 5,500 higher-BM25 out-of-folder segments.
+        let raw_filtered = SearchFilter { folder: Some("/d/target"), fts: true, per_file: 1, ..SearchFilter::default() };
+        let hits = searcher.search_filtered("indemnity", None, &raw_filtered, 10, 2.0, None, false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "/d/target/agreement.txt");
+
+        // Unfiltered raw `--fts` with `per_file: 1` also reaches the second file past 5,500 segments of `big.txt`.
+        let raw_unfiltered = SearchFilter { fts: true, per_file: 1, ..SearchFilter::default() };
+        let all_hits = searcher.search_filtered("indemnity", None, &raw_unfiltered, 5, 2.0, None, false).unwrap();
+        assert_eq!(all_hits.len(), 2);
+        assert!(all_hits.iter().any(|h| h.path == "/d/target/agreement.txt"));
+
+        // Non-raw keyword search with `--folder` also finds `/d/target/agreement.txt` without truncation.
+        let kw_filtered = SearchFilter { folder: Some("/d/target"), ..SearchFilter::default() };
+        let kw_hits = searcher.search_filtered("indemnity", None, &kw_filtered, 10, 2.0, None, false).unwrap();
+        assert_eq!(kw_hits.len(), 1);
+        assert_eq!(kw_hits[0].path, "/d/target/agreement.txt");
+    }
+
+    #[test]
+    fn multiword_keyword_coverage_does_not_stop_at_100_files_or_64_terms() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+
+        // 1. 120 short single-word docs rank ahead by BM25 on `"alpha" OR "beta"`, while 1 longer doc has BOTH words.
+        store
+            .transaction(|| {
+                for i in 0..120i64 {
+                    let id = store.insert(&crate::crawler::Candidate {
+                        path: format!("/d/single_{i:03}.txt"),
+                        kind: FileKind::Doc,
+                        size: 10,
+                        mtime: 1.0,
+                        inode: (i + 1) as u64,
+                        device: 1,
+                    })?;
+                    store.add_segment(id, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("alpha"), None)?;
+                }
+                let both = store.insert(&crate::crawler::Candidate {
+                    path: "/d/both_words.txt".into(),
+                    kind: FileKind::Doc,
+                    size: 400,
+                    mtime: 2.0,
+                    inode: 999,
+                    device: 1,
+                })?;
+                store.add_segment(
+                    both,
+                    SegmentKind::Chunk,
+                    Modality::Text,
+                    Some(1.0),
+                    None,
+                    None,
+                    Some("filler filler filler filler filler filler filler filler filler filler alpha beta"),
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut searcher = Searcher::new(store, false).unwrap();
+        let hits = searcher.search("alpha beta", None, None, 5, 2.0, None, false).unwrap();
+        assert_eq!(hits[0].path, "/d/both_words.txt", "both-words doc must not be dropped past file 100");
+
+        // 2. Queries with > 64 distinct terms must count terms past index 63 in coverage.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open(dir2.path(), store::MAIN_FILE).unwrap();
+        let query_terms: Vec<String> = (0..70).map(|i| format!("qterm{i:02}")).collect();
+        let query = query_terms.join(" ");
+        // 31 terms from indices 0..31 plus 6 terms from indices 64..70 = 37/70 (>= 0.5 only when terms 64+ count).
+        let doc_body = query_terms[0..31]
+            .iter()
+            .chain(query_terms[64..70].iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let id = store2
+            .insert(&crate::crawler::Candidate {
+                path: "/d/long_query_match.txt".into(),
+                kind: FileKind::Doc,
+                size: 500,
+                mtime: 1.0,
+                inode: 1,
+                device: 1,
+            })
+            .unwrap();
+        store2
+            .add_segment(id, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some(&doc_body), None)
+            .unwrap();
+
+        let mut searcher2 = Searcher::new(store2, false).unwrap();
+        let hits2 = searcher2.search(&query, None, None, 5, 2.0, None, false).unwrap();
+        assert_eq!(hits2.len(), 1, "terms past index 63 must count toward >= 0.5 coverage");
+        assert_eq!(hits2[0].path, "/d/long_query_match.txt");
+    }
+
+    #[test]
+    fn code_place_finds_definitions_past_300_stretches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::CODE_FILE).unwrap();
+        let file_id = store
+            .insert(&crate::crawler::Candidate {
+                path: "/repo/big.rs".into(),
+                kind: FileKind::Code,
+                size: 200_000,
+                mtime: 1.0,
+                inode: 1,
+                device: 1,
+            })
+            .unwrap();
+        store
+            .transaction(|| {
+                for stretch in 0..340usize {
+                    let first = (stretch * 10 + 1) as f64;
+                    let last = (stretch * 10 + 5) as f64;
+                    store.add_segment(
+                        file_id,
+                        SegmentKind::Lines,
+                        Modality::Text,
+                        Some(first),
+                        Some(last),
+                        None,
+                        Some("    let out = target_helper_fn(x);"),
+                        None,
+                    )?;
+                }
+                store.add_segment(
+                    file_id,
+                    SegmentKind::Lines,
+                    Modality::Text,
+                    Some(3501.0),
+                    Some(3510.0),
+                    None,
+                    Some("pub fn target_helper_fn(x: usize) -> usize {\n    x + 1\n}"),
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut searcher = Searcher::new(store, false).unwrap();
+        let hits = searcher.search("target_helper_fn", None, None, 5, 2.0, None, false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].loc, Some(3501.0));
+        assert_eq!(hits[0].focus, Some(3501.0));
+    }
+
+    #[test]
+    fn list_files_paginates_with_offset_and_text_context_exceeds_10_without_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let mut first_file_id = 0i64;
+        store
+            .transaction(|| {
+                for i in 0..7i64 {
+                    let id = store.insert(&crate::crawler::Candidate {
+                        path: format!("/d/file_{i:02}.txt"),
+                        kind: FileKind::Doc,
+                        size: (i + 1) * 100,
+                        mtime: (i + 1) as f64,
+                        inode: (i + 1) as u64,
+                        device: 1,
+                    })?;
+                    if i == 0 {
+                        first_file_id = id;
+                    }
+                    store.finish(id, "done", None, &Info::new())?;
+                }
+                for page in 1..=30 {
+                    store.add_segment(
+                        first_file_id,
+                        SegmentKind::Page,
+                        Modality::Text,
+                        Some(page as f64),
+                        None,
+                        None,
+                        Some(&format!("page {page}")),
+                        None,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let seg_ids: Vec<i64> = store
+            .db
+            .prepare("SELECT id FROM segments WHERE file = ? AND kind != 'name' ORDER BY loc")
+            .unwrap()
+            .query_map([first_file_id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        let searcher = Searcher::new(store, false).unwrap();
+        let (total0, page0) = searcher.list_files(None, None, None, None, FileSort::Path, 3, 0, |_| true).unwrap();
+        let (total1, page1) = searcher.list_files(None, None, None, None, FileSort::Path, 3, 3, |_| true).unwrap();
+        let (total2, page2) = searcher.list_files(None, None, None, None, FileSort::Path, 3, 6, |_| true).unwrap();
+        let (total3, page3) = searcher.list_files(None, None, None, None, FileSort::Path, 3, 10, |_| true).unwrap();
+        assert_eq!((total0, total1, total2, total3), (7, 7, 7, 7));
+        let collected: Vec<String> = page0.into_iter().chain(page1).chain(page2).map(|f| f.path).collect();
+        assert_eq!(collected.len(), 7);
+        assert_eq!(collected[0], "/d/file_00.txt");
+        assert_eq!(collected[6], "/d/file_06.txt");
+        assert!(page3.is_empty());
+
+        // Context > 10 returns all 12 preceding and 12 following pages; `usize::MAX` never overflows.
+        let mid = seg_ids[14];
+        let ctx12 = searcher.text_with_context(mid, 12).unwrap().unwrap();
+        assert_eq!(ctx12.before.len(), 12);
+        assert_eq!(ctx12.after.len(), 12);
+        let ctx_all = searcher.text_with_context(mid, usize::MAX).unwrap().unwrap();
+        assert_eq!(ctx_all.before.len(), 14);
+        assert_eq!(ctx_all.after.len(), 15);
     }
 }

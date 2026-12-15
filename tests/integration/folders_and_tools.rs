@@ -240,3 +240,20 @@ fn zipped_documents_are_estimated_by_their_text() {
     let size = recall::docs::zipped_text_size(&deck).unwrap();
     assert!(size > 0 && size < 2000, "{size}");
 }
+
+#[test]
+fn estimate_json_emits_all_subfolders_past_500() {
+    let (_dir, base) = folder();
+    for i in 0..510 {
+        write(&base, &format!("sub_{i:03}/note.txt"), "hello world");
+    }
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_recall-engine"))
+        .args(["estimate", "--json"])
+        .arg(&base)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let line = String::from_utf8(output.stdout).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(parsed["subfolders"].as_array().unwrap().len(), 510);
+}
