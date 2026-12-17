@@ -162,7 +162,9 @@ jobs:
         shell: bash
     steps:
       # Git first, for the checkout to have the history bin/check compares; the rest only when the panel is checked.
-      - run: pacman -Syu --noconfirm --needed git
+      - run: |
+          sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
       # it is not, or the event names none, bin/check says everything.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

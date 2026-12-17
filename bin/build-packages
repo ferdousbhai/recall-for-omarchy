@@ -73,8 +73,11 @@ if ! mkdir -p "$cache" 2>/dev/null; then
     mkdir -p "$cache"
   fi
 fi
-export CARGO_TARGET_DIR="$cache/cargo" RECALL_VENDOR="$cache/vendor"
+export CARGO_TARGET_DIR="$cache/cargo" RECALL_VENDOR="${RECALL_VENDOR:-$cache/vendor}"
 export CARGO_INCREMENTAL=0
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(nproc)}
+if command -v ld.lld >/dev/null 2>&1; then
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
+fi
 (cd "$work/source/packaging" && PKGDEST="$output" PKGEXT=.pkg.tar.zst makepkg --force --nodeps)
 printf '%s\n' "$source_commit" > "$output/source-commit.txt"

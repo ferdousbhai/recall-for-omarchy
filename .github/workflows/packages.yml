@@ -58,10 +58,16 @@ jobs:
           key: cargo-downloads-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-downloads-${{ matrix.arch }}-
+      - name: Cache compiled llama.cpp
+        if: github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/vendor-${{ matrix.arch }}/llama
+          key: llama-pkg-${{ matrix.arch }}-${{ hashFiles('scripts/build-llama.sh', 'scripts/llama.cpp-no-logits.patch') }}
       - name: Install Arch chroot tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y arch-install-scripts gnupg zstd
+          sudo apt-get -o Acquire::Languages=none update
+          sudo apt-get install -y --no-install-recommends arch-install-scripts gnupg zstd
       - name: Build and test the package
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
