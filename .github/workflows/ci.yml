@@ -34,13 +34,34 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
+      - name: Set up R2 sccache
+        if: ${{ steps.changed.outputs.rust != 'skip' && vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
+        with:
+          backend: s3
+          cmake-launcher: true
+          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          s3-key-prefix: v1/
+      - name: Start sccache server
+        if: ${{ steps.changed.outputs.rust != 'skip' && vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
+          SCCACHE_SKIP_CACHE_CHECK: "1"
+        run: '"$RUSTC_WRAPPER" --start-server || true'
+      - id: deps-key
+        if: steps.changed.outputs.rust != 'skip'
+        run: |
+          deps=$(python3 -c 'import hashlib, tomllib; pkgs = sorted((p["name"], p["version"], p["source"]) for p in tomllib.load(open("Cargo.lock", "rb")).get("package", []) if "source" in p); print(hashlib.sha256(repr(pkgs).encode()).hexdigest()[:16])')
+          echo "deps=$deps" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.changed.outputs.rust != 'skip'
         with:
           path: Vendor/llama
           key: llama-${{ runner.os }}-${{ hashFiles('scripts/build-llama.sh', 'scripts/llama.cpp-no-logits.patch') }}
       - id: cargo-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.changed.outputs.rust != 'skip'
         with:
           path: |
@@ -49,11 +70,13 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-          key: cargo-${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          key: cargo-deps-${{ runner.os }}-${{ matrix.toolchain }}-${{ steps.deps-key.outputs.deps }}
           restore-keys: |
-            cargo-${{ runner.os }}-${{ matrix.toolchain }}-
+            cargo-deps-${{ runner.os }}-${{ matrix.toolchain }}-
       # Clang, CMake and Ninja are needed only to build llama.cpp, which the cache above nearly always has.
       - if: steps.changed.outputs.rust != 'skip'
+        env:
+          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
         run: |
           if [ ! -f Vendor/llama/lib/libllama.so ]; then
             sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get update -o Acquire::Languages=none
@@ -68,6 +91,8 @@ jobs:
       # compilation nor clippy invokes those runtime tools.
       - if: steps.changed.outputs.rust != 'skip'
         shell: bash
+        env:
+          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
         run: |
           set -euo pipefail
           apt_log=$(mktemp)
@@ -95,12 +120,22 @@ jobs:
 
           command -v pdftotext pdftoppm tesseract ffmpeg
           cargo test --locked
-      # Keep the saved Cargo cache focused on third-party dependencies rather than workspace binaries.
-      - if: steps.changed.outputs.rust != 'skip' && steps.cargo-cache.outputs.cache-hit != 'true'
+      # Keep the saved Cargo cache focused on third-party dependencies rather than workspace binaries, and skip on tags.
+      - if: steps.changed.outputs.rust != 'skip' && steps.cargo-cache.outputs.cache-hit != 'true' && github.ref_type != 'tag'
         run: |
           rm -rf target/debug/deps/*recall* target/debug/deps/integration-* target/debug/deps/plugin_catalog-* \
             target/debug/deps/reference_vectors-* target/debug/deps/vector_bench-* \
             target/debug/build/recall-* target/debug/.fingerprint/recall-*
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.changed.outputs.rust != 'skip' && steps.cargo-cache.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
   installer:
     runs-on: ubuntu-24.04
     steps:
