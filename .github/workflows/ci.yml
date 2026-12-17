@@ -36,20 +36,13 @@ jobs:
           components: clippy
       - name: Set up R2 sccache
         if: ${{ steps.changed.outputs.rust != 'skip' && vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
+        uses: ferdousbhai/setup-r2-sccache@e7442ce6f2f14b490ed3c18bee72cfed05583e56 # v1.0.0
         with:
-          backend: s3
+          bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
           cmake-launcher: true
-          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
-          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
-          s3-key-prefix: v1/
-      - name: Start sccache server
-        if: ${{ steps.changed.outputs.rust != 'skip' && vars.R2_SCCACHE_BUCKET != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
-          SCCACHE_SKIP_CACHE_CHECK: "1"
-        run: '"$RUSTC_WRAPPER" --start-server || true'
       - id: deps-key
         if: steps.changed.outputs.rust != 'skip'
         run: |
@@ -75,8 +68,6 @@ jobs:
             cargo-deps-${{ runner.os }}-${{ matrix.toolchain }}-
       # Clang, CMake and Ninja are needed only to build llama.cpp, which the cache above nearly always has.
       - if: steps.changed.outputs.rust != 'skip'
-        env:
-          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
         run: |
           if [ ! -f Vendor/llama/lib/libllama.so ]; then
             sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get update -o Acquire::Languages=none
@@ -91,8 +82,6 @@ jobs:
       # compilation nor clippy invokes those runtime tools.
       - if: steps.changed.outputs.rust != 'skip'
         shell: bash
-        env:
-          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
         run: |
           set -euo pipefail
           apt_log=$(mktemp)
