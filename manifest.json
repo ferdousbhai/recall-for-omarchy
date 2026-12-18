@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ferdousbhai.recall",
   "name": "Recall",
-  "version": "0.8.12",
+  "version": "0.9.0",
   "author": "Ferdous Bhai",
   "license": "MIT",
   "description": "Local semantic search across documents, pictures, recordings and code",
