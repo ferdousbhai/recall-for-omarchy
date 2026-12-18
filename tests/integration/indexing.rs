@@ -20,6 +20,7 @@ use recall::vectors::{self, VectorStorage, DIMENSION};
 struct FakeEmbedder {
     info: WorkerInfo,
     texts: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
 }
 
 fn fake_vector(text: &str) -> Vec<f32> {
@@ -45,6 +46,7 @@ impl Embedder for FakeEmbedder {
         &self.info
     }
     fn embed_texts(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, WorkerError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.texts.fetch_add(texts.len(), Ordering::SeqCst);
         Ok(texts.iter().map(|text| fake_vector(text)).collect())
     }
@@ -61,6 +63,7 @@ struct Setup {
     _dir: tempfile::TempDir,
     folder: PathBuf,
     texts: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
 }
 
 impl Setup {
@@ -68,7 +71,12 @@ impl Setup {
         let dir = tempfile::tempdir().unwrap();
         // The real path, as the crawler reports it.
         let folder = dir.path().canonicalize().unwrap();
-        Self { _dir: dir, folder, texts: Arc::new(AtomicUsize::new(0)) }
+        Self {
+            _dir: dir,
+            folder,
+            texts: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     fn files(&self) -> PathBuf {
@@ -83,6 +91,7 @@ impl Setup {
 
     fn indexer(&self, options: IndexOptions) -> Indexer {
         let texts = self.texts.clone();
+        let calls = self.calls.clone();
         Indexer::new(self.store(), options, Box::new(move || {
             let info = WorkerInfo {
                 model: "fake".into(),
@@ -93,7 +102,7 @@ impl Setup {
                 text_only: false,
                 load_seconds: None,
             };
-            Ok(Box::new(FakeEmbedder { info, texts: texts.clone() }) as Box<dyn Embedder>)
+            Ok(Box::new(FakeEmbedder { info, texts: texts.clone(), calls: calls.clone() }) as Box<dyn Embedder>)
         }))
         .unwrap()
     }
@@ -615,5 +624,100 @@ fn prose(characters: usize, seed: u64, special: Option<(usize, &str)>) -> String
         pieces.push(piece);
     }
     pieces.join(" ")
+}
+
+#[test]
+fn small_docs_and_code_files_batch_into_single_embed_calls_without_scratch_dirs() {
+    // 1. 20 small docs + 1 empty doc pack into a single embed_texts call (<= 32 chunks) with zero scratch dir created.
+    let setup = Setup::new();
+    for i in 0..20usize {
+        std::fs::write(
+            setup.files().join(format!("note_{i:02}.txt")),
+            format!("Quarterly invoice note {i} with unique token batchdoc{i:02}."),
+        )
+        .unwrap();
+    }
+    std::fs::write(setup.files().join("empty.txt"), "").unwrap();
+
+    let mut indexer = setup.indexer(IndexOptions::default());
+    indexer.sync(&[setup.files()]).unwrap();
+    let states = run(&mut indexer);
+    assert_eq!(states.get("done"), Some(&20));
+    assert_eq!(states.get("skipped"), Some(&1));
+    assert_eq!(setup.texts.load(Ordering::SeqCst), 20);
+    assert_eq!(setup.calls.load(Ordering::SeqCst), 1, "20 small docs must batch into 1 embed_texts call");
+    assert!(!indexer.scratch_dir().exists(), "pure-text Doc batches must never create unused scratch dirs");
+    assert_eq!(found(&indexer.store, "batchdoc17"), [1]);
+
+    // 2. 20 small Rust source files pack into a single embed_texts call in code mode with zero scratch dir created.
+    let setup_code = Setup::new();
+    let repo = setup_code.files().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    for i in 0..20usize {
+        std::fs::write(
+            repo.join(format!("mod_{i:02}.rs")),
+            format!("/// Helper module {i}\npub fn compute_batch_code_{i:02}(x: i32) -> i32 {{ x + {i} }}\n"),
+        )
+        .unwrap();
+    }
+    let mut code_indexer = setup_code.indexer(IndexOptions { code: true, ..IndexOptions::default() });
+    code_indexer.sync(&[repo]).unwrap();
+    let code_states = run(&mut code_indexer);
+    assert!(code_states.get("done").copied().unwrap_or(0) >= 20);
+    assert_eq!(
+        setup_code.calls.load(Ordering::SeqCst),
+        1,
+        "20 small code files must batch into 1 embed_texts call"
+    );
+    assert!(
+        !code_indexer.scratch_dir().exists(),
+        "pure-text Code batches must never create unused scratch dirs"
+    );
+}
+
+#[test]
+fn long_doc_chunk_cache_reuses_extraction_across_steps_and_invalidates_on_edit() {
+    let setup = Setup::new();
+    let text = prose(210_000, 11, Some((185_000, "capybara")));
+    let path = setup.files().join("LongBook.txt");
+    std::fs::write(&path, &text).unwrap();
+    let path_str = path.to_string_lossy().into_owned();
+    let expected = docs::chunks(&text, docs::CHUNK_SIZE, docs::CHUNK_OVERLAP, 10_000);
+    assert!(expected.len() > 110, "need 3+ doc_step slices, got {}", expected.len());
+
+    let mut indexer = setup.indexer(IndexOptions::default());
+    indexer.sync(&[setup.files()]).unwrap();
+    run(&mut indexer);
+    assert_eq!(indexer.doc_cache_misses(), 1);
+    assert_eq!(indexer.doc_cache_hits(), 0);
+
+    // Finish remaining steps: every subsequent step hits the cache instead of re-extracting.
+    finish(&mut indexer);
+    assert_eq!(indexer.doc_cache_misses(), 1, "long doc must only be extracted once across all doc_step slices");
+    assert!(indexer.doc_cache_hits() >= 2, "expected >= 2 cache hits, got {}", indexer.doc_cache_hits());
+    assert!(!indexer.scratch_dir().exists());
+    assert!(!found(&indexer.store, "capybara").is_empty());
+    let stored: Vec<String> = stored_chunks(&indexer.store, &path_str).into_iter().map(|(t, _)| t).collect();
+    assert_eq!(stored, expected);
+
+    // Modify file on disk between first step and finish_long_files: mtime/size stamp change invalidates cache cleanly.
+    let setup2 = Setup::new();
+    let path2 = setup2.files().join("Changing.txt");
+    let v1 = prose(150_000, 3, None);
+    std::fs::write(&path2, &v1).unwrap();
+    let mut indexer2 = setup2.indexer(IndexOptions::default());
+    indexer2.sync(&[setup2.files()]).unwrap();
+    run(&mut indexer2);
+    assert_eq!(indexer2.doc_cache_misses(), 1);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let v2 = prose(155_000, 9, Some((120_000, "narwhal")));
+    std::fs::write(&path2, &v2).unwrap();
+    finish(&mut indexer2);
+    assert!(
+        indexer2.doc_cache_misses() >= 2,
+        "disk modification must invalidate cached chunks instead of serving stale data"
+    );
+    assert!(!found(&indexer2.store, "narwhal").is_empty());
 }
 

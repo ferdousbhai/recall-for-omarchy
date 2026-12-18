@@ -3,10 +3,13 @@
 //! Model work goes to an `Embedder` (made on first use, freed by `close_worker`). Extraction (vips, OCR, poppler,
 //! ffmpeg) runs on a second thread one job ahead, so reading files and embedding them overlap (see `process`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -110,27 +113,353 @@ struct ReadyImage {
     ocr: String,
 }
 
+struct ReadyDoc {
+    slot: usize,
+    chunks: Vec<String>,
+    read: Range<usize>,
+    total: usize,
+    characters: usize,
+    truncated: bool,
+}
+
+struct ReadyCode {
+    slot: usize,
+    file: code::File,
+}
+
 enum Payload {
     Nothing,
     Images { screenshot: bool, ready: Vec<ReadyImage> },
     /// `read`: the pages read (from 0) of the PDF's `total`.
     Pdf { pages: Vec<pdf::Page>, read: Range<usize>, total: usize, title: Option<String> },
-    /// `chunks`: the ones in `read` (from 0) of the document's `total` (counted up to `max_chunks` + 1).
-    /// `truncated`: true when extraction itself stopped at the chunk budget (e.g. a huge spreadsheet).
-    Doc { chunks: Vec<String>, read: Range<usize>, total: usize, characters: usize, truncated: bool },
+    /// One or more extracted documents (a batch of small docs, or one step of a long doc).
+    Docs(Vec<ReadyDoc>),
     Audio { pieces: Vec<Piece>, duration: f64 },
     Video { frames: Vec<Piece>, sound: Vec<Piece>, duration: f64 },
-    Code(code::File),
+    /// One or more extracted code files batched together for embedding and commit.
+    Codes(Vec<ReadyCode>),
 }
 
-/// A job read from disk and decoded, ready for the model. Its scratch files live in `folder`.
+/// A job read from disk and decoded, ready for the model. Scratch files (only for media/PDFs) live in `folder`.
 struct Prepared {
     batch: Vec<FileRecord>,
     step: Option<Range<usize>>,
-    folder: PathBuf,
+    folder: Option<PathBuf>,
     /// Files already settled (skipped or failed while reading).
     outcomes: BTreeMap<usize, (String, Option<String>)>,
     payload: Payload,
+}
+
+/// Bounded in-memory cache of extracted chunks for multi-step (`partial`) long documents so `finish_long_files`
+/// does not re-unzip/re-parse/re-chunk the same file on every `doc_step` slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ino: u64,
+    dev: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ino: meta.ino(),
+        dev: meta.dev(),
+    })
+}
+
+struct CachedDoc {
+    path: String,
+    max_chunks: usize,
+    stamp: FileStamp,
+    chunks: Arc<Vec<String>>,
+    characters: usize,
+    truncated: bool,
+    approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct DocChunkCache {
+    entries: HashMap<i64, CachedDoc>,
+    order: VecDeque<i64>,
+    total_bytes: usize,
+    hits: usize,
+    misses: usize,
+}
+
+impl DocChunkCache {
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+    fn get(
+        &mut self,
+        file_id: i64,
+        path: &str,
+        max_chunks: usize,
+        stamp: Option<&FileStamp>,
+    ) -> Option<(Arc<Vec<String>>, usize, bool)> {
+        let stamp = stamp?;
+        let matches = self
+            .entries
+            .get(&file_id)
+            .is_some_and(|e| e.path == path && e.max_chunks == max_chunks && &e.stamp == stamp);
+        if matches {
+            self.hits += 1;
+            let e = &self.entries[&file_id];
+            return Some((Arc::clone(&e.chunks), e.characters, e.truncated));
+        }
+        if self.entries.contains_key(&file_id) {
+            self.remove(file_id);
+        }
+        None
+    }
+
+    fn insert(&mut self, file_id: i64, mut entry: CachedDoc) {
+        self.remove(file_id);
+        let approx_bytes: usize = entry
+            .chunks
+            .iter()
+            .map(|c| c.len() + std::mem::size_of::<String>())
+            .sum();
+        if approx_bytes > Self::MAX_BYTES {
+            return;
+        }
+        entry.approx_bytes = approx_bytes;
+        while self.total_bytes + approx_bytes > Self::MAX_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        self.total_bytes += approx_bytes;
+        self.order.push_back(file_id);
+        self.entries.insert(file_id, entry);
+    }
+
+    fn remove(&mut self, file_id: i64) {
+        if let Some(removed) = self.entries.remove(&file_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            self.order.retain(|&id| id != file_id);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
+type LeafTask = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct PoolQueue {
+    tasks: VecDeque<LeafTask>,
+    closed: bool,
+}
+
+/// Persistent bounded thread pool for parallel leaf file extraction inside multi-file batches (`Images`, `Docs`,
+/// `Codes`), avoiding per-job and per-batch OS thread creation/teardown.
+struct ExtractPool {
+    queue: Arc<(Mutex<PoolQueue>, Condvar)>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ExtractPool {
+    fn new(worker_count: usize) -> Self {
+        let queue = Arc::new((Mutex::new(PoolQueue::default()), Condvar::new()));
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let q = Arc::clone(&queue);
+            workers.push(
+                std::thread::Builder::new()
+                    .name("recall-extract".into())
+                    .spawn(move || {
+                        let (lock, cond) = &*q;
+                        loop {
+                            let task = {
+                                let mut state = lock.lock().unwrap();
+                                while state.tasks.is_empty() && !state.closed {
+                                    state = cond.wait(state).unwrap();
+                                }
+                                match state.tasks.pop_front() {
+                                    Some(task) => task,
+                                    None => break,
+                                }
+                            };
+                            task();
+                        }
+                    })
+                    .expect("extract worker thread"),
+            );
+        }
+        Self { queue, workers }
+    }
+
+    /// Runs `f` across every element of `items` in parallel using this pool plus the calling thread.
+    fn map<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
+    where
+        T: Send + Sync + 'static,
+        R: Send + 'static,
+        F: Fn(&T) -> R + Send + Sync + 'static,
+    {
+        let len = items.len();
+        if len <= 1 || self.workers.is_empty() {
+            return items.iter().map(f).collect();
+        }
+        let helpers = self.workers.len().min(len - 1);
+        let items = Arc::new(items);
+        let f = Arc::new(f);
+        let next = Arc::new(AtomicUsize::new(0));
+        let slots: Arc<Vec<Mutex<Option<R>>>> =
+            Arc::new((0..len).map(|_| Mutex::new(None)).collect());
+        let pending = Arc::new((Mutex::new(helpers), Condvar::new()));
+
+        {
+            let (lock, cond) = &*self.queue;
+            let mut state = lock.lock().unwrap();
+            for _ in 0..helpers {
+                let items = Arc::clone(&items);
+                let f = Arc::clone(&f);
+                let next = Arc::clone(&next);
+                let slots = Arc::clone(&slots);
+                let pending = Arc::clone(&pending);
+                state.tasks.push_back(Box::new(move || {
+                    struct PendingGuard(Arc<(Mutex<usize>, Condvar)>);
+                    impl Drop for PendingGuard {
+                        fn drop(&mut self) {
+                            let (p_lock, p_cond) = &*self.0;
+                            let mut rem = p_lock.lock().unwrap();
+                            *rem = rem.saturating_sub(1);
+                            if *rem == 0 {
+                                p_cond.notify_one();
+                            }
+                        }
+                    }
+                    let _guard = PendingGuard(pending);
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        let out = f(&items[idx]);
+                        *slots[idx].lock().unwrap() = Some(out);
+                    }
+                }));
+            }
+            cond.notify_all();
+        }
+
+        // Calling thread participates in the same work-stealing loop so no thread sits idle.
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= items.len() {
+                break;
+            }
+            let out = f(&items[idx]);
+            *slots[idx].lock().unwrap() = Some(out);
+        }
+
+        let (p_lock, p_cond) = &*pending;
+        let mut rem = p_lock.lock().unwrap();
+        while *rem > 0 {
+            rem = p_cond.wait(rem).unwrap();
+        }
+        drop(rem);
+
+        slots
+            .iter()
+            .map(|slot| slot.lock().unwrap().take().expect("extracted slot"))
+            .collect()
+    }
+}
+
+impl Drop for ExtractPool {
+    fn drop(&mut self) {
+        {
+            let (lock, cond) = &*self.queue;
+            lock.lock().unwrap().closed = true;
+            cond.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct PrepareRequest {
+    job: Job,
+    options: IndexOptions,
+    folder: Option<PathBuf>,
+    reply: mpsc::Sender<Prepared>,
+}
+
+/// Persistent single-job lookahead thread overlapping extraction of job `i + 1` with embedding/commit of job `i`.
+struct PreparePipeline {
+    tx: Option<mpsc::Sender<PrepareRequest>>,
+    thread: Option<JoinHandle<()>>,
+    pool: Arc<ExtractPool>,
+}
+
+impl PreparePipeline {
+    fn new(doc_cache: Arc<Mutex<DocChunkCache>>) -> Self {
+        let extract_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+            .saturating_sub(1);
+        let pool = Arc::new(ExtractPool::new(extract_workers));
+        let worker_pool = Arc::clone(&pool);
+        let (tx, rx) = mpsc::channel::<PrepareRequest>();
+        let thread = std::thread::Builder::new()
+            .name("recall-prepare".into())
+            .spawn(move || {
+                while let Ok(req) = rx.recv() {
+                    let prepared = Indexer::prepare_catching(
+                        req.job,
+                        &req.options,
+                        req.folder,
+                        &worker_pool,
+                        &doc_cache,
+                    );
+                    let _ = req.reply.send(prepared);
+                }
+            })
+            .expect("prepare pipeline thread");
+        Self {
+            tx: Some(tx),
+            thread: Some(thread),
+            pool,
+        }
+    }
+
+    fn submit(&self, job: Job, options: IndexOptions, folder: Option<PathBuf>) -> mpsc::Receiver<Prepared> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .expect("pipeline active")
+            .send(PrepareRequest { job, options, folder, reply })
+            .expect("prepare pipeline running");
+        rx
+    }
+}
+
+impl Drop for PreparePipeline {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn needs_scratch(kind: FileKind) -> bool {
+    !matches!(kind, FileKind::Doc | FileKind::Code)
 }
 
 fn clamped(range: Range<usize>, end: usize) -> Range<usize> {
@@ -163,6 +492,8 @@ pub struct Indexer {
     worker: Option<Box<dyn Embedder>>,
     scratch: PathBuf,
     jobs_prepared: usize,
+    pipeline: Option<PreparePipeline>,
+    doc_cache: Arc<Mutex<DocChunkCache>>,
     /// When set, an index built with another model or other settings is emptied and embedded again (the app: a new
     /// version may bring a new model), and this hears about it. When None, indexing stops with `FingerprintMismatch`.
     pub reset_on_model_change: Option<ResetHook>,
@@ -174,11 +505,10 @@ pub struct Indexer {
 impl Indexer {
     pub fn new(store: Store, options: IndexOptions, make_embedder: MakeEmbedder) -> Result<Self> {
         // One folder per process ($TMPDIR/Recall-<pid>, which the helper clears up after a process that died), and one
-        // in it per indexer: the helper runs two (the main index and the code index), and each clears its own away.
+        // in it per indexer: created lazily only when a media/PDF job needs scratch files (pure text/code never does).
         let scratch = std::env::temp_dir()
             .join(format!("Recall-{}", std::process::id()))
             .join(crate::paths::unique_name());
-        std::fs::create_dir_all(&scratch)?;
         Ok(Self {
             store,
             options,
@@ -186,9 +516,23 @@ impl Indexer {
             worker: None,
             scratch,
             jobs_prepared: 0,
+            pipeline: None,
+            doc_cache: Arc::new(Mutex::new(DocChunkCache::default())),
             reset_on_model_change: None,
             embedder_source: None,
         })
+    }
+
+    pub fn doc_cache_hits(&self) -> usize {
+        self.doc_cache.lock().unwrap().hits
+    }
+
+    pub fn doc_cache_misses(&self) -> usize {
+        self.doc_cache.lock().unwrap().misses
+    }
+
+    pub fn scratch_dir(&self) -> &Path {
+        &self.scratch
     }
 
     /// Frees the embedding model (about 1 GB) until the next file needs it.
@@ -198,10 +542,14 @@ impl Indexer {
         }
     }
 
-    /// Stops the worker and removes the scratch folder.
+    /// Stops the worker, shuts down the extraction pool, clears cached chunks, and removes any scratch folder.
     pub fn finish(&mut self) {
+        self.pipeline = None;
+        self.doc_cache.lock().unwrap().clear();
         self.close_worker();
-        let _ = std::fs::remove_dir_all(&self.scratch);
+        if self.scratch.exists() {
+            let _ = std::fs::remove_dir_all(&self.scratch);
+        }
     }
 
     pub fn worker_is_running(&self) -> bool {
@@ -290,6 +638,7 @@ impl Indexer {
                 }
                 Ok(())
             })?;
+            self.store.prune_vector_changes()?;
         }
         summary.crawl = crawl;
         Ok(summary)
@@ -305,7 +654,7 @@ impl Indexer {
                on_event: &mut dyn FnMut(&Event)) -> Result<States> {
         let queue = self.store.pending(limit, only)?;
         let total = queue.len();
-        let jobs: Vec<Job> = batches(&queue).into_iter().map(|files| Job { files, step: None }).collect();
+        let jobs: Vec<Job> = batches(&queue, &self.options).into_iter().map(|files| Job { files, step: None }).collect();
         let mut states = States::new();
         let mut done = 0;
         self.process(jobs, should_stop, &mut |_, job, results, seconds| {
@@ -391,7 +740,10 @@ impl Indexer {
     fn process(&mut self, jobs: Vec<Job>, should_stop: &mut dyn FnMut() -> bool,
                committed: &mut CommitCallback<'_>, skip: &mut dyn FnMut(&Job) -> bool)
         -> Result<()> {
-        let mut ahead: Option<JoinHandle<Prepared>> = None;
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let mut ahead: Option<mpsc::Receiver<Prepared>> = None;
         let mut result = Ok(());
         for (index, job) in jobs.iter().enumerate() {
             if should_stop() {
@@ -399,7 +751,7 @@ impl Indexer {
             }
             let started = Instant::now();
             let prepared = match ahead.take() {
-                Some(handle) => handle.join().expect("prepare thread"),
+                Some(rx) => rx.recv().expect("prepare pipeline"),
                 None => self.prepare_now(job.clone()),
             };
             if index + 1 < jobs.len() {
@@ -415,15 +767,19 @@ impl Indexer {
                     Err(error) => result = Err(error),
                 }
             }
-            let _ = std::fs::remove_dir_all(&folder);
+            if let Some(folder) = folder {
+                let _ = std::fs::remove_dir_all(&folder);
+            }
             if result.is_err() {
                 break;
             }
         }
-        // A job prepared for a run that stopped early: throw its files away.
-        if let Some(handle) = ahead {
-            if let Ok(prepared) = handle.join() {
-                let _ = std::fs::remove_dir_all(prepared.folder);
+        // A job prepared for a run that stopped early: throw its scratch files away.
+        if let Some(rx) = ahead {
+            if let Ok(prepared) = rx.recv() {
+                if let Some(folder) = prepared.folder {
+                    let _ = std::fs::remove_dir_all(folder);
+                }
             }
         }
         result
@@ -468,40 +824,56 @@ impl Indexer {
         Ok(self.worker.as_mut().expect("started"))
     }
 
-    // MARK: Prepare (another thread: files only, no database, no model)
+    // MARK: Prepare (persistent extraction pool: files only, no database, no model)
 
-    fn prepare_catching(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
+    fn ensure_pipeline(&mut self) -> &PreparePipeline {
+        let cache = Arc::clone(&self.doc_cache);
+        self.pipeline.get_or_insert_with(|| PreparePipeline::new(cache))
+    }
+
+    fn next_scratch_folder(&mut self, kind: FileKind) -> Option<PathBuf> {
+        self.jobs_prepared += 1;
+        needs_scratch(kind).then(|| self.scratch.join(format!("batch-{}", self.jobs_prepared)))
+    }
+
+    fn prepare_catching(
+        job: Job,
+        options: &IndexOptions,
+        folder: Option<PathBuf>,
+        pool: &ExtractPool,
+        doc_cache: &Arc<Mutex<DocChunkCache>>,
+    ) -> Prepared {
         // A panic while reading one malformed file must not take down the indexing worker (and then
         // retry the same file forever): record the batch as failed instead.
         let batch = job.files.clone();
         let step = job.step.clone();
         let scratch = folder.clone();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(job, options, folder)))
-            .unwrap_or_else(|_| Prepared {
-                outcomes: (0..batch.len())
-                    .map(|slot| (slot, ("failed".into(), Some("reader crashed on this file".into()))))
-                    .collect(),
-                batch,
-                step,
-                folder: scratch,
-                payload: Payload::Nothing,
-            })
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prepare(job, options, folder, pool, doc_cache)
+        }))
+        .unwrap_or_else(|_| Prepared {
+            outcomes: (0..batch.len())
+                .map(|slot| (slot, ("failed".into(), Some("reader crashed on this file".into()))))
+                .collect(),
+            batch,
+            step,
+            folder: scratch,
+            payload: Payload::Nothing,
+        })
     }
 
     fn prepare_now(&mut self, job: Job) -> Prepared {
-        self.jobs_prepared += 1;
-        let folder = self.scratch.join(format!("batch-{}", self.jobs_prepared));
-        Self::prepare_catching(job, &self.options, folder)
+        let folder = self.next_scratch_folder(job.files[0].kind);
+        let options = self.options.clone();
+        let doc_cache = Arc::clone(&self.doc_cache);
+        let pool = Arc::clone(&self.ensure_pipeline().pool);
+        Self::prepare_catching(job, &options, folder, &pool, &doc_cache)
     }
 
-    fn prepare(&mut self, job: Job) -> JoinHandle<Prepared> {
-        self.jobs_prepared += 1;
+    fn prepare(&mut self, job: Job) -> mpsc::Receiver<Prepared> {
+        let folder = self.next_scratch_folder(job.files[0].kind);
         let options = self.options.clone();
-        let folder = self.scratch.join(format!("batch-{}", self.jobs_prepared));
-        std::thread::Builder::new()
-            .name("recall-prepare".into())
-            .spawn(move || Self::prepare_catching(job, &options, folder))
-            .expect("thread")
+        self.ensure_pipeline().submit(job, options, folder)
     }
 
     // MARK: Commit (the indexing thread: the model and the database)
@@ -515,9 +887,15 @@ impl Indexer {
             return Ok(vec![self.stop_reading(&batch[0], step.start, &why)?]);
         }
         let mut results: Vec<Outcome> = vec![("failed".into(), None); batch.len()];
-        for (slot, (state, detail)) in &prepared.outcomes {
-            self.store.finish(batch[*slot].id, state, detail.as_deref(), &Info::new())?;
-            results[*slot] = (state.clone(), detail.clone());
+        if !prepared.outcomes.is_empty() {
+            let store = &self.store;
+            store.transaction(|| {
+                for (slot, (state, detail)) in &prepared.outcomes {
+                    store.finish(batch[*slot].id, state, detail.as_deref(), &Info::new())?;
+                    results[*slot] = (state.clone(), detail.clone());
+                }
+                Ok(())
+            })?;
         }
         let payload = std::mem::replace(&mut prepared.payload, Payload::Nothing);
         let outcome = match payload {
@@ -526,15 +904,12 @@ impl Indexer {
             Payload::Pdf { pages, read, total, title } => {
                 self.pdf(&batch[0], &pages, read, total, title, later).map(|result| results[0] = result)
             }
-            Payload::Doc { chunks, read, total, characters, truncated } => {
-                self.doc(&batch[0], &chunks, read, total, characters, truncated, later)
-                    .map(|result| results[0] = result)
-            }
+            Payload::Docs(ready) => self.docs_batch(&batch, ready, later, &mut results),
             Payload::Audio { pieces, duration } => self.audio(&batch[0], &pieces, duration).map(|r| results[0] = r),
             Payload::Video { frames, sound, duration } => {
                 self.video(&batch[0], &frames, &sound, duration).map(|result| results[0] = result)
             }
-            Payload::Code(file) => self.code(&batch[0], &file).map(|result| results[0] = result),
+            Payload::Codes(ready) => self.codes_batch(&batch, ready, &mut results),
         };
         if let Err(error) = outcome {
             if stops_the_run(&error) {
@@ -544,12 +919,16 @@ impl Indexer {
             if let Some(step) = &step {
                 return Ok(vec![self.stop_reading(&batch[0], step.start, &why)?]);
             }
-            for (slot, file) in batch.iter().enumerate() {
-                if !prepared.outcomes.contains_key(&slot) {
-                    self.store.finish(file.id, "failed", Some(&why), &Info::new())?;
-                    results[slot] = ("failed".into(), Some(why.clone()));
+            let store = &self.store;
+            store.transaction(|| {
+                for (slot, file) in batch.iter().enumerate() {
+                    if !prepared.outcomes.contains_key(&slot) {
+                        store.finish(file.id, "failed", Some(&why), &Info::new())?;
+                        results[slot] = ("failed".into(), Some(why.clone()));
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(results)
     }
@@ -557,6 +936,7 @@ impl Indexer {
     /// A long file that can't be read any further: it keeps the pages or chunks read so far, which stay searchable,
     /// and counts as done rather than failed or waiting to be tried again and again.
     fn stop_reading(&self, file: &FileRecord, place: usize, problem: &str) -> Result<Outcome> {
+        self.doc_cache.lock().unwrap().remove(file.id);
         let mut info = self.store.info(file.id)?;
         info.remove("read_to");
         info.remove("read_end");
@@ -690,127 +1070,222 @@ impl Indexer {
         Ok((if unread { "partial" } else { "done" }.into(), Some(note)))
     }
 
-    /// The vectors of `texts`, passages of `file` that are embedded under `title`. A passage the file already had
-    /// before it changed keeps the vector it had (`Store::kept`), and only the others go to the model: a chat or a
-    /// log that grew costs its new end, not all of it again. The model isn't started when nothing is new.
-    fn text_vectors(&mut self, file: &FileRecord, title: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
+    /// Embeds `pending` prompts in batches of up to `shared::BATCH` (32) and inserts the resulting vectors into
+    /// `per_file[item_idx][chunk_idx]`. Does not start the worker when `pending` is empty.
+    fn embed_text_batch(
+        &mut self,
+        pending: Vec<(usize, usize, String)>,
+        per_file: &mut [HashMap<usize, Vec<f32>>],
+    ) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
         }
-        let kept = self.store.kept(file.id)?;
-        if kept.is_empty() {
-            let inputs: Vec<String> = texts.iter().map(|text| prompts::document(Some(title), text)).collect();
+        for group in pending.chunks(crate::shared::BATCH) {
+            let inputs: Vec<String> = group.iter().map(|(_, _, prompt)| prompt.clone()).collect();
             let embedded = self.full_worker()?.embed_texts(&inputs)?;
             if embedded.len() != inputs.len() {
-                return Err(WorkerError::Failed(format!("{} vectors for {} texts", embedded.len(), inputs.len())).into());
+                return Err(
+                    WorkerError::Failed(format!("{} vectors for {} texts", embedded.len(), inputs.len())).into(),
+                );
             }
-            return Ok(embedded);
-        }
-        let mut vectors: Vec<Option<Vec<f32>>> =
-            texts.iter().map(|text| kept.get(&store::digest(text)).cloned()).collect();
-        let new: Vec<usize> = (0..texts.len()).filter(|index| vectors[*index].is_none()).collect();
-        if !new.is_empty() {
-            let inputs: Vec<String> = new.iter().map(|index| prompts::document(Some(title), texts[*index])).collect();
-            let embedded = self.full_worker()?.embed_texts(&inputs)?;
-            if embedded.len() != inputs.len() {
-                return Err(WorkerError::Failed(format!("{} vectors for {} texts", embedded.len(), inputs.len())).into());
-            }
-            for (index, vector) in new.into_iter().zip(embedded) {
-                vectors[index] = Some(vector);
+            for (&(item_idx, chunk_idx, _), vector) in group.iter().zip(embedded) {
+                per_file[item_idx].insert(chunk_idx, vector);
             }
         }
-        Ok(vectors.into_iter().flatten().collect())
+        Ok(())
     }
 
-    /// Chunks `read` of a document (all of a short one, a step of a long one), the way `pdf` reads pages.
-    #[allow(clippy::too_many_arguments)]
-    fn doc(&mut self, file: &FileRecord, chunks: &[String], read: Range<usize>, total: usize, characters: usize,
-           truncated: bool, later: bool) -> Result<Outcome> {
-        if total == 0 {
-            self.store.finish(file.id, "skipped", Some("no text"), &Info::new())?;
-            return Ok(("skipped".into(), Some("no text".into())));
+    /// Embeds and commits a batch of documents (1..=32 small files, or one step of a long document) in one SQLite
+    /// transaction, packing chunks into up to 32-item embedding calls while reusing `Store::kept` vectors.
+    fn docs_batch(
+        &mut self,
+        batch: &[FileRecord],
+        ready: Vec<ReadyDoc>,
+        later: bool,
+        results: &mut [Outcome],
+    ) -> Result<()> {
+        if ready.is_empty() {
+            return Ok(());
         }
-        let title = stem(&file.path);
-        // Text that's mostly digits (a data dump saved as .txt) gets keyword search only.
-        let worded: Vec<usize> = (0..chunks.len()).filter(|index| text::has_words(&chunks[*index])).collect();
-        let texts: Vec<&str> = worded.iter().map(|index| chunks[*index].as_str()).collect();
-        let vectors = self.text_vectors(file, &title, &texts)?;
-        let vector: HashMap<usize, Vec<f32>> = worded.iter().copied().zip(vectors).collect();
-        let end = total.min(self.options.max_chunks);
-        let unread = read.end < end;
+        let mut per_doc: Vec<HashMap<usize, Vec<f32>>> = vec![HashMap::new(); ready.len()];
+        let mut worded_counts: Vec<usize> = vec![0; ready.len()];
+        let mut pending: Vec<(usize, usize, String)> = Vec::new();
+
+        for (item_idx, item) in ready.iter().enumerate() {
+            if item.total == 0 {
+                continue;
+            }
+            let file = &batch[item.slot];
+            let title = stem(&file.path);
+            // Text that's mostly digits (a data dump saved as .txt) gets keyword search only.
+            let worded: Vec<usize> = (0..item.chunks.len())
+                .filter(|&index| text::has_words(&item.chunks[index]))
+                .collect();
+            worded_counts[item_idx] = worded.len();
+            if worded.is_empty() {
+                continue;
+            }
+            let kept = self.store.kept(file.id)?;
+            for chunk_idx in worded {
+                let chunk = &item.chunks[chunk_idx];
+                if let Some(vector) = (!kept.is_empty()).then(|| kept.get(&store::digest(chunk))).flatten() {
+                    per_doc[item_idx].insert(chunk_idx, vector.clone());
+                } else {
+                    pending.push((item_idx, chunk_idx, prompts::document(Some(&title), chunk)));
+                }
+            }
+        }
+
+        self.embed_text_batch(pending, &mut per_doc)?;
+
+        let max_chunks = self.options.max_chunks;
         let store = &self.store;
         store.transaction(|| {
-            for (offset, chunk) in chunks.iter().enumerate() {
-                store.add_segment(file.id, SegmentKind::Chunk, Modality::Text, Some((read.start + offset + 1) as f64),
-                                  None, Some(&excerpt(chunk, 240)), Some(chunk),
-                                  vector.get(&offset).map(Vec::as_slice))?;
+            for (item_idx, item) in ready.iter().enumerate() {
+                let file = &batch[item.slot];
+                if item.total == 0 {
+                    store.finish(file.id, "skipped", Some("no text"), &Info::new())?;
+                    results[item.slot] = ("skipped".into(), Some("no text".into()));
+                    continue;
+                }
+                let vectors = &per_doc[item_idx];
+                for (offset, chunk) in item.chunks.iter().enumerate() {
+                    store.add_segment(
+                        file.id,
+                        SegmentKind::Chunk,
+                        Modality::Text,
+                        Some((item.read.start + offset + 1) as f64),
+                        None,
+                        Some(&excerpt(chunk, 240)),
+                        Some(chunk),
+                        vectors.get(&offset).map(Vec::as_slice),
+                    )?;
+                }
+                let end = item.total.min(max_chunks);
+                let unread = item.read.end < end;
+                let mut info = Info::new();
+                info.insert("chunks".into(), end.to_string());
+                info.insert("chars".into(), item.characters.to_string());
+                if unread {
+                    info.insert("read_to".into(), item.read.end.to_string());
+                    info.insert("read_end".into(), end.to_string());
+                }
+                let detail = if unread {
+                    Some(format!("read to chunk {} of {end}", item.read.end))
+                } else if end < item.total || item.truncated {
+                    Some(format!("the first {end} chunks"))
+                } else {
+                    None
+                };
+                store.finish(file.id, if unread { "partial" } else { "done" }, detail.as_deref(), &info)?;
+                let span = if later {
+                    format!("chunks {}–{} of {end}", item.read.start + 1, item.read.end)
+                } else if unread {
+                    format!("{} of {end} chunks", item.chunks.len())
+                } else {
+                    format!("{} chunks", item.chunks.len())
+                };
+                let keywords_only = item.chunks.len() - worded_counts[item_idx];
+                let note = span
+                    + &if keywords_only > 0 {
+                        format!(", {keywords_only} for keywords only")
+                    } else {
+                        String::new()
+                    };
+                results[item.slot] = (if unread { "partial" } else { "done" }.into(), Some(note));
             }
-            let mut info = Info::new();
-            info.insert("chunks".into(), end.to_string());
-            info.insert("chars".into(), characters.to_string());
-            if unread {
-                info.insert("read_to".into(), read.end.to_string());
-                info.insert("read_end".into(), end.to_string());
-            }
-            let detail = if unread {
-                Some(format!("read to chunk {} of {end}", read.end))
-            } else if end < total || truncated {
-                Some(format!("the first {end} chunks"))
-            } else {
-                None
-            };
-            store.finish(file.id, if unread { "partial" } else { "done" }, detail.as_deref(), &info)
-        })?;
-        let span = if later {
-            format!("chunks {}–{} of {end}", read.start + 1, read.end)
-        } else if unread {
-            format!("{} of {end} chunks", chunks.len())
-        } else {
-            format!("{} chunks", chunks.len())
-        };
-        let keywords_only = chunks.len() - worded.len();
-        let note = span + &if keywords_only > 0 { format!(", {keywords_only} for keywords only") } else { String::new() };
-        Ok((if unread { "partial" } else { "done" }.into(), Some(note)))
+            Ok(())
+        })
     }
 
-    /// A code file's stretches of lines (a notebook's of cells), each embedded with the file's path in its repo as its
-    /// title, and kept with its lines for keyword search and for opening at the place.
-    fn code(&mut self, file: &FileRecord, code: &code::File) -> Result<Outcome> {
-        if code.pieces.is_empty() {
-            self.store.finish(file.id, "skipped", Some("no code"), &Info::new())?;
-            return Ok(("skipped".into(), Some("no code".into())));
+    /// Embeds and commits a batch of code files (1..=32 small files) in one SQLite transaction, packing stretches into
+    /// up to 32-item embedding calls while reusing `Store::kept` vectors.
+    fn codes_batch(
+        &mut self,
+        batch: &[FileRecord],
+        ready: Vec<ReadyCode>,
+        results: &mut [Outcome],
+    ) -> Result<()> {
+        if ready.is_empty() {
+            return Ok(());
         }
-        // Lines that are mostly numbers and symbols (a table of constants) get keyword search only.
-        let worded: Vec<usize> = (0..code.pieces.len()).filter(|index| text::has_words(&code.pieces[*index].text)).collect();
-        let texts: Vec<&str> = worded.iter().map(|index| code.pieces[*index].text.as_str()).collect();
-        let vectors = self.text_vectors(file, &code.title, &texts)?;
-        let vector: HashMap<usize, Vec<f32>> = worded.iter().copied().zip(vectors).collect();
-        let kind = if code.cells.is_none() { SegmentKind::Lines } else { SegmentKind::Cells };
+        let mut per_file: Vec<HashMap<usize, Vec<f32>>> = vec![HashMap::new(); ready.len()];
+        let mut worded_counts: Vec<usize> = vec![0; ready.len()];
+        let mut pending: Vec<(usize, usize, String)> = Vec::new();
+
+        for (item_idx, item) in ready.iter().enumerate() {
+            if item.file.pieces.is_empty() {
+                continue;
+            }
+            let file = &batch[item.slot];
+            // Lines that are mostly numbers and symbols (a table of constants) get keyword search only.
+            let worded: Vec<usize> = (0..item.file.pieces.len())
+                .filter(|&index| text::has_words(&item.file.pieces[index].text))
+                .collect();
+            worded_counts[item_idx] = worded.len();
+            if worded.is_empty() {
+                continue;
+            }
+            let kept = self.store.kept(file.id)?;
+            for piece_idx in worded {
+                let piece_text = &item.file.pieces[piece_idx].text;
+                if let Some(vector) = (!kept.is_empty()).then(|| kept.get(&store::digest(piece_text))).flatten() {
+                    per_file[item_idx].insert(piece_idx, vector.clone());
+                } else {
+                    pending.push((item_idx, piece_idx, prompts::document(Some(&item.file.title), piece_text)));
+                }
+            }
+        }
+
+        self.embed_text_batch(pending, &mut per_file)?;
+
         let store = &self.store;
         store.transaction(|| {
-            for (offset, piece) in code.pieces.iter().enumerate() {
-                store.add_segment(file.id, kind, Modality::Text, Some(piece.first as f64), Some(piece.last as f64),
-                                  Some(&code::summary(&piece.text)), Some(&piece.text),
-                                  vector.get(&offset).map(Vec::as_slice))?;
+            for (item_idx, item) in ready.iter().enumerate() {
+                let file = &batch[item.slot];
+                if item.file.pieces.is_empty() {
+                    store.finish(file.id, "skipped", Some("no code"), &Info::new())?;
+                    results[item.slot] = ("skipped".into(), Some("no code".into()));
+                    continue;
+                }
+                let vectors = &per_file[item_idx];
+                let kind = if item.file.cells.is_none() { SegmentKind::Lines } else { SegmentKind::Cells };
+                for (offset, piece) in item.file.pieces.iter().enumerate() {
+                    store.add_segment(
+                        file.id,
+                        kind,
+                        Modality::Text,
+                        Some(piece.first as f64),
+                        Some(piece.last as f64),
+                        Some(&code::summary(&piece.text)),
+                        Some(&piece.text),
+                        vectors.get(&offset).map(Vec::as_slice),
+                    )?;
+                }
+                let mut info = Info::new();
+                info.insert("lines".into(), item.file.lines.to_string());
+                if let Some(cells) = item.file.cells {
+                    info.insert("cells".into(), cells.to_string());
+                }
+                if let Some(repo) = &item.file.repo {
+                    info.insert("repo".into(), repo.clone());
+                }
+                store.finish(file.id, "done", None, &info)?;
+                let size = match item.file.cells {
+                    Some(cells) => format!("{cells} cells"),
+                    None => format!("{} lines", item.file.lines),
+                };
+                let keywords_only = item.file.pieces.len() - worded_counts[item_idx];
+                let note = format!("{} stretches, {size}", item.file.pieces.len())
+                    + &if keywords_only > 0 {
+                        format!(", {keywords_only} for keywords only")
+                    } else {
+                        String::new()
+                    };
+                results[item.slot] = ("done".into(), Some(note));
             }
-            let mut info = Info::new();
-            info.insert("lines".into(), code.lines.to_string());
-            if let Some(cells) = code.cells {
-                info.insert("cells".into(), cells.to_string());
-            }
-            if let Some(repo) = &code.repo {
-                info.insert("repo".into(), repo.clone());
-            }
-            store.finish(file.id, "done", None, &info)
-        })?;
-        let size = match code.cells {
-            Some(cells) => format!("{cells} cells"),
-            None => format!("{} lines", code.lines),
-        };
-        let keywords_only = code.pieces.len() - worded.len();
-        let note = format!("{} stretches, {size}", code.pieces.len())
-            + &if keywords_only > 0 { format!(", {keywords_only} for keywords only") } else { String::new() };
-        Ok(("done".into(), Some(note)))
+            Ok(())
+        })
     }
 
     fn audio(&mut self, file: &FileRecord, pieces: &[Piece], duration: f64) -> Result<Outcome> {
@@ -873,19 +1348,65 @@ impl Drop for Indexer {
     }
 }
 
-/// Images and screenshots go to the model 8 at a time; other files one by one.
-fn batches(queue: &[FileRecord]) -> Vec<Vec<FileRecord>> {
+const TEXT_BATCH_MAX_BYTES: usize = 512 * 1024;
+
+fn estimated_text_chunks(file: &FileRecord, options: &IndexOptions) -> usize {
+    let bytes = file.size.max(0) as usize;
+    match file.kind {
+        FileKind::Doc => match crate::rules::extension(Path::new(&file.path)).as_str() {
+            "docx" | "xlsx" | "pptx" | "odt" => (bytes / 400).max(4),
+            _ => bytes
+                .div_ceil(docs::CHUNK_SIZE.saturating_sub(docs::CHUNK_OVERLAP).max(1))
+                .max(1),
+        },
+        FileKind::Code => {
+            if crate::rules::extension(Path::new(&file.path)) == "ipynb" {
+                (bytes / 1800).max(2)
+            } else {
+                bytes.div_ceil(options.code_stretch.max(1)).max(1)
+            }
+        }
+        _ => 1,
+    }
+}
+
+/// Images/screenshots batch 8 at a time; small Doc/Code files batch up to 32 chunks / 32 files per embedding call;
+/// larger files and PDFs/audio/video run solo.
+fn batches(queue: &[FileRecord], options: &IndexOptions) -> Vec<Vec<FileRecord>> {
     let mut batches = Vec::new();
     let mut index = 0;
     while index < queue.len() {
         let mut batch = vec![queue[index].clone()];
-        if matches!(batch[0].kind, FileKind::Image | FileKind::Screenshot) {
-            while index + batch.len() < queue.len()
-                && batch.len() < 8
-                && queue[index + batch.len()].kind == batch[0].kind
-            {
-                batch.push(queue[index + batch.len()].clone());
+        match batch[0].kind {
+            FileKind::Image | FileKind::Screenshot => {
+                while index + batch.len() < queue.len()
+                    && batch.len() < 8
+                    && queue[index + batch.len()].kind == batch[0].kind
+                {
+                    batch.push(queue[index + batch.len()].clone());
+                }
             }
+            FileKind::Doc | FileKind::Code => {
+                let mut est_chunks = estimated_text_chunks(&batch[0], options);
+                let mut total_bytes = batch[0].size.max(0) as usize;
+                while index + batch.len() < queue.len() && batch.len() < crate::shared::BATCH {
+                    let next = &queue[index + batch.len()];
+                    if next.kind != batch[0].kind {
+                        break;
+                    }
+                    let next_est = estimated_text_chunks(next, options);
+                    let next_bytes = next.size.max(0) as usize;
+                    if est_chunks + next_est > crate::shared::BATCH
+                        || total_bytes.saturating_add(next_bytes) > TEXT_BATCH_MAX_BYTES
+                    {
+                        break;
+                    }
+                    est_chunks += next_est;
+                    total_bytes += next_bytes;
+                    batch.push(next.clone());
+                }
+            }
+            _ => {}
         }
         index += batch.len();
         batches.push(batch);
@@ -893,51 +1414,106 @@ fn batches(queue: &[FileRecord]) -> Vec<Vec<FileRecord>> {
     batches
 }
 
-fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
+fn prepare_doc_one(
+    slot: usize,
+    file: &FileRecord,
+    step: Option<Range<usize>>,
+    options: &IndexOptions,
+    doc_cache: &Mutex<DocChunkCache>,
+) -> std::result::Result<ReadyDoc, ExtractError> {
+    let path = Path::new(&file.path);
+    let stamp = file_stamp(path);
+    let cached = doc_cache
+        .lock()
+        .unwrap()
+        .get(file.id, &file.path, options.max_chunks, stamp.as_ref());
+    if let Some((all_chunks, characters, truncated)) = cached {
+        let end = all_chunks.len().min(options.max_chunks);
+        let read = clamped(step.unwrap_or(0..options.doc_step), end);
+        let slice = all_chunks[read.clone()].to_vec();
+        let total = all_chunks.len();
+        if read.end >= end {
+            doc_cache.lock().unwrap().remove(file.id);
+        }
+        return Ok(ReadyDoc {
+            slot,
+            chunks: slice,
+            read,
+            total,
+            characters,
+            truncated,
+        });
+    }
+    doc_cache.lock().unwrap().misses += 1;
+    let extracted = docs::extract_text(path, options.max_chunks)?;
+    let chunks = docs::chunks(&extracted.text, docs::CHUNK_SIZE, docs::CHUNK_OVERLAP, options.max_chunks + 1);
+    let characters = text::length_chars(&extracted.text);
+    let total = chunks.len();
+    let end = total.min(options.max_chunks);
+    let read = clamped(step.unwrap_or(0..options.doc_step), end);
+    let slice = chunks[read.clone()].to_vec();
+    if read.end < end {
+        if let Some(stamp) = stamp {
+            doc_cache.lock().unwrap().insert(
+                file.id,
+                CachedDoc {
+                    path: file.path.clone(),
+                    max_chunks: options.max_chunks,
+                    stamp,
+                    chunks: Arc::new(chunks),
+                    characters,
+                    truncated: extracted.truncated,
+                    approx_bytes: 0,
+                },
+            );
+        }
+    }
+    Ok(ReadyDoc {
+        slot,
+        chunks: slice,
+        read,
+        total,
+        characters,
+        truncated: extracted.truncated,
+    })
+}
+
+fn prepare(
+    job: Job,
+    options: &IndexOptions,
+    folder: Option<PathBuf>,
+    pool: &ExtractPool,
+    doc_cache: &Arc<Mutex<DocChunkCache>>,
+) -> Prepared {
     let batch = job.files.clone();
-    let mut prepared =
-        Prepared { batch: batch.clone(), step: job.step.clone(), folder, outcomes: BTreeMap::new(), payload: Payload::Nothing };
-    let path = PathBuf::from(&batch[0].path);
+    let mut prepared = Prepared {
+        batch: batch.clone(),
+        step: job.step.clone(),
+        folder,
+        outcomes: BTreeMap::new(),
+        payload: Payload::Nothing,
+    };
+    let kind = batch[0].kind;
     let read = (|| -> std::result::Result<Payload, ExtractError> {
-        std::fs::create_dir_all(&prepared.folder).map_err(|error| ExtractError::Unreadable(error.to_string()))?;
-        let folder = &prepared.folder;
-        Ok(match batch[0].kind {
+        if let Some(dir) = &prepared.folder {
+            std::fs::create_dir_all(dir).map_err(|error| ExtractError::Unreadable(error.to_string()))?;
+        }
+        Ok(match kind {
             FileKind::Image | FileKind::Screenshot => {
-                let screenshot = batch[0].kind == FileKind::Screenshot;
+                let screenshot = kind == FileKind::Screenshot;
                 let max_pixel = if screenshot { 1536 } else { 1024 };
-                let workers = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(4)
-                    .min(batch.len());
+                let folder = prepared.folder.clone().expect("image scratch folder");
+                let min_side = options.min_image_side;
                 type PreparedImage = std::result::Result<(image::Prepared, String), ExtractError>;
-                let prepare_one = |file: &FileRecord| -> PreparedImage {
-                    let path = Path::new(&file.path);
-                    let image = image::prepare(path, max_pixel, options.min_image_side, folder, screenshot)?;
-                    let ocr = if screenshot { ocr::text(path) } else { String::new() };
-                    Ok((image, ocr))
-                };
-                let results: Vec<PreparedImage> = if workers <= 1 {
-                    batch.iter().map(prepare_one).collect()
-                } else {
-                    let next = std::sync::atomic::AtomicUsize::new(0);
-                    let slots: Vec<std::sync::Mutex<Option<PreparedImage>>> =
-                        (0..batch.len()).map(|_| std::sync::Mutex::new(None)).collect();
-                    std::thread::scope(|scope| {
-                        let run = || loop {
-                            let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if slot >= batch.len() {
-                                break;
-                            }
-                            *slots[slot].lock().unwrap() = Some(prepare_one(&batch[slot]));
-                        };
-                        for _ in 1..workers {
-                            scope.spawn(run);
-                        }
-                        run();
-                    });
-                    slots.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect()
-                };
+                let results: Vec<PreparedImage> = pool.map(batch.clone(), move |file| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let path = Path::new(&file.path);
+                        let image = image::prepare(path, max_pixel, min_side, &folder, screenshot)?;
+                        let ocr = if screenshot { ocr::text(path) } else { String::new() };
+                        Ok((image, ocr))
+                    }))
+                    .unwrap_or_else(|_| Err(ExtractError::Unreadable("reader crashed on this file".into())))
+                });
                 let mut ready = Vec::with_capacity(batch.len());
                 for (slot, item) in results.into_iter().enumerate() {
                     match item {
@@ -953,6 +1529,8 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
                 Payload::Images { screenshot, ready }
             }
             FileKind::Pdf => {
+                let path = PathBuf::from(&batch[0].path);
+                let folder = prepared.folder.as_ref().expect("pdf scratch folder");
                 // Long PDFs (books) get their first pages now and the rest after everything else.
                 let mut wanted = 0..0;
                 let read = pdf::pages(&path, |total| {
@@ -967,23 +1545,44 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
                 Payload::Pdf { pages: read.pages, read: wanted, total: read.total, title: read.title }
             }
             FileKind::Doc => {
-                // The chunks are cut the same way every time, so a later step goes on where the last one stopped.
-                let extracted = docs::extract_text(&path, options.max_chunks)?;
-                let chunks = docs::chunks(&extracted.text, docs::CHUNK_SIZE, docs::CHUNK_OVERLAP, options.max_chunks + 1);
-                let read = clamped(job.step.clone().unwrap_or(0..options.doc_step), chunks.len().min(options.max_chunks));
-                Payload::Doc {
-                    chunks: chunks[read.clone()].to_vec(),
-                    read,
-                    total: chunks.len(),
-                    characters: text::length_chars(&extracted.text),
-                    truncated: extracted.truncated,
+                if batch.len() == 1 {
+                    let item = prepare_doc_one(0, &batch[0], job.step.clone(), options, doc_cache)?;
+                    Payload::Docs(vec![item])
+                } else {
+                    let items: Vec<(usize, FileRecord)> = batch.iter().cloned().enumerate().collect();
+                    let opts = options.clone();
+                    let cache = Arc::clone(doc_cache);
+                    let results: Vec<std::result::Result<ReadyDoc, ExtractError>> =
+                        pool.map(items, move |(slot, file)| {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                prepare_doc_one(*slot, file, None, &opts, &cache)
+                            }))
+                            .unwrap_or_else(|_| Err(ExtractError::Unreadable("reader crashed on this file".into())))
+                        });
+                    let mut ready = Vec::with_capacity(batch.len());
+                    for (slot, item) in results.into_iter().enumerate() {
+                        match item {
+                            Ok(doc) => ready.push(doc),
+                            Err(error @ ExtractError::LeftOut(_)) => {
+                                prepared.outcomes.insert(slot, ("skipped".into(), Some(error.to_string())));
+                            }
+                            Err(error) => {
+                                prepared.outcomes.insert(slot, ("failed".into(), Some(error.to_string())));
+                            }
+                        }
+                    }
+                    Payload::Docs(ready)
                 }
             }
             FileKind::Audio => {
+                let path = PathBuf::from(&batch[0].path);
+                let folder = prepared.folder.as_ref().expect("audio scratch folder");
                 let (pieces, duration) = media::audio_windows(&path, options.audio_window, options.audio_hop, folder)?;
                 Payload::Audio { pieces, duration }
             }
             FileKind::Video => {
+                let path = PathBuf::from(&batch[0].path);
+                let folder = prepared.folder.as_ref().expect("video scratch folder");
                 let probe = media::Probe::of(&path)?;
                 let (keyframes, sound) = if probe.has_video && probe.has_audio {
                     std::thread::scope(|scope| {
@@ -1035,7 +1634,36 @@ fn prepare(job: Job, options: &IndexOptions, folder: PathBuf) -> Prepared {
                 let sound = sound?.0;
                 Payload::Video { frames: keyframes.frames, sound, duration: keyframes.duration }
             }
-            FileKind::Code => Payload::Code(code::read(&path, options)?),
+            FileKind::Code => {
+                if batch.len() == 1 {
+                    let file = code::read(Path::new(&batch[0].path), options)?;
+                    Payload::Codes(vec![ReadyCode { slot: 0, file }])
+                } else {
+                    let items: Vec<(usize, FileRecord)> = batch.iter().cloned().enumerate().collect();
+                    let opts = options.clone();
+                    let results: Vec<std::result::Result<ReadyCode, ExtractError>> =
+                        pool.map(items, move |(slot, file)| {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let parsed = code::read(Path::new(&file.path), &opts)?;
+                                Ok(ReadyCode { slot: *slot, file: parsed })
+                            }))
+                            .unwrap_or_else(|_| Err(ExtractError::Unreadable("reader crashed on this file".into())))
+                        });
+                    let mut ready = Vec::with_capacity(batch.len());
+                    for (slot, item) in results.into_iter().enumerate() {
+                        match item {
+                            Ok(code_file) => ready.push(code_file),
+                            Err(error @ ExtractError::LeftOut(_)) => {
+                                prepared.outcomes.insert(slot, ("skipped".into(), Some(error.to_string())));
+                            }
+                            Err(error) => {
+                                prepared.outcomes.insert(slot, ("failed".into(), Some(error.to_string())));
+                            }
+                        }
+                    }
+                    Payload::Codes(ready)
+                }
+            }
         })
     })();
     match read {

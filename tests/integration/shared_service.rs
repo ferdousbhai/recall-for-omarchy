@@ -24,21 +24,26 @@ impl Fixture {
         fs::write(dir.path().join("config/recall/settings.json"), json!({"roots":[],"code_roots":[],"index_directory":dir.path().join("index"),"models_directory":dir.path().join("models"),"encoder_idle_seconds":1}).to_string()).unwrap();
         let script = format!(
             r#"#!/usr/bin/python3
-import sys,json,base64,struct
+import sys,json,base64,struct,time
 from pathlib import Path
 info={info}
 info['text_only']='--text-only' in sys.argv
 log=Path(__file__).with_name('worker.log')
+order=Path(__file__).with_name('order.log')
 with log.open('a') as f:f.write('start\n')
 print(json.dumps({{'ready':True,'info':info}}),flush=True)
 for line in sys.stdin:
  r=json.loads(line)
  if r['op']=='quit':break
+ inputs=r.get('inputs',[])
+ if any('slow-bg-' in t for t in inputs):
+  time.sleep(0.25)
  vectors=[]
- for text in r.get('inputs',[]):
+ for text in inputs:
   v=[0.0]*768;v[0 if 'alpha' in text.lower() else 1]=1.0;vectors.extend(v)
- with log.open('a') as f:f.write('embed '+str(len(r.get('inputs',[])))+'\n')
- print(json.dumps({{'id':r['id'],'ok':True,'dim':768,'vectors':base64.b64encode(struct.pack('<'+'f'*len(vectors),*vectors)).decode(),'errors':[None]*len(r.get('inputs',[]))}}),flush=True)
+ with log.open('a') as f:f.write('embed '+str(len(inputs))+'\n')
+ with order.open('a') as f:f.write(json.dumps(inputs)+'\n')
+ print(json.dumps({{'id':r['id'],'ok':True,'dim':768,'vectors':base64.b64encode(struct.pack('<'+'f'*len(vectors),*vectors)).decode(),'errors':[None]*len(inputs)}}),flush=True)
 "#,
             info = serde_json::to_string(&recall::llama::model_info())
                 .unwrap()
@@ -356,4 +361,75 @@ fn serve_rank_scores_past_400_texts_and_past_1000_graphemes() {
 
     let _ = writeln!(stdin, "{}", json!({"id": 2, "op": "quit"}));
     let _ = serve.wait();
+}
+
+#[test]
+fn interactive_embed_preempts_queued_background_indexing_batches_over_daemon_socket() {
+    let f = Fixture::new();
+    let sock = f.dir.path().join("recall-for-omarchy.sock");
+    let send = |sock: &std::path::Path, req: Value| -> Value {
+        let mut stream = UnixStream::connect(sock).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        writeln!(stream, "{req}").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // Warm the worker first so startup time does not obscure scheduling order.
+    let warm = send(&sock, json!({"api":1,"op":"embed","kind":"text","inputs":["warmup"]}));
+    assert!(warm.get("error").is_none(), "{warm}");
+
+    // Launch one slow background batch that occupies the worker for 250ms.
+    let s0 = sock.clone();
+    let slow_bg = std::thread::spawn(move || {
+        send(
+            &s0,
+            json!({"api":1,"op":"embed","kind":"text","priority":"background","inputs":["slow-bg-0"]}),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(40));
+
+    // Queue 3 background indexing batches while slow-bg-0 is running, then enqueue an interactive query.
+    let mut bg_handles = Vec::new();
+    for i in 1..=3 {
+        let s = sock.clone();
+        bg_handles.push(std::thread::spawn(move || {
+            send(
+                &s,
+                json!({"api":1,"op":"embed","kind":"text","priority":"background","inputs":[format!("bg-{i}")]}),
+            )
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(40));
+
+    let s_fg = sock.clone();
+    let fg = std::thread::spawn(move || {
+        send(
+            &s_fg,
+            json!({"api":1,"op":"embed","kind":"text","priority":"interactive","inputs":["fg-query"]}),
+        )
+    });
+
+    assert!(slow_bg.join().unwrap().get("error").is_none());
+    assert!(fg.join().unwrap().get("error").is_none());
+    for h in bg_handles {
+        assert!(h.join().unwrap().get("error").is_none());
+    }
+
+    let executed: Vec<Vec<String>> = fs::read_to_string(f.dir.path().join("order.log"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let slow_pos = executed.iter().position(|b| b == &["slow-bg-0"]).unwrap();
+    let fg_pos = executed.iter().position(|b| b == &["fg-query"]).unwrap();
+    let first_queued_bg_pos = executed
+        .iter()
+        .position(|b| b.first().is_some_and(|s| s.starts_with("bg-")))
+        .unwrap();
+    assert!(
+        fg_pos > slow_pos && fg_pos < first_queued_bg_pos,
+        "interactive query must preempt queued background batches: {executed:?}"
+    );
 }

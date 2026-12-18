@@ -1,5 +1,8 @@
 use super::*;
-use std::collections::VecDeque;
+use recall::model::FileKind;
+use recall::searcher::{self, FileSort};
+use recall::store::{self, ReadOpen, Store};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
@@ -10,6 +13,95 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
+
+type IdleReaderEntry = ((u64, u64), Store);
+
+/// Pool of read-only SQLite WAL connections owned by the daemon so metadata/file-listing RPCs (`text`, `segments`,
+/// `files`) execute concurrently without queuing behind `serve` or blocking on indexer write transactions.
+struct ReadPool {
+    idle: Mutex<HashMap<PathBuf, Vec<IdleReaderEntry>>>,
+}
+
+enum ReadLease<'a> {
+    Ready(Box<PooledReader<'a>>),
+    Missing,
+    NeedsMigration,
+}
+
+struct PooledReader<'a> {
+    pool: &'a ReadPool,
+    path: PathBuf,
+    file_id: (u64, u64),
+    store: Option<Store>,
+}
+
+impl PooledReader<'_> {
+    fn db(&self) -> &rusqlite::Connection {
+        &self.store.as_ref().expect("leased store").db
+    }
+}
+
+impl Drop for PooledReader<'_> {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.take() {
+            let mut idle = self.pool.idle.lock().unwrap();
+            let slot = idle.entry(self.path.clone()).or_default();
+            if slot.len() < ReadPool::MAX_IDLE_PER_DB {
+                slot.push((self.file_id, store));
+            }
+        }
+    }
+}
+
+impl ReadPool {
+    const MAX_IDLE_PER_DB: usize = 4;
+
+    fn new() -> Self {
+        Self {
+            idle: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn checkout(&self, directory: &Path, name: &str) -> Result<ReadLease<'_>> {
+        let path = directory.join(name);
+        let meta = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => return Ok(ReadLease::Missing),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ReadLease::Missing),
+            Err(err) => return Err(err.into()),
+        };
+        let file_id = (meta.dev(), meta.ino());
+        {
+            let mut idle = self.idle.lock().unwrap();
+            if let Some(slot) = idle.get_mut(&path) {
+                while let Some((cached_id, store)) = slot.pop() {
+                    if cached_id == file_id {
+                        return Ok(ReadLease::Ready(Box::new(PooledReader {
+                            pool: self,
+                            path,
+                            file_id,
+                            store: Some(store),
+                        })));
+                    }
+                }
+            }
+        }
+        match Store::open_readonly(directory, name)? {
+            ReadOpen::Ready(store) => Ok(ReadLease::Ready(Box::new(PooledReader {
+                pool: self,
+                path,
+                file_id,
+                store: Some(store),
+            }))),
+            ReadOpen::Missing => Ok(ReadLease::Missing),
+            ReadOpen::NeedsMigration => Ok(ReadLease::NeedsMigration),
+        }
+    }
+
+    fn clear(&self) {
+        self.idle.lock().unwrap().clear();
+    }
+}
 
 struct Rpc {
     child: Child,
@@ -201,6 +293,7 @@ impl ConfigState {
 
 struct State {
     rpc_queue: Arc<RpcQueue>,
+    readers: ReadPool,
     shared: super::shared::Service,
     lastbook: super::lastbook::Client,
     model_requests: AtomicUsize,
@@ -661,39 +754,85 @@ impl State {
                 Ok(reply)
             }
             "text" => {
-                if value["segment"].as_u64().unwrap_or(0) == 0 {
+                let segment = value["segment"].as_u64().unwrap_or(0);
+                if segment == 0 {
                     bail!("Segment must be positive");
                 }
+                let segment_id = i64::try_from(segment).context("Invalid segment ID")?;
                 let context = value
                     .get("context")
                     .filter(|v| !v.is_null())
                     .map(|v| v.as_u64().context("Invalid context"))
                     .transpose()?
                     .unwrap_or(0);
+                let context_len = usize::try_from(context).context("Invalid context")?;
                 let code = value["code"].as_bool().unwrap_or(false);
                 let config = self.config_snapshot();
+                let empty_reply = || {
+                    if context_len > 0 {
+                        json!({"text":null,"before":[],"after":[]})
+                    } else {
+                        json!({"text":null})
+                    }
+                };
                 if folders(&config, if code { "code_roots" } else { "roots" }).is_empty() {
-                    return Ok(if context > 0 {
-                        json!({"text":null,"before":[],"after":[]})
-                    } else {
-                        json!({"text":null})
-                    });
+                    return Ok(empty_reply());
                 }
-                let mut reply = self.engine_request(value)?;
+                let index_dir = Path::new(config["index_directory"].as_str().unwrap());
+                let db_name = if code { store::CODE_FILE } else { store::MAIN_FILE };
                 let scope = self.scope_snapshot(code);
-                if !reply["path"]
-                    .as_str()
-                    .is_some_and(|path| scope.contains(Path::new(path)))
-                {
-                    // Neither the passage nor where it is. The path of one in scope stays, for the command to
-                    // say what it read (`say_sources`).
-                    reply = if context > 0 {
-                        json!({"text":null,"before":[],"after":[]})
-                    } else {
-                        json!({"text":null})
-                    };
+                match self.readers.checkout(index_dir, db_name)? {
+                    ReadLease::Missing => Ok(empty_reply()),
+                    ReadLease::NeedsMigration => {
+                        let mut reply = self.engine_request(value)?;
+                        if !reply["path"]
+                            .as_str()
+                            .is_some_and(|path| scope.contains(Path::new(path)))
+                        {
+                            reply = empty_reply();
+                        }
+                        Ok(reply)
+                    }
+                    ReadLease::Ready(reader) => {
+                        let db = reader.db();
+                        if context_len == 0 {
+                            let path = searcher::path_of_segment(db, segment_id)?;
+                            if !path.as_deref().is_some_and(|p| scope.contains(Path::new(p))) {
+                                return Ok(empty_reply());
+                            }
+                            let text = searcher::text_of_segment(db, segment_id)?;
+                            return Ok(json!({"text": text, "path": path}));
+                        }
+                        let Some(ctx) = searcher::text_with_context(db, segment_id, context_len)? else {
+                            return Ok(empty_reply());
+                        };
+                        if !scope.contains(Path::new(&ctx.path)) {
+                            return Ok(empty_reply());
+                        }
+                        let mut reply = json!({
+                            "segment_id": ctx.segment_id,
+                            "path": ctx.path,
+                            "kind": ctx.kind.as_str(),
+                            "location": searcher::segment_location(ctx.kind, ctx.loc, ctx.loc_end),
+                            "text": ctx.text,
+                            "before": ctx.before.iter().map(|seg| searcher::segment_row(seg, true)).collect::<Vec<_>>(),
+                            "after": ctx.after.iter().map(|seg| searcher::segment_row(seg, true)).collect::<Vec<_>>(),
+                        });
+                        if let Some(loc) = ctx.loc {
+                            reply["loc"] = loc.into();
+                        }
+                        if let Some(end) = ctx.loc_end {
+                            reply["loc_end"] = end.into();
+                        }
+                        if serde_json::to_vec(&reply)?.len() + 1 > recall::shared::MAX_RESPONSE_BYTES {
+                            bail!(
+                                "Response exceeds {} byte limit; use a smaller --context or `recall segments`",
+                                recall::shared::MAX_RESPONSE_BYTES
+                            );
+                        }
+                        Ok(reply)
+                    }
                 }
-                Ok(reply)
             }
             "segments" => {
                 let raw_path = value["path"].as_str().context("Missing path")?;
@@ -748,20 +887,58 @@ impl State {
                 } else {
                     canonical.to_string_lossy().into_owned()
                 };
-                let mut req = json!({
-                    "op": "segments",
-                    "path": query_path,
-                    "code": code,
-                    "limit": limit,
-                    "include_text": include_text,
-                });
-                if let Some(a) = from {
-                    req["from"] = json!(a);
+                let index_dir = Path::new(config["index_directory"].as_str().unwrap());
+                let db_name = if code { store::CODE_FILE } else { store::MAIN_FILE };
+                match self.readers.checkout(index_dir, db_name)? {
+                    ReadLease::Missing => {
+                        Ok(json!({"found":false,"path":query_path,"code":code,"total":0,"segments":[]}))
+                    }
+                    ReadLease::NeedsMigration => {
+                        let mut req = json!({
+                            "op": "segments",
+                            "path": query_path,
+                            "code": code,
+                            "limit": limit,
+                            "include_text": include_text,
+                        });
+                        if let Some(a) = from {
+                            req["from"] = json!(a);
+                        }
+                        if let Some(b) = to {
+                            req["to"] = json!(b);
+                        }
+                        self.engine_request(&req)
+                    }
+                    ReadLease::Ready(reader) => {
+                        let Some(found) = searcher::file_segments(
+                            reader.db(),
+                            &query_path,
+                            from,
+                            to,
+                            limit as usize,
+                            include_text,
+                        )?
+                        else {
+                            return Ok(json!({"found":false,"path":query_path,"code":code,"total":0,"segments":[]}));
+                        };
+                        let p = Path::new(&found.path);
+                        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        let folder = p.parent().unwrap_or(Path::new("")).to_string_lossy().to_string();
+                        Ok(json!({
+                            "found": true,
+                            "path": found.path,
+                            "name": name,
+                            "folder": folder,
+                            "kind": found.kind.as_str(),
+                            "modified": found.modified,
+                            "size": found.size,
+                            "info": found.info,
+                            "code": code,
+                            "total": found.total,
+                            "segments": found.segments.iter().map(|seg| searcher::segment_row(seg, include_text)).collect::<Vec<_>>(),
+                        }))
+                    }
                 }
-                if let Some(b) = to {
-                    req["to"] = json!(b);
-                }
-                self.engine_request(&req)
             }
             "files" => {
                 let code = value["code"].as_bool().unwrap_or(false);
@@ -776,26 +953,27 @@ impl State {
                         bail!("--after must not be later than --before");
                     }
                 }
-                let sort = value
+                let sort_str = value
                     .get("sort")
                     .filter(|v| !v.is_null())
                     .map(|v| {
                         let s = v.as_str().context("sort must be a string")?;
-                        if recall::searcher::FileSort::parse(s).is_none() {
+                        if FileSort::parse(s).is_none() {
                             bail!("sort must be recent, oldest, path, or size");
                         }
                         Ok(s.to_string())
                     })
                     .transpose()?
                     .unwrap_or_else(|| "recent".to_string());
+                let sort = FileSort::parse(&sort_str).unwrap_or(FileSort::Recent);
                 let limit = value
                     .get("limit")
                     .filter(|v| !v.is_null())
                     .map(|v| v.as_u64().context("Invalid limit"))
                     .transpose()?
-                    .unwrap_or(recall::searcher::FILES_DEFAULT_LIMIT as u64);
-                if !(1..=recall::searcher::FILES_MAX_LIMIT as u64).contains(&limit) {
-                    bail!("limit must be between 1 and {}", recall::searcher::FILES_MAX_LIMIT);
+                    .unwrap_or(searcher::FILES_DEFAULT_LIMIT as u64);
+                if !(1..=searcher::FILES_MAX_LIMIT as u64).contains(&limit) {
+                    bail!("limit must be between 1 and {}", searcher::FILES_MAX_LIMIT);
                 }
                 let offset = value
                     .get("offset")
@@ -803,36 +981,76 @@ impl State {
                     .map(|v| v.as_u64().context("Invalid offset"))
                     .transpose()?
                     .unwrap_or(0);
+                let offset_usize = usize::try_from(offset).context("Invalid offset")?;
                 if active_roots.is_empty() {
                     return Ok(json!({"total":0,"offset":offset,"code":code,"files":[]}));
                 }
-                let mut req = json!({"op": "files", "code": code, "sort": sort, "limit": limit, "offset": offset});
-                if let Some(k) = kinds {
-                    req["kinds"] = json!(k);
-                }
-                if let Some(dir) = folder {
-                    req["folder"] = json!(dir);
-                }
-                if let Some(a) = after {
-                    req["after"] = json!(a);
-                }
-                if let Some(b) = before {
-                    req["before"] = json!(b);
-                }
-                let mut reply = self.engine_request(&req)?;
-                let scope = self.scope_snapshot(code);
-                let dropped_and_len = reply["files"].as_array_mut().map(|files| {
-                    let before_len = files.len();
-                    files.retain(|f| f["path"].as_str().is_some_and(|p| scope.contains(Path::new(p))));
-                    (before_len - files.len(), files.len())
-                });
-                if let Some((dropped, remaining)) = dropped_and_len {
-                    if dropped > 0 {
-                        let total = reply["total"].as_u64().unwrap_or(remaining as u64);
-                        reply["total"] = json!(total.saturating_sub(dropped as u64));
+                let index_dir = Path::new(config["index_directory"].as_str().unwrap());
+                let db_name = if code { store::CODE_FILE } else { store::MAIN_FILE };
+                match self.readers.checkout(index_dir, db_name)? {
+                    ReadLease::Missing => Ok(json!({"total":0,"offset":offset,"code":code,"files":[]})),
+                    ReadLease::NeedsMigration => {
+                        let mut req = json!({"op": "files", "code": code, "sort": sort_str, "limit": limit, "offset": offset});
+                        if let Some(k) = kinds {
+                            req["kinds"] = json!(k);
+                        }
+                        if let Some(dir) = folder {
+                            req["folder"] = json!(dir);
+                        }
+                        if let Some(a) = after {
+                            req["after"] = json!(a);
+                        }
+                        if let Some(b) = before {
+                            req["before"] = json!(b);
+                        }
+                        let mut reply = self.engine_request(&req)?;
+                        let scope = self.scope_snapshot(code);
+                        let dropped_and_len = reply["files"].as_array_mut().map(|files| {
+                            let before_len = files.len();
+                            files.retain(|f| f["path"].as_str().is_some_and(|p| scope.contains(Path::new(p))));
+                            (before_len - files.len(), files.len())
+                        });
+                        if let Some((dropped, remaining)) = dropped_and_len {
+                            if dropped > 0 {
+                                let total = reply["total"].as_u64().unwrap_or(remaining as u64);
+                                reply["total"] = json!(total.saturating_sub(dropped as u64));
+                            }
+                        }
+                        Ok(reply)
+                    }
+                    ReadLease::Ready(reader) => {
+                        let skips = folders(&config, if code { "code_excluded" } else { "excluded_folders" });
+                        let excluded_types: HashSet<String> = if code {
+                            HashSet::new()
+                        } else {
+                            folders(&config, "excluded_types")
+                                .into_iter()
+                                .map(|ext| ext.to_lowercase())
+                                .collect()
+                        };
+                        let kinds_set: Option<HashSet<FileKind>> = kinds.map(|list| {
+                            list.iter()
+                                .filter_map(|k| FileKind::parse(k))
+                                .collect()
+                        });
+                        let (total, files) = searcher::list_files_in_scope(
+                            reader.db(),
+                            &active_roots,
+                            &skips,
+                            &excluded_types,
+                            code,
+                            folder.as_deref(),
+                            kinds_set.as_ref(),
+                            after,
+                            before,
+                            sort,
+                            limit as usize,
+                            offset_usize,
+                        )?;
+                        let rows: Vec<Value> = files.into_iter().map(searcher::indexed_file_row).collect();
+                        Ok(json!({"total": total, "offset": offset, "code": code, "files": rows}))
                     }
                 }
-                Ok(reply)
             }
             "prewarm" => {
                 let config = self.config_snapshot();
@@ -850,6 +1068,7 @@ impl State {
                 Ok(json!({"ok":true}))
             }
             "release" => {
+                self.readers.clear();
                 self.shared.release();
                 self.lastbook.release();
                 self.engine_request(value)
@@ -1260,6 +1479,7 @@ pub(super) fn run() -> Result<i32> {
     let rpc_queue = Arc::new(RpcQueue::new());
     let state = Arc::new(State {
         rpc_queue: Arc::clone(&rpc_queue),
+        readers: ReadPool::new(),
         shared: super::shared::Service::start(),
         lastbook: super::lastbook::Client::start(),
         model_requests: AtomicUsize::new(0),
@@ -1328,6 +1548,7 @@ pub(super) fn run() -> Result<i32> {
                         *helper = None;
                         drop(helper);
                         *background.rpc.lock().unwrap() = None;
+                        background.readers.clear();
                         // The battery setting is half of the power policy.
                         power_due |= new["index_on_battery"] != config["index_on_battery"];
                         config = new;
@@ -1503,5 +1724,108 @@ mod tests {
         watcher::wait(&[Some(fd)], Instant::now() + Duration::from_secs(5));
         assert!(!power.changed());
         assert!(power.profile.is_none());
+    }
+    #[test]
+    fn read_pool_reads_wal_concurrently_during_active_write_transaction_and_detects_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let fid = writer
+            .insert(&recall::crawler::Candidate {
+                path: "/d/a.txt".into(),
+                kind: FileKind::Doc,
+                size: 42,
+                mtime: 100.0,
+                inode: 1,
+                device: 1,
+            })
+            .unwrap();
+        writer
+            .add_segment(
+                fid,
+                recall::model::SegmentKind::Chunk,
+                recall::model::Modality::Text,
+                Some(1.0),
+                None,
+                Some("hello"),
+                Some("hello wal world"),
+                None,
+            )
+            .unwrap();
+        let seg_id: i64 = writer
+            .db
+            .query_row("SELECT id FROM segments WHERE file = ? AND kind != 'name'", [fid], |r| r.get(0))
+            .unwrap();
+        writer.finish(fid, "done", None, &store::Info::new()).unwrap();
+
+        let pool = ReadPool::new();
+        // Hold an active write transaction (simulating a long indexer commit) while multiple pooled readers read.
+        writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .add_segment(
+                fid,
+                recall::model::SegmentKind::Chunk,
+                recall::model::Modality::Text,
+                Some(2.0),
+                None,
+                Some("uncommitted"),
+                Some("uncommitted text"),
+                None,
+            )
+            .unwrap();
+        let r1 = match pool.checkout(dir.path(), store::MAIN_FILE).unwrap() {
+            ReadLease::Ready(r) => r,
+            _ => panic!("expected ready reader"),
+        };
+        let r2 = match pool.checkout(dir.path(), store::MAIN_FILE).unwrap() {
+            ReadLease::Ready(r) => r,
+            _ => panic!("expected second concurrent reader"),
+        };
+        assert_eq!(searcher::text_of_segment(r1.db(), seg_id).unwrap().as_deref(), Some("hello wal world"));
+        assert_eq!(searcher::path_of_segment(r2.db(), seg_id).unwrap().as_deref(), Some("/d/a.txt"));
+        drop(r1);
+        drop(r2);
+        writer.db.execute_batch("COMMIT").unwrap();
+        drop(writer);
+
+        // Replacing the SQLite file changes (dev, ino); ReadPool must discard the stale cached handle.
+        let db_path = dir.path().join(store::MAIN_FILE);
+        fs::remove_file(&db_path).unwrap();
+        let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+        let fresh = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let fid2 = fresh
+            .insert(&recall::crawler::Candidate {
+                path: "/d/b.txt".into(),
+                kind: FileKind::Doc,
+                size: 10,
+                mtime: 200.0,
+                inode: 2,
+                device: 1,
+            })
+            .unwrap();
+        fresh
+            .add_segment(
+                fid2,
+                recall::model::SegmentKind::Chunk,
+                recall::model::Modality::Text,
+                Some(1.0),
+                None,
+                None,
+                Some("replaced db text"),
+                None,
+            )
+            .unwrap();
+        let seg2: i64 = fresh
+            .db
+            .query_row("SELECT id FROM segments WHERE file = ? AND kind != 'name'", [fid2], |r| r.get(0))
+            .unwrap();
+        let r3 = match pool.checkout(dir.path(), store::MAIN_FILE).unwrap() {
+            ReadLease::Ready(r) => r,
+            _ => panic!("expected fresh reader after replacement"),
+        };
+        assert_eq!(searcher::text_of_segment(r3.db(), seg2).unwrap().as_deref(), Some("replaced db text"));
+        drop(r3);
+        pool.clear();
+        assert!(pool.idle.lock().unwrap().is_empty());
     }
 }

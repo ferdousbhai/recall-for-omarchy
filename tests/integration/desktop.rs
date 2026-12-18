@@ -1804,6 +1804,21 @@ fn files_pagination_excludes_symlink_escapes_and_text_context_exceeds_10() {
     assert_eq!(ctx["before"].as_array().unwrap().len(), 12);
     assert_eq!(ctx["after"].as_array().unwrap().len(), 12);
 
+    // Daemon read-only WAL pool serves `files`, `segments`, and `text` concurrently while an indexer write
+    // transaction (`BEGIN IMMEDIATE`) holds the SQLite write lock.
+    {
+        let writer = recall::store::Store::open(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap();
+        writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let locked_files = run(&["files", "--sort", "path", "--limit", "5"]);
+        assert_eq!(locked_files["total"], 5, "{locked_files}");
+        let locked_segs = run(&["segments", valid_paths[0].to_str().unwrap(), "--limit", "5"]);
+        assert_eq!(locked_segs["found"], true, "{locked_segs}");
+        assert_eq!(locked_segs["total"], 25);
+        let locked_text = run(&["text", &mid.to_string()]);
+        assert_eq!(locked_text["text"], "chapter page 13");
+        writer.db.execute_batch("ROLLBACK").unwrap();
+    }
+
     // `recall-engine serve` rejects invalid `files` limit instead of silently clamping.
     let mut serve = Command::new(env!("CARGO_BIN_EXE_recall-engine"))
         .args(["serve", "--index"])

@@ -6,27 +6,162 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 const TEXT_CACHE_CAP: usize = 256;
+const INTERACTIVE_CAP: usize = 32;
+const BACKGROUND_CAP: usize = 32;
 
-enum Message {
-    Request(Value, Arc<Value>, mpsc::Sender<Result<Value>>),
-    Prewarm(Arc<Value>),
-    Release(mpsc::Sender<()>),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Priority {
+    Interactive,
+    Background,
 }
+
+struct WorkItem {
+    request: Value,
+    config: Arc<Value>,
+    priority: Priority,
+    reply: mpsc::Sender<Result<Value>>,
+}
+
+enum NextWork {
+    Release(mpsc::Sender<()>),
+    Request(WorkItem),
+    Prewarm(Arc<Value>),
+    Timeout,
+    Closed,
+}
+
+#[derive(Default)]
+struct QueueState {
+    release: VecDeque<mpsc::Sender<()>>,
+    interactive: VecDeque<WorkItem>,
+    background: VecDeque<WorkItem>,
+    prewarm: Option<Arc<Value>>,
+    closed: bool,
+}
+
+impl QueueState {
+    fn pop_next(&mut self) -> Option<NextWork> {
+        if let Some(reply) = self.release.pop_front() {
+            return Some(NextWork::Release(reply));
+        }
+        if let Some(item) = self.interactive.pop_front() {
+            return Some(NextWork::Request(item));
+        }
+        if let Some(item) = self.background.pop_front() {
+            return Some(NextWork::Request(item));
+        }
+        if let Some(config) = self.prewarm.take() {
+            return Some(NextWork::Prewarm(config));
+        }
+        None
+    }
+}
+
+/// 2-lane priority queue for the shared inference worker:
+/// `release` > `interactive` (search queries, `records.search`/`forget`) > `background` (indexing) > `prewarm`.
+struct SharedQueue {
+    state: Mutex<QueueState>,
+    cond: Condvar,
+}
+
+impl SharedQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState::default()),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn push_request(&self, item: WorkItem) -> Result<()> {
+        let mut q = self.state.lock().unwrap();
+        if q.closed {
+            bail!("Shared inference service stopped");
+        }
+        let (lane, cap) = match item.priority {
+            Priority::Interactive => (&mut q.interactive, INTERACTIVE_CAP),
+            Priority::Background => (&mut q.background, BACKGROUND_CAP),
+        };
+        if lane.len() >= cap {
+            bail!("Shared inference queue is busy");
+        }
+        lane.push_back(item);
+        self.cond.notify_one();
+        Ok(())
+    }
+
+    fn push_prewarm(&self, config: Arc<Value>) {
+        let mut q = self.state.lock().unwrap();
+        if q.closed || q.prewarm.is_some() {
+            return;
+        }
+        q.prewarm = Some(config);
+        self.cond.notify_one();
+    }
+
+    fn push_release(&self, reply: mpsc::Sender<()>) -> bool {
+        let mut q = self.state.lock().unwrap();
+        if q.closed {
+            return false;
+        }
+        q.release.push_back(reply);
+        self.cond.notify_one();
+        true
+    }
+
+    fn pop_timeout(&self, timeout: Duration) -> NextWork {
+        let deadline = Instant::now() + timeout;
+        let mut q = self.state.lock().unwrap();
+        loop {
+            if let Some(work) = q.pop_next() {
+                return work;
+            }
+            if q.closed {
+                return NextWork::Closed;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return NextWork::Timeout;
+            }
+            let (next, _) = self.cond.wait_timeout(q, remaining).unwrap();
+            q = next;
+        }
+    }
+
+    fn close(&self) {
+        let mut q = self.state.lock().unwrap();
+        q.closed = true;
+        self.cond.notify_all();
+    }
+}
+
+fn classify_priority(request: &Value) -> Priority {
+    match request["priority"].as_str() {
+        Some(recall::shared::PRIORITY_INTERACTIVE) => Priority::Interactive,
+        Some(recall::shared::PRIORITY_BACKGROUND) => Priority::Background,
+        _ => match request["op"].as_str() {
+            Some("embed") if request["kind"].as_str() != Some("text") => Priority::Background,
+            _ => Priority::Interactive,
+        },
+    }
+}
+
 pub struct Service {
-    tx: mpsc::SyncSender<Message>,
-    prewarm_queued: Arc<AtomicBool>,
+    queue: Arc<SharedQueue>,
+}
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
 }
 impl Service {
     pub fn start() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<Message>(32);
-        let prewarm_queued = Arc::new(AtomicBool::new(false));
-        let queued = Arc::clone(&prewarm_queued);
+        let queue = Arc::new(SharedQueue::new());
+        let worker_queue = Arc::clone(&queue);
         thread::spawn(move || {
             let mut owner = Owner {
                 worker: None,
@@ -42,10 +177,10 @@ impl Service {
             };
             let mut idle = 120;
             loop {
-                match rx.recv_timeout(Duration::from_secs(idle)) {
-                    Ok(Message::Request(request, config, reply)) => {
-                        idle = config["encoder_idle_seconds"].as_u64().unwrap_or(120);
-                        let result = owner.handle(&request, &config);
+                match worker_queue.pop_timeout(Duration::from_secs(idle)) {
+                    NextWork::Request(item) => {
+                        idle = item.config["encoder_idle_seconds"].as_u64().unwrap_or(120);
+                        let result = owner.handle(&item.request, &item.config, item.priority);
                         // Only drop the warm worker on an actual worker/transport failure, never on a
                         // caller validation or database error.
                         if result
@@ -54,10 +189,9 @@ impl Service {
                         {
                             owner.worker = None;
                         }
-                        let _ = reply.send(result);
+                        let _ = item.reply.send(result);
                     }
-                    Ok(Message::Prewarm(config)) => {
-                        queued.store(false, Ordering::Release);
+                    NextWork::Prewarm(config) => {
                         idle = config["encoder_idle_seconds"].as_u64().unwrap_or(120);
                         if let Err(error) = owner.worker(&config, false) {
                             owner.worker = None;
@@ -66,44 +200,43 @@ impl Service {
                             }
                         }
                     }
-                    Ok(Message::Release(reply)) => {
+                    NextWork::Release(reply) => {
                         owner.worker = None;
                         owner.media = false;
                         owner.cpu_fallback = false;
                         let _ = reply.send(());
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                    NextWork::Timeout => {
                         owner.worker = None;
                         owner.media = false;
                         owner.cpu_fallback = false;
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    NextWork::Closed => break,
                 }
             }
         });
-        Self { tx, prewarm_queued }
+        Self { queue }
     }
     pub fn request(&self, request: &Value, config: Arc<Value>) -> Result<Value> {
         let (tx, rx) = mpsc::channel();
-        self.tx
-            .try_send(Message::Request(request.clone(), config, tx))
-            .context("Shared inference queue is busy")?;
+        let priority = classify_priority(request);
+        self.queue.push_request(WorkItem {
+            request: request.clone(),
+            config,
+            priority,
+            reply: tx,
+        })?;
         rx.recv_timeout(Duration::from_secs(115))
             .context("Shared inference timed out")?
     }
     /// Warm the text-only worker in the background without blocking the caller. At most one prewarm is queued at a time.
     pub fn prewarm(&self, config: Arc<Value>) {
-        if self.prewarm_queued.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if self.tx.try_send(Message::Prewarm(config)).is_err() {
-            self.prewarm_queued.store(false, Ordering::Release);
-        }
+        self.queue.push_prewarm(config);
     }
     /// Drop any resident embedding worker so its GPU VRAM and RAM allocation are returned immediately.
     pub fn release(&self) {
         let (tx, rx) = mpsc::channel();
-        if self.tx.try_send(Message::Release(tx)).is_ok() {
+        if self.queue.push_release(tx) {
             let _ = rx.recv_timeout(Duration::from_secs(5));
         }
     }
@@ -231,7 +364,7 @@ impl Owner {
         }
         Ok(&self.cache.as_ref().unwrap().1)
     }
-    fn handle(&mut self, request: &Value, config: &Value) -> Result<Value> {
+    fn handle(&mut self, request: &Value, config: &Value, priority: Priority) -> Result<Value> {
         if request["api"] != recall::shared::API_VERSION {
             bail!("Unsupported Recall API version");
         }
@@ -279,8 +412,10 @@ impl Owner {
                         for (slot, pos) in miss_slots {
                             vectors[slot] = Some(embedded[pos].clone());
                         }
-                        for (text, vector) in miss_texts.into_iter().zip(embedded) {
-                            self.cache_insert(&source, text, vector);
+                        if priority == Priority::Interactive {
+                            for (text, vector) in miss_texts.into_iter().zip(embedded) {
+                                self.cache_insert(&source, text, vector);
+                            }
                         }
                     }
                     let embeddings: Vec<recall::embed::Embedding> = vectors
@@ -585,4 +720,94 @@ fn collection(request: &Value) -> Result<&str> {
                     .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
         })
         .context("Invalid collection name")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work(label: &str, priority: Priority) -> WorkItem {
+        let (reply, _rx) = mpsc::channel();
+        WorkItem {
+            request: json!({"label": label}),
+            config: Arc::new(json!({})),
+            priority,
+            reply,
+        }
+    }
+
+    #[test]
+    fn priority_classification_separates_interactive_queries_from_background_indexing() {
+        assert_eq!(
+            classify_priority(&json!({"op": "embed", "kind": "text", "priority": "interactive"})),
+            Priority::Interactive
+        );
+        assert_eq!(
+            classify_priority(&json!({"op": "embed", "kind": "text", "priority": "background"})),
+            Priority::Background
+        );
+        assert_eq!(
+            classify_priority(&json!({"op": "embed", "kind": "image"})),
+            Priority::Background
+        );
+        assert_eq!(
+            classify_priority(&json!({"op": "embed", "kind": "audio"})),
+            Priority::Background
+        );
+        assert_eq!(
+            classify_priority(&json!({"op": "embed", "kind": "text"})),
+            Priority::Interactive
+        );
+        assert_eq!(
+            classify_priority(&json!({"op": "records.search"})),
+            Priority::Interactive
+        );
+        assert_eq!(
+            classify_priority(&json!({"op": "records.forget"})),
+            Priority::Interactive
+        );
+    }
+
+    #[test]
+    fn shared_queue_preempts_background_with_interactive_and_release() {
+        let queue = SharedQueue::new();
+        queue.push_prewarm(Arc::new(json!({})));
+        queue.push_prewarm(Arc::new(json!({}))); // coalesced to one
+        queue.push_request(work("bg-1", Priority::Background)).unwrap();
+        queue.push_request(work("bg-2", Priority::Background)).unwrap();
+        queue.push_request(work("fg-1", Priority::Interactive)).unwrap();
+        queue.push_request(work("fg-2", Priority::Interactive)).unwrap();
+        let (rel_tx, _rel_rx) = mpsc::channel();
+        assert!(queue.push_release(rel_tx));
+
+        let mut order = Vec::new();
+        loop {
+            match queue.pop_timeout(Duration::from_millis(5)) {
+                NextWork::Release(_) => order.push("release".to_string()),
+                NextWork::Request(item) => {
+                    order.push(item.request["label"].as_str().unwrap().to_string());
+                }
+                NextWork::Prewarm(_) => order.push("prewarm".to_string()),
+                NextWork::Timeout | NextWork::Closed => break,
+            }
+        }
+        assert_eq!(order, vec!["release", "fg-1", "fg-2", "bg-1", "bg-2", "prewarm"]);
+    }
+
+    #[test]
+    fn full_background_lane_never_rejects_interactive_requests() {
+        let queue = SharedQueue::new();
+        for i in 0..BACKGROUND_CAP {
+            queue
+                .push_request(work(&format!("bg-{i}"), Priority::Background))
+                .unwrap();
+        }
+        assert!(queue.push_request(work("bg-overflow", Priority::Background)).is_err());
+        // Interactive lane remains open and preempts every queued background job.
+        queue.push_request(work("fg-urgent", Priority::Interactive)).unwrap();
+        match queue.pop_timeout(Duration::from_millis(5)) {
+            NextWork::Request(item) => assert_eq!(item.request["label"], "fg-urgent"),
+            _ => panic!("expected interactive request to preempt saturated background lane"),
+        }
+    }
 }

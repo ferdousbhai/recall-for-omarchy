@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 
 pub const API_VERSION: u64 = 1;
 pub const COMPACT_VECTOR_FORMAT: &str = "f32_le_b64";
+pub const PRIORITY_INTERACTIVE: &str = "interactive";
+pub const PRIORITY_BACKGROUND: &str = "background";
 pub const BATCH: usize = 32;
 pub const MEDIA_BATCH: usize = 8;
 /// Maximum UTF-8 byte length of a single text input accepted by `embed` and `records.search` (64 KiB, well above
@@ -261,18 +263,26 @@ pub struct RemoteEmbedder {
     socket: PathBuf,
     info: WorkerInfo,
     source: String,
+    priority: &'static str,
     stream: Option<BufReader<UnixStream>>,
     write_buf: Vec<u8>,
     read_buf: Vec<u8>,
 }
 impl RemoteEmbedder {
     pub fn new(socket: PathBuf) -> Self {
+        Self::with_priority(socket, PRIORITY_INTERACTIVE)
+    }
+    pub fn new_background(socket: PathBuf) -> Self {
+        Self::with_priority(socket, PRIORITY_BACKGROUND)
+    }
+    fn with_priority(socket: PathBuf, priority: &'static str) -> Self {
         let info = crate::llama::model_info();
         let source = info.vector_source();
         Self {
             socket,
             info,
             source,
+            priority,
             stream: None,
             write_buf: Vec::with_capacity(256),
             read_buf: Vec::new(),
@@ -308,7 +318,7 @@ impl RemoteEmbedder {
         let payload_budget = MAX_REQUEST_BYTES.saturating_sub(512);
         for batch in byte_budgeted_batches(inputs, max_items, payload_budget, |s| json_string_len(s)) {
             let reply = self.exchange_embed(
-                &json!({"api":API_VERSION,"op":"embed","kind":kind,"inputs":batch,"budget":budget,"format":COMPACT_VECTOR_FORMAT}),
+                &json!({"api":API_VERSION,"op":"embed","kind":kind,"inputs":batch,"budget":budget,"format":COMPACT_VECTOR_FORMAT,"priority":self.priority}),
                 Duration::from_secs(115),
             )?;
             if reply.source.as_deref() != Some(self.source.as_str()) {

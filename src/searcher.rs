@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use anyhow::{bail, Result};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
 
 use crate::code;
 use crate::folders;
@@ -298,9 +299,34 @@ impl PatternBits {
     }
 }
 
-/// Packed per-row metadata bits: low 2 bits hold `Modality as u8` (0..=3), bit 2 marks whether the row sets the scale.
+/// Packed per-row metadata bits:
+/// - bits 0..1: `Modality as u8` (0..=3)
+/// - bit 2: whether the row sets the modality z-scale (cleared on later passes of long files and tombstones)
+/// - bit 3: tombstone flag (dead row excluded from scoring and scale until compacted)
 const MODALITY_MASK: u8 = 0x03;
 const SETS_SCALE_BIT: u8 = 0x04;
+const TOMBSTONE_BIT: u8 = 0x08;
+/// Compact the in-memory matrix in place once tombstoned rows exceed 20% of allocated rows.
+const COMPACT_TOMBSTONE_NUM: usize = 1;
+const COMPACT_TOMBSTONE_DEN: usize = 5;
+
+fn row_meta_byte(
+    file_kind: FileKind,
+    is_big_pdf: bool,
+    modality: Modality,
+    kind: Option<&str>,
+    place: i64,
+    pdf_step: i64,
+    doc_step: i64,
+) -> u8 {
+    let chunk = kind == Some(SegmentKind::Chunk.as_str());
+    let later = if file_kind == FileKind::Pdf {
+        !chunk && is_big_pdf && place > pdf_step
+    } else {
+        chunk && place > doc_step
+    };
+    (modality as u8) | if later { 0 } else { SETS_SCALE_BIT }
+}
 
 pub struct Searcher {
     pub store: Store,
@@ -308,8 +334,11 @@ pub struct Searcher {
     /// Dense file index per vector row (indexes `file_ids` and `file_kinds`).
     row_file_idx: Vec<u32>,
     row_segment: Vec<i64>,
-    /// Packed `modality | (sets_scale << 2)` per vector row (`sets_scale` is false for later passes of long files).
+    /// Packed `modality | (sets_scale << 2) | (tombstone << 3)` per vector row.
     row_meta: Vec<u8>,
+    /// Live `segment_id -> row` index for O(1) incremental tombstoning on edit/delete.
+    row_by_segment: HashMap<i64, u32>,
+    tombstones: usize,
     file_ids: Vec<i64>,
     file_kinds: Vec<FileKind>,
     file_paths: Vec<String>,
@@ -319,9 +348,15 @@ pub struct Searcher {
     /// Reusable scratch buffer for vector dot-product scores.
     scores_buf: Vec<f32>,
     /// SQLite `(PRAGMA data_version, total_changes)` when `file_*` and `matrix` were last loaded, so no-op
-    /// `invalidate()` / `reload()` calls skip re-scanning unchanged databases.
+    /// `invalidate_if_changed()` / `reload()` calls skip re-scanning unchanged databases.
     files_version: Option<(i64, u64)>,
     vectors_version: Option<(i64, u64)>,
+    /// Highest `vector_changes.seq` and `vector_reset_epoch` applied to the in-memory vector matrix.
+    vectors_seq: i64,
+    vectors_epoch: i64,
+    full_reloads: usize,
+    incremental_updates: usize,
+    compactions: usize,
     pub vector_source: Option<String>,
     /// False after `release_vectors()` (or `load_vectors: false`): keyword search still works, and the next search with
     /// a query vector loads them again.
@@ -383,6 +418,8 @@ impl Searcher {
             row_file_idx: Vec::new(),
             row_segment: Vec::new(),
             row_meta: Vec::new(),
+            row_by_segment: HashMap::new(),
+            tombstones: 0,
             file_ids: Vec::new(),
             file_kinds: Vec::new(),
             file_paths: Vec::new(),
@@ -392,6 +429,11 @@ impl Searcher {
             scores_buf: Vec::new(),
             files_version: None,
             vectors_version: None,
+            vectors_seq: 0,
+            vectors_epoch: 0,
+            full_reloads: 0,
+            incremental_updates: 0,
+            compactions: 0,
             vector_source: None,
             vectors_loaded: false,
             last_text_scale: None,
@@ -405,7 +447,23 @@ impl Searcher {
     }
 
     pub fn vector_count(&self) -> usize {
-        self.row_file_idx.len()
+        self.row_file_idx.len().saturating_sub(self.tombstones)
+    }
+
+    pub fn tombstone_count(&self) -> usize {
+        self.tombstones
+    }
+
+    pub fn full_reload_count(&self) -> usize {
+        self.full_reloads
+    }
+
+    pub fn incremental_update_count(&self) -> usize {
+        self.incremental_updates
+    }
+
+    pub fn compaction_count(&self) -> usize {
+        self.compactions
     }
 
     /// This is the code index's searcher: names are looked up as names.
@@ -419,104 +477,371 @@ impl Searcher {
         Ok((data_version, self.store.db.total_changes()))
     }
 
-    /// Reads the files and all vectors again (after indexing added some).
+    fn with_read_snapshot<T>(&mut self, body: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let started = self.store.db.is_autocommit();
+        if started {
+            self.store.db.execute_batch("BEGIN DEFERRED")?;
+        }
+        let outcome = body(self);
+        if started {
+            let _ = self.store.db.execute_batch(if outcome.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        }
+        outcome
+    }
+
+    fn vector_log_state(&self) -> Result<(i64, i64, i64)> {
+        let floor: i64 = self
+            .store
+            .meta("vector_log_floor")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let epoch: i64 = self
+            .store
+            .meta("vector_reset_epoch")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let max_seq: i64 = self
+            .store
+            .db
+            .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM vector_changes")?
+            .query_row([], |row| row.get(0))?;
+        Ok((floor, epoch, max_seq))
+    }
+
+    /// Refreshes files and vectors: applies incremental inserts/tombstones when vectors are already loaded, or does a
+    /// full load from scratch when unloaded or after a full reset/log truncation.
     pub fn reload(&mut self) -> Result<()> {
         let version = self.db_version()?;
-        if self.vectors_loaded && self.vectors_version == Some(version) {
-            return Ok(());
+        if self.vectors_loaded {
+            if self.vectors_version == Some(version) {
+                return Ok(());
+            }
+            return self.sync_vectors();
         }
+        self.full_reload()
+    }
+
+    fn full_reload(&mut self) -> Result<()> {
+        self.with_read_snapshot(|s| s.full_reload_in_snapshot())
+    }
+
+    fn full_reload_in_snapshot(&mut self) -> Result<()> {
         self.release_vectors();
-        if self.files_version != Some(version) {
-            self.reload_files()?;
-        }
+        self.reload_files_in_snapshot()?;
+        let (floor, epoch, max_seq) = self.vector_log_state()?;
         // `COUNT(*)` without a BLOB predicate uses the covering `segments_file` index instead of scanning every
         // 1.5 KB vector row twice; subtracting the one `name` segment per file gives a tight capacity estimate.
         let total_segments: i64 =
             self.store.db.prepare_cached("SELECT COUNT(*) FROM segments")?.query_row([], |row| row.get(0))?;
-        if total_segments <= 0 {
-            self.vectors_loaded = true;
-            self.vectors_version = Some(self.db_version()?);
-            return Ok(());
-        }
-        let est = (total_segments as usize).saturating_sub(self.file_ids.len());
-        let mut matrix = VectorStorage::new(est);
-        self.row_file_idx.reserve(est);
-        self.row_segment.reserve(est);
-        self.row_meta.reserve(est);
-        let steps = IndexOptions::default();
-        let pdf_step = steps.pdf_step as i64;
-        let doc_step = steps.doc_step as i64;
-        let chunk_str = SegmentKind::Chunk.as_str();
-        // `reload_files` already read `files` (kind and big-PDF status), so this scans `segments` directly
-        // without a per-segment B-tree lookup on `files` or `json_extract` per row.
-        let mut statement = self.store.db.prepare_cached(
-            "SELECT id, file, modality, vec, kind, loc FROM segments WHERE vec IS NOT NULL ORDER BY id",
-        )?;
-        let mut cursor = statement.query([])?;
-        let mut last_file_id: i64 = -1;
-        let mut last_file_idx: u32 = 0;
-        let mut last_big_pdf = false;
-        while let Some(row) = cursor.next()? {
-            let file_id: i64 = row.get(1)?;
-            let (file_idx, is_big_pdf) = if file_id == last_file_id {
-                (last_file_idx, last_big_pdf)
-            } else {
-                let Some(&idx) = self.file_idx.get(&file_id) else {
-                    continue;
+        if total_segments > 0 {
+            let est = (total_segments as usize).saturating_sub(self.file_ids.len());
+            let mut matrix = VectorStorage::new(est);
+            self.row_file_idx.reserve(est);
+            self.row_segment.reserve(est);
+            self.row_meta.reserve(est);
+            self.row_by_segment.reserve(est);
+            let steps = IndexOptions::default();
+            let pdf_step = steps.pdf_step as i64;
+            let doc_step = steps.doc_step as i64;
+            // `reload_files_in_snapshot` already read `files` (kind and big-PDF status), so this scans `segments`
+            // directly without a per-segment B-tree lookup on `files` or `json_extract` per row.
+            let mut statement = self.store.db.prepare_cached(
+                "SELECT id, file, modality, vec, kind, loc FROM segments WHERE vec IS NOT NULL ORDER BY id",
+            )?;
+            let mut cursor = statement.query([])?;
+            let mut last_file_id: i64 = -1;
+            let mut last_file_idx: u32 = 0;
+            let mut last_big_pdf = false;
+            while let Some(row) = cursor.next()? {
+                let file_id: i64 = row.get(1)?;
+                let (file_idx, is_big_pdf) = if file_id == last_file_id {
+                    (last_file_idx, last_big_pdf)
+                } else {
+                    let Some(&idx) = self.file_idx.get(&file_id) else {
+                        continue;
+                    };
+                    let big = self.file_kinds[idx as usize] == FileKind::Pdf && self.big_pdfs.contains(&file_id);
+                    last_file_id = file_id;
+                    last_file_idx = idx;
+                    last_big_pdf = big;
+                    (idx, big)
                 };
-                let big = self.file_kinds[idx as usize] == FileKind::Pdf && self.big_pdfs.contains(&file_id);
-                last_file_id = file_id;
-                last_file_idx = idx;
-                last_big_pdf = big;
-                (idx, big)
-            };
-            let blob = row.get_ref(3)?.as_blob()?;
-            if blob.len() != DIMENSION * 2 {
-                continue;
+                let blob = row.get_ref(3)?.as_blob()?;
+                if blob.len() != DIMENSION * 2 {
+                    continue;
+                }
+                let seg_id: i64 = row.get(0)?;
+                let row_idx = self.row_file_idx.len() as u32;
+                vectors::extend_halves_le(&mut matrix.halves, blob);
+                self.row_segment.push(seg_id);
+                self.row_file_idx.push(file_idx);
+                self.row_by_segment.insert(seg_id, row_idx);
+                let modality = Modality::parse(row.get_ref(2)?.as_str_or_null()?.unwrap_or(""));
+                let kind = row.get_ref(4)?.as_str_or_null()?;
+                let place = row.get::<_, Option<f64>>(5)?.map_or(0, |loc| loc as i64);
+                self.row_meta.push(row_meta_byte(
+                    self.file_kinds[file_idx as usize],
+                    is_big_pdf,
+                    modality,
+                    kind,
+                    place,
+                    pdf_step,
+                    doc_step,
+                ));
             }
-            vectors::extend_halves_le(&mut matrix.halves, blob);
-            self.row_segment.push(row.get(0)?);
-            self.row_file_idx.push(file_idx);
-            let modality = Modality::parse(row.get_ref(2)?.as_str_or_null()?.unwrap_or(""));
-            // Past the first step of a long PDF (its pages) or document (its chunks).
-            let kind = row.get_ref(4)?.as_str_or_null()?;
-            let place = row.get::<_, Option<f64>>(5)?.map_or(0, |loc| loc as i64);
-            let chunk = kind == Some(chunk_str);
-            let later = if self.file_kinds[file_idx as usize] == FileKind::Pdf {
-                !chunk && is_big_pdf && place > pdf_step
-            } else {
-                chunk && place > doc_step
-            };
-            self.row_meta.push((modality as u8) | if later { 0 } else { SETS_SCALE_BIT });
+            drop(cursor);
+            drop(statement);
+            matrix.rows = self.row_file_idx.len();
+            if matrix.rows > 0 {
+                self.matrix = Some(matrix);
+            }
         }
-        drop(cursor);
-        drop(statement);
-        matrix.rows = self.row_file_idx.len();
-        if matrix.rows > 0 {
-            self.matrix = Some(matrix);
-        }
+        let version = self.db_version()?;
+        self.tombstones = 0;
+        self.vectors_seq = max_seq.max(floor);
+        self.vectors_epoch = epoch;
         self.vectors_loaded = true;
-        self.vectors_version = Some(self.db_version()?);
+        self.vectors_version = Some(version);
+        self.files_version = Some(version);
+        self.full_reloads += 1;
         Ok(())
     }
 
-    /// Refresh keyword metadata now; load updated vectors only when semantic search needs them.
+    fn sync_vectors(&mut self) -> Result<()> {
+        self.with_read_snapshot(|s| s.sync_vectors_in_snapshot())
+    }
+
+    fn sync_vectors_in_snapshot(&mut self) -> Result<()> {
+        let (floor, epoch, max_seq_hint) = self.vector_log_state()?;
+        let new_vector_source = self.store.meta("vector_source")?;
+        if epoch != self.vectors_epoch
+            || floor > self.vectors_seq
+            || new_vector_source != self.vector_source
+        {
+            return self.full_reload_in_snapshot();
+        }
+        let mut max_seq = self.vectors_seq;
+        let mut tombstone_candidates: HashSet<i64> = HashSet::new();
+        let mut to_fetch: HashSet<i64> = HashSet::new();
+        if max_seq_hint > self.vectors_seq {
+            let mut stmt = self
+                .store
+                .db
+                .prepare_cached("SELECT seq, segment_id, op FROM vector_changes WHERE seq > ? ORDER BY seq")?;
+            let mut cursor = stmt.query([self.vectors_seq])?;
+            while let Some(row) = cursor.next()? {
+                let seq: i64 = row.get(0)?;
+                let seg_id: i64 = row.get(1)?;
+                let op: i64 = row.get(2)?;
+                if seq > max_seq {
+                    max_seq = seq;
+                }
+                tombstone_candidates.insert(seg_id);
+                if op != 0 {
+                    to_fetch.insert(seg_id);
+                } else {
+                    to_fetch.remove(&seg_id);
+                }
+            }
+        }
+        if tombstone_candidates.len() > self.row_file_idx.len().max(64) {
+            return self.full_reload_in_snapshot();
+        }
+
+        let old_file_ids = std::mem::take(&mut self.file_ids);
+        let old_file_kinds = std::mem::take(&mut self.file_kinds);
+        let old_big_pdfs = std::mem::take(&mut self.big_pdfs);
+        self.reload_files_in_snapshot()?;
+
+        let mut remap: Vec<Option<u32>> = Vec::with_capacity(old_file_ids.len());
+        let mut is_identity = true;
+        let mut changed_file_meta: HashSet<u32> = HashSet::new();
+        for (old_idx, &file_id) in old_file_ids.iter().enumerate() {
+            match self.file_idx.get(&file_id).copied() {
+                Some(new_idx) => {
+                    if new_idx as usize != old_idx {
+                        is_identity = false;
+                    }
+                    if self.file_kinds[new_idx as usize] != old_file_kinds[old_idx]
+                        || self.big_pdfs.contains(&file_id) != old_big_pdfs.contains(&file_id)
+                    {
+                        changed_file_meta.insert(old_idx as u32);
+                    }
+                    remap.push(Some(new_idx));
+                }
+                None => {
+                    is_identity = false;
+                    remap.push(None);
+                }
+            }
+        }
+
+        // If any file whose kind or big-PDF status changed still owns a live vector row that isn't being replaced,
+        // fall back to a full reload so `SETS_SCALE_BIT` remains exact.
+        if !changed_file_meta.is_empty() {
+            let needs_full = (0..self.row_file_idx.len()).any(|r| {
+                (self.row_meta[r] & TOMBSTONE_BIT) == 0
+                    && changed_file_meta.contains(&self.row_file_idx[r])
+                    && !tombstone_candidates.contains(&self.row_segment[r])
+            });
+            if needs_full {
+                return self.full_reload_in_snapshot();
+            }
+        }
+
+        if !is_identity {
+            for r in 0..self.row_file_idx.len() {
+                if (self.row_meta[r] & TOMBSTONE_BIT) != 0 {
+                    continue;
+                }
+                let old_fidx = self.row_file_idx[r] as usize;
+                match remap.get(old_fidx).copied().flatten() {
+                    Some(new_fidx) => self.row_file_idx[r] = new_fidx,
+                    None => {
+                        self.row_by_segment.remove(&self.row_segment[r]);
+                        self.row_meta[r] = (self.row_meta[r] & !SETS_SCALE_BIT) | TOMBSTONE_BIT;
+                        self.tombstones += 1;
+                    }
+                }
+            }
+        }
+
+        for seg_id in &tombstone_candidates {
+            if let Some(row) = self.row_by_segment.remove(seg_id) {
+                let r = row as usize;
+                if (self.row_meta[r] & TOMBSTONE_BIT) == 0 {
+                    self.row_meta[r] = (self.row_meta[r] & !SETS_SCALE_BIT) | TOMBSTONE_BIT;
+                    self.tombstones += 1;
+                }
+            }
+        }
+
+        if !to_fetch.is_empty() {
+            const SQL_IN_CHUNK: usize = 500;
+            let mut ids: Vec<i64> = to_fetch.into_iter().collect();
+            ids.sort_unstable();
+            let steps = IndexOptions::default();
+            let pdf_step = steps.pdf_step as i64;
+            let doc_step = steps.doc_step as i64;
+            let mut matrix = self.matrix.take().unwrap_or_else(|| VectorStorage::new(ids.len()));
+            self.row_file_idx.reserve(ids.len());
+            self.row_segment.reserve(ids.len());
+            self.row_meta.reserve(ids.len());
+            self.row_by_segment.reserve(ids.len());
+            for chunk in ids.chunks(SQL_IN_CHUNK) {
+                let sql = format!(
+                    "{} AND vec IS NOT NULL ORDER BY id",
+                    sql_in_list("SELECT id, file, modality, vec, kind, loc FROM segments WHERE id IN (", chunk)
+                );
+                let mut stmt = self.store.db.prepare(&sql)?;
+                let mut cursor = stmt.query([])?;
+                while let Some(row) = cursor.next()? {
+                    let file_id: i64 = row.get(1)?;
+                    let Some(&file_idx) = self.file_idx.get(&file_id) else {
+                        continue;
+                    };
+                    let blob = row.get_ref(3)?.as_blob()?;
+                    if blob.len() != DIMENSION * 2 {
+                        continue;
+                    }
+                    let seg_id: i64 = row.get(0)?;
+                    let row_idx = self.row_file_idx.len() as u32;
+                    vectors::extend_halves_le(&mut matrix.halves, blob);
+                    self.row_segment.push(seg_id);
+                    self.row_file_idx.push(file_idx);
+                    self.row_by_segment.insert(seg_id, row_idx);
+                    let file_kind = self.file_kinds[file_idx as usize];
+                    let is_big_pdf = file_kind == FileKind::Pdf && self.big_pdfs.contains(&file_id);
+                    let modality = Modality::parse(row.get_ref(2)?.as_str_or_null()?.unwrap_or(""));
+                    let kind = row.get_ref(4)?.as_str_or_null()?;
+                    let place = row.get::<_, Option<f64>>(5)?.map_or(0, |loc| loc as i64);
+                    self.row_meta.push(row_meta_byte(
+                        file_kind, is_big_pdf, modality, kind, place, pdf_step, doc_step,
+                    ));
+                }
+            }
+            matrix.rows = self.row_file_idx.len();
+            if matrix.rows > 0 {
+                self.matrix = Some(matrix);
+            }
+        }
+
+        let total_rows = self.row_file_idx.len();
+        if self.tombstones > 0
+            && (self.tombstones == total_rows
+                || self.tombstones * COMPACT_TOMBSTONE_DEN > total_rows * COMPACT_TOMBSTONE_NUM)
+        {
+            self.compact_vectors();
+        }
+
+        let version = self.db_version()?;
+        self.vectors_seq = max_seq.max(floor);
+        self.vectors_version = Some(version);
+        self.files_version = Some(version);
+        self.incremental_updates += 1;
+        Ok(())
+    }
+
+    fn compact_vectors(&mut self) {
+        let Some(mut matrix) = self.matrix.take() else {
+            self.tombstones = 0;
+            return;
+        };
+        let total = self.row_file_idx.len();
+        let mut dst = 0usize;
+        self.row_by_segment.clear();
+        for src in 0..total {
+            if (self.row_meta[src] & TOMBSTONE_BIT) != 0 {
+                continue;
+            }
+            if dst != src {
+                let s_off = src * DIMENSION;
+                let d_off = dst * DIMENSION;
+                matrix.halves.copy_within(s_off..s_off + DIMENSION, d_off);
+                self.row_file_idx[dst] = self.row_file_idx[src];
+                self.row_segment[dst] = self.row_segment[src];
+                self.row_meta[dst] = self.row_meta[src];
+            }
+            self.row_by_segment.insert(self.row_segment[dst], dst as u32);
+            dst += 1;
+        }
+        matrix.halves.truncate(dst * DIMENSION);
+        self.row_file_idx.truncate(dst);
+        self.row_segment.truncate(dst);
+        self.row_meta.truncate(dst);
+        matrix.rows = dst;
+        self.tombstones = 0;
+        if dst > 0 {
+            if matrix.halves.capacity() > dst * DIMENSION * 2 {
+                matrix.halves.shrink_to_fit();
+            }
+            self.matrix = Some(matrix);
+        }
+        self.compactions += 1;
+    }
+
+    /// Drops loaded vectors and refreshes file metadata; updated vectors load lazily on the next semantic search.
     pub fn invalidate(&mut self) -> Result<()> {
         self.release_vectors();
         self.reload_files()
     }
 
-    /// Like `invalidate`, but leaves loaded vectors in memory when the SQLite database has not changed since they were
-    /// loaded. Returns `true` when metadata/vectors were actually invalidated.
+    /// Checks whether the SQLite database changed since the last refresh. When vectors are loaded, applies incremental
+    /// inserts and tombstones in place instead of discarding and re-reading every embedding BLOB; when unloaded,
+    /// refreshes only file metadata. Returns `true` when updates were applied.
     pub fn invalidate_if_changed(&mut self) -> Result<bool> {
         let version = self.db_version()?;
-        if self.vectors_loaded && self.vectors_version == Some(version) {
+        if self.vectors_loaded {
+            if self.vectors_version == Some(version) {
+                return Ok(false);
+            }
+            self.sync_vectors()?;
+            return Ok(true);
+        }
+        if self.files_version == Some(version) {
             return Ok(false);
         }
-        if !self.vectors_loaded && self.files_version == Some(version) {
-            return Ok(false);
-        }
-        self.invalidate()?;
+        self.reload_files()?;
         Ok(true)
     }
 
@@ -526,13 +851,24 @@ impl Searcher {
         self.row_file_idx = Vec::new();
         self.row_segment = Vec::new();
         self.row_meta = Vec::new();
+        self.row_by_segment = HashMap::new();
+        self.tombstones = 0;
         self.scores_buf = Vec::new();
         self.vectors_loaded = false;
         self.vectors_version = None;
+        self.vectors_seq = 0;
+        self.vectors_epoch = 0;
     }
 
     fn reload_files(&mut self) -> Result<()> {
-        let version = self.db_version()?;
+        self.with_read_snapshot(|s| {
+            s.reload_files_in_snapshot()?;
+            s.files_version = Some(s.db_version()?);
+            Ok(())
+        })
+    }
+
+    fn reload_files_in_snapshot(&mut self) -> Result<()> {
         self.file_ids.clear();
         self.file_kinds.clear();
         self.file_paths.clear();
@@ -567,7 +903,6 @@ impl Searcher {
         drop(cursor);
         drop(statement);
         self.vector_source = self.store.meta("vector_source")?;
-        self.files_version = Some(version);
         Ok(())
     }
 
@@ -585,8 +920,16 @@ impl Searcher {
         let is_code = self.is_code();
         let word_weight = word_weight.unwrap_or(if is_code { CODE_WORD_WEIGHT } else { WORD_WEIGHT });
         self.last_text_scale = None;
-        if query_vector.is_some() && !filter.fts && !self.vectors_loaded {
-            self.reload()?;
+        if query_vector.is_some() && !filter.fts {
+            if !self.vectors_loaded || self.vectors_version != Some(self.db_version()?) {
+                self.reload()?;
+            }
+        } else if self.files_version != Some(self.db_version()?) {
+            if self.vectors_loaded {
+                self.sync_vectors()?;
+            } else {
+                self.reload_files()?;
+            }
         }
         let allowed_mask: u8 = match filter.kinds {
             None => u8::MAX,
@@ -792,7 +1135,7 @@ impl Searcher {
         let mut extra_best: HashMap<i64, Vec<Best>> = HashMap::new();
         let mut best_kw_meaning: HashMap<i64, Best> = HashMap::new();
         if let (Some(query), Some(matrix)) = (query_vector, &self.matrix) {
-            if query.len() == DIMENSION && !self.row_file_idx.is_empty() {
+            if query.len() == DIMENSION && self.vector_count() > 0 {
                 matrix.score_into(query, &mut self.scores_buf);
                 let scores = &self.scores_buf;
                 let (offsets, deviations) = meaning_scale_meta(scores, &self.row_meta);
@@ -828,7 +1171,11 @@ impl Searcher {
                 let file_paths = &self.file_paths;
                 let file_timestamps = &self.file_timestamps;
                 for (row, &score) in scores.iter().enumerate() {
-                    let m = (self.row_meta[row] & MODALITY_MASK) as usize;
+                    let meta = self.row_meta[row];
+                    if (meta & TOMBSTONE_BIT) != 0 {
+                        continue;
+                    }
+                    let m = (meta & MODALITY_MASK) as usize;
                     let fidx = self.row_file_idx[row] as usize;
                     let is_word_file = has_words && (word_bits[fidx >> 6] & (1u64 << (fidx & 63))) != 0;
                     if score < gate_f32[m] && !is_word_file {
@@ -1438,88 +1785,18 @@ impl Searcher {
 
     /// Source path for checking a passage against the desktop's current folder selection.
     pub fn path_of_segment(&self, id: i64) -> Result<Option<String>> {
-        Ok(self
-            .store
-            .db
-            .prepare_cached("SELECT f.path FROM segments s JOIN files f ON f.id = s.file WHERE s.id = ?")?
-            .query_row([id], |row| row.get(0))
-            .optional()?)
+        path_of_segment(&self.store.db, id)
     }
 
     /// The text of a page, a document's passage or a screenshot's OCR, as it's written: the preview shows the part of a
     /// document that matched.
     pub fn text_of_segment(&self, id: i64) -> Result<Option<String>> {
-        Ok(self
-            .store
-            .db
-            .prepare_cached("SELECT coalesce(original, body) FROM fts WHERE rowid = ?")?
-            .query_row([id], |row| row.get(0))
-            .optional()?
-            .flatten())
+        text_of_segment(&self.store.db, id)
     }
 
     /// Full text of segment `id` plus up to `context` preceding and following non-name segments of the same file.
     pub fn text_with_context(&self, id: i64, context: usize) -> Result<Option<TextContext>> {
-        struct TargetRow {
-            file_id: i64,
-            path: String,
-            kind: String,
-            loc: Option<f64>,
-            loc_end: Option<f64>,
-        }
-        let row = self
-            .store
-            .db
-            .prepare_cached(
-                "SELECT s.file, f.path, s.kind, s.loc, s.loc_end \
-                 FROM segments s JOIN files f ON f.id = s.file WHERE s.id = ?",
-            )?
-            .query_row([id], |row| {
-                Ok(TargetRow {
-                    file_id: row.get(0)?,
-                    path: row.get(1)?,
-                    kind: row.get(2)?,
-                    loc: row.get(3)?,
-                    loc_end: row.get(4)?,
-                })
-            })
-            .optional()?;
-        let Some(TargetRow { file_id, path, kind: kind_str, loc, loc_end }) = row else {
-            return Ok(None);
-        };
-        let kind = SegmentKind::parse(&kind_str).unwrap_or(SegmentKind::Name);
-        let text = self.text_of_segment(id)?;
-        let (before, after) = if context > 0 {
-            let mut stmt = self.store.db.prepare_cached(
-                "SELECT s.id, s.kind, s.modality, s.loc, s.loc_end, s.excerpt, coalesce(fts.original, fts.body) \
-                 FROM segments s LEFT JOIN fts ON fts.rowid = s.id \
-                 WHERE s.file = ? AND s.kind != 'name' \
-                 ORDER BY CASE WHEN s.loc IS NULL THEN 1 ELSE 0 END, s.loc, s.id",
-            )?;
-            let ordered: Vec<SegmentItem> = stmt
-                .query_map([file_id], |row| {
-                    Ok(SegmentItem {
-                        segment_id: row.get(0)?,
-                        kind: SegmentKind::parse(&row.get::<_, String>(1)?).unwrap_or(SegmentKind::Chunk),
-                        modality: Modality::parse(&row.get::<_, String>(2)?),
-                        loc: row.get(3)?,
-                        loc_end: row.get(4)?,
-                        excerpt: row.get(5)?,
-                        text: row.get(6)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            if let Some(pos) = ordered.iter().position(|seg| seg.segment_id == id) {
-                let start = pos.saturating_sub(context);
-                let end = pos.saturating_add(1).saturating_add(context).min(ordered.len());
-                (ordered[start..pos].to_vec(), ordered[pos + 1..end].to_vec())
-            } else {
-                (Vec::new(), ordered.into_iter().take(context).collect())
-            }
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        Ok(Some(TextContext { segment_id: id, path, kind, loc, loc_end, text, before, after }))
+        text_with_context(&self.store.db, id, context)
     }
 
     /// Ordered non-name segments of one indexed file, optionally narrowed to a `loc` range and including full text.
@@ -1531,77 +1808,7 @@ impl Searcher {
         limit: usize,
         include_text: bool,
     ) -> Result<Option<FileSegments>> {
-        struct FileRow {
-            id: i64,
-            path: String,
-            kind: String,
-            modified: f64,
-            size: i64,
-            info: Option<String>,
-        }
-        let file = self
-            .store
-            .db
-            .prepare_cached("SELECT id, path, kind, mtime, size, info FROM files WHERE path = ?")?
-            .query_row([path], |row| {
-                Ok(FileRow {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    kind: row.get(2)?,
-                    modified: row.get(3)?,
-                    size: row.get(4)?,
-                    info: row.get(5)?,
-                })
-            })
-            .optional()?;
-        let Some(FileRow { id: file_id, path: stored_path, kind: kind_str, modified, size, info: info_str }) = file else {
-            return Ok(None);
-        };
-        let kind = FileKind::parse(&kind_str).unwrap_or(FileKind::Doc);
-        let info = info_str.as_deref().and_then(store::parse_info).unwrap_or_default();
-        let sql = if include_text {
-            "SELECT s.id, s.kind, s.modality, s.loc, s.loc_end, s.excerpt, coalesce(fts.original, fts.body) \
-             FROM segments s LEFT JOIN fts ON fts.rowid = s.id \
-             WHERE s.file = ? AND s.kind != 'name' \
-             ORDER BY CASE WHEN s.loc IS NULL THEN 1 ELSE 0 END, s.loc, s.id"
-        } else {
-            "SELECT s.id, s.kind, s.modality, s.loc, s.loc_end, s.excerpt, NULL \
-             FROM segments s WHERE s.file = ? AND s.kind != 'name' \
-             ORDER BY CASE WHEN s.loc IS NULL THEN 1 ELSE 0 END, s.loc, s.id"
-        };
-        let mut stmt = self.store.db.prepare_cached(sql)?;
-        let all: Vec<SegmentItem> = stmt
-            .query_map([file_id], |row| {
-                Ok(SegmentItem {
-                    segment_id: row.get(0)?,
-                    kind: SegmentKind::parse(&row.get::<_, String>(1)?).unwrap_or(SegmentKind::Chunk),
-                    modality: Modality::parse(&row.get::<_, String>(2)?),
-                    loc: row.get(3)?,
-                    loc_end: row.get(4)?,
-                    excerpt: row.get(5)?,
-                    text: row.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let total = all.len();
-        let segments: Vec<SegmentItem> = all
-            .into_iter()
-            .filter(|seg| {
-                if let Some(min_loc) = from {
-                    if !seg.loc_end.or(seg.loc).is_some_and(|end| end >= min_loc) {
-                        return false;
-                    }
-                }
-                if let Some(max_loc) = to {
-                    if !seg.loc.is_some_and(|start| start <= max_loc) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .take(limit)
-            .collect();
-        Ok(Some(FileSegments { path: stored_path, kind, modified, size, info, total, segments }))
+        file_segments(&self.store.db, path, from, to, limit, include_text)
     }
 
     /// Lists indexed files filtered by folder, kind, date bounds, and caller-supplied path scope, without touching
@@ -1645,285 +1852,630 @@ impl Searcher {
         sort: FileSort,
         limit: usize,
         offset: usize,
-        mut is_allowed_path: impl FnMut(&str) -> bool,
+        is_allowed_path: impl FnMut(&str) -> bool,
     ) -> Result<(usize, Vec<IndexedFile>)> {
-        const SMALL_EXACT_LIMIT: usize = 256;
+        list_files_scoped(&self.store.db, scope, folder, kinds, after, before, sort, limit, offset, is_allowed_path)
+    }
+}
 
-        let mut clauses: Vec<String> = Vec::new();
-        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+/// Human-readable location label for one segment (`p. 3`, `1:05`, `L10–25`, `part 2`, `cell 4`, `text in image`).
+pub fn segment_location(kind: SegmentKind, loc: Option<f64>, loc_end: Option<f64>) -> String {
+    let Some(loc) = loc else {
+        return if kind == SegmentKind::Ocr { "text in image".into() } else { String::new() };
+    };
+    let end = loc_end.unwrap_or(loc);
+    match kind {
+        SegmentKind::Page | SegmentKind::PageImage => format!("p. {}", loc as u64),
+        SegmentKind::Audio | SegmentKind::Frame => format!("{}:{:02}", loc as u64 / 60, loc as u64 % 60),
+        SegmentKind::Lines => format!("L{}–{}", loc as u64, end as u64),
+        SegmentKind::Chunk => format!("part {}", loc as u64),
+        SegmentKind::Cells => format!("cell {}", loc as u64),
+        SegmentKind::Ocr => "text in image".into(),
+        SegmentKind::Name | SegmentKind::Image => String::new(),
+    }
+}
 
-        let push_dir_match = |dir: &str, out: &mut String, params: &mut Vec<rusqlite::types::Value>| {
-            let trimmed = dir.trim_end_matches('/');
-            if trimmed.is_empty() {
-                out.push_str("(f.path = '/' OR f.path >= '/')");
-            } else {
-                let prefix = format!("{trimmed}/");
-                let end = format!("{prefix}\u{10FFFF}");
-                out.push_str("(f.path = ? OR (f.path >= ? AND f.path < ?))");
-                params.push(rusqlite::types::Value::Text(trimmed.to_string()));
-                params.push(rusqlite::types::Value::Text(prefix));
-                params.push(rusqlite::types::Value::Text(end));
-            }
+/// Serializes one `SegmentItem` in the shared daemon/`serve` JSON shape.
+pub fn segment_row(seg: &SegmentItem, include_text: bool) -> Value {
+    let mut row = json!({
+        "segment_id": seg.segment_id,
+        "kind": seg.kind.as_str(),
+        "modality": seg.modality.as_str(),
+        "location": segment_location(seg.kind, seg.loc, seg.loc_end),
+    });
+    if let Some(loc) = seg.loc {
+        row["loc"] = loc.into();
+    }
+    if let Some(end) = seg.loc_end {
+        row["loc_end"] = end.into();
+    }
+    if let Some(excerpt) = &seg.excerpt {
+        row["excerpt"] = excerpt.clone().into();
+    }
+    if include_text {
+        row["text"] = match &seg.text {
+            Some(t) => t.clone().into(),
+            None => Value::Null,
         };
+    }
+    row
+}
 
-        if let Some(dir) = folder.map(|f| f.trim_end_matches('/')).filter(|f| !f.is_empty()) {
-            let mut clause = String::new();
-            push_dir_match(dir, &mut clause, &mut bind);
-            clauses.push(clause);
+/// Serializes one `IndexedFile` in the shared daemon/`serve` JSON shape.
+pub fn indexed_file_row(f: IndexedFile) -> Value {
+    let p = std::path::Path::new(&f.path);
+    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let dir = p.parent().unwrap_or(std::path::Path::new("")).to_string_lossy().to_string();
+    let mut row = json!({
+        "path": f.path,
+        "name": name,
+        "folder": dir,
+        "kind": f.kind.as_str(),
+        "size": f.size,
+        "modified": f.modified,
+        "state": f.state,
+        "info": f.info,
+        "segments": f.segments,
+    });
+    if let Some(taken) = f.taken {
+        row["taken"] = taken.into();
+    }
+    row
+}
+
+/// Source path for checking a passage against the desktop's current folder selection.
+pub fn path_of_segment(db: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached("SELECT f.path FROM segments s JOIN files f ON f.id = s.file WHERE s.id = ?")?
+        .query_row([id], |row| row.get(0))
+        .optional()?)
+}
+
+/// The text of a page, a document's passage or a screenshot's OCR, as it's written.
+pub fn text_of_segment(db: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached("SELECT coalesce(original, body) FROM fts WHERE rowid = ?")?
+        .query_row([id], |row| row.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// Full text of segment `id` plus up to `context` preceding and following non-name segments of the same file.
+pub fn text_with_context(db: &Connection, id: i64, context: usize) -> Result<Option<TextContext>> {
+    struct TargetRow {
+        file_id: i64,
+        path: String,
+        kind: String,
+        loc: Option<f64>,
+        loc_end: Option<f64>,
+    }
+    let row = db
+        .prepare_cached(
+            "SELECT s.file, f.path, s.kind, s.loc, s.loc_end \
+             FROM segments s JOIN files f ON f.id = s.file WHERE s.id = ?",
+        )?
+        .query_row([id], |row| {
+            Ok(TargetRow {
+                file_id: row.get(0)?,
+                path: row.get(1)?,
+                kind: row.get(2)?,
+                loc: row.get(3)?,
+                loc_end: row.get(4)?,
+            })
+        })
+        .optional()?;
+    let Some(TargetRow { file_id, path, kind: kind_str, loc, loc_end }) = row else {
+        return Ok(None);
+    };
+    let kind = SegmentKind::parse(&kind_str).unwrap_or(SegmentKind::Name);
+    let text = text_of_segment(db, id)?;
+    let (before, after) = if context > 0 {
+        let mut stmt = db.prepare_cached(
+            "SELECT s.id, s.kind, s.modality, s.loc, s.loc_end, s.excerpt, coalesce(fts.original, fts.body) \
+             FROM segments s LEFT JOIN fts ON fts.rowid = s.id \
+             WHERE s.file = ? AND s.kind != 'name' \
+             ORDER BY CASE WHEN s.loc IS NULL THEN 1 ELSE 0 END, s.loc, s.id",
+        )?;
+        let ordered: Vec<SegmentItem> = stmt
+            .query_map([file_id], |row| {
+                Ok(SegmentItem {
+                    segment_id: row.get(0)?,
+                    kind: SegmentKind::parse(&row.get::<_, String>(1)?).unwrap_or(SegmentKind::Chunk),
+                    modality: Modality::parse(&row.get::<_, String>(2)?),
+                    loc: row.get(3)?,
+                    loc_end: row.get(4)?,
+                    excerpt: row.get(5)?,
+                    text: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if let Some(pos) = ordered.iter().position(|seg| seg.segment_id == id) {
+            let start = pos.saturating_sub(context);
+            let end = pos.saturating_add(1).saturating_add(context).min(ordered.len());
+            (ordered[start..pos].to_vec(), ordered[pos + 1..end].to_vec())
+        } else {
+            (Vec::new(), ordered.into_iter().take(context).collect())
         }
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    Ok(Some(TextContext { segment_id: id, path, kind, loc, loc_end, text, before, after }))
+}
 
-        if let Some(allowed) = kinds {
-            if allowed.is_empty() {
-                return Ok((0, Vec::new()));
-            }
-            let mut sorted: Vec<&str> = allowed.iter().map(|k| k.as_str()).collect();
-            sorted.sort_unstable();
-            let placeholders = vec!["?"; sorted.len()].join(",");
-            clauses.push(format!("f.kind IN ({placeholders})"));
-            for kind in sorted {
-                bind.push(rusqlite::types::Value::Text(kind.to_string()));
-            }
-        }
-
-        if !scope.roots.is_empty() {
-            let mut root_branches = Vec::with_capacity(scope.roots.len());
-            for root in scope.roots {
-                let mut branch = String::from("(");
-                push_dir_match(root, &mut branch, &mut bind);
-                for skip in scope.skipped {
-                    if folders::is_inside(skip, root) {
-                        branch.push_str(" AND NOT ");
-                        push_dir_match(skip, &mut branch, &mut bind);
-                    }
+/// Ordered non-name segments of one indexed file, optionally narrowed to a `loc` range and including full text.
+pub fn file_segments(
+    db: &Connection,
+    path: &str,
+    from: Option<f64>,
+    to: Option<f64>,
+    limit: usize,
+    include_text: bool,
+) -> Result<Option<FileSegments>> {
+    struct FileRow {
+        id: i64,
+        path: String,
+        kind: String,
+        modified: f64,
+        size: i64,
+        info: Option<String>,
+    }
+    let file = db
+        .prepare_cached("SELECT id, path, kind, mtime, size, info FROM files WHERE path = ?")?
+        .query_row([path], |row| {
+            Ok(FileRow {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                kind: row.get(2)?,
+                modified: row.get(3)?,
+                size: row.get(4)?,
+                info: row.get(5)?,
+            })
+        })
+        .optional()?;
+    let Some(FileRow { id: file_id, path: stored_path, kind: kind_str, modified, size, info: info_str }) = file else {
+        return Ok(None);
+    };
+    let kind = FileKind::parse(&kind_str).unwrap_or(FileKind::Doc);
+    let info = info_str.as_deref().and_then(store::parse_info).unwrap_or_default();
+    let sql = if include_text {
+        "SELECT s.id, s.kind, s.modality, s.loc, s.loc_end, s.excerpt, coalesce(fts.original, fts.body) \
+         FROM segments s LEFT JOIN fts ON fts.rowid = s.id \
+         WHERE s.file = ? AND s.kind != 'name' \
+         ORDER BY CASE WHEN s.loc IS NULL THEN 1 ELSE 0 END, s.loc, s.id"
+    } else {
+        "SELECT s.id, s.kind, s.modality, s.loc, s.loc_end, s.excerpt, NULL \
+         FROM segments s WHERE s.file = ? AND s.kind != 'name' \
+         ORDER BY CASE WHEN s.loc IS NULL THEN 1 ELSE 0 END, s.loc, s.id"
+    };
+    let mut stmt = db.prepare_cached(sql)?;
+    let all: Vec<SegmentItem> = stmt
+        .query_map([file_id], |row| {
+            Ok(SegmentItem {
+                segment_id: row.get(0)?,
+                kind: SegmentKind::parse(&row.get::<_, String>(1)?).unwrap_or(SegmentKind::Chunk),
+                modality: Modality::parse(&row.get::<_, String>(2)?),
+                loc: row.get(3)?,
+                loc_end: row.get(4)?,
+                excerpt: row.get(5)?,
+                text: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let total = all.len();
+    let segments: Vec<SegmentItem> = all
+        .into_iter()
+        .filter(|seg| {
+            if let Some(min_loc) = from {
+                if !seg.loc_end.or(seg.loc).is_some_and(|end| end >= min_loc) {
+                    return false;
                 }
-                branch.push(')');
-                root_branches.push(branch);
             }
-            clauses.push(format!("({})", root_branches.join(" OR ")));
-        }
-
-        for ext in scope.excluded_types {
-            if ext.is_empty() {
-                continue;
+            if let Some(max_loc) = to {
+                if !seg.loc.is_some_and(|start| start <= max_loc) {
+                    return false;
+                }
             }
-            let escaped = escape_like(&ext.to_lowercase());
-            clauses.push("NOT (LOWER(f.path) LIKE ? ESCAPE '\\' AND LOWER(f.path) NOT LIKE ? ESCAPE '\\')".into());
-            bind.push(rusqlite::types::Value::Text(format!("%.{escaped}")));
-            bind.push(rusqlite::types::Value::Text(format!("%/.{escaped}")));
-        }
+            true
+        })
+        .take(limit)
+        .collect();
+    Ok(Some(FileSegments { path: stored_path, kind, modified, size, info, total, segments }))
+}
 
-        let base_where = if clauses.is_empty() {
+/// Lists indexed files with root/skip/extension scope, sort, and `LIMIT`/`OFFSET` pushed into SQL.
+/// Segment counts are fetched only for the returned page, and `is_allowed_path` runs only on output
+/// rows on large indexes (or all rows when `<= 256` rows match SQL filters for exact symlink accounting).
+#[allow(clippy::too_many_arguments)]
+pub fn list_files_scoped(
+    db: &Connection,
+    scope: &FileScope<'_>,
+    folder: Option<&str>,
+    kinds: Option<&HashSet<FileKind>>,
+    after: Option<f64>,
+    before: Option<f64>,
+    sort: FileSort,
+    limit: usize,
+    offset: usize,
+    mut is_allowed_path: impl FnMut(&str) -> bool,
+) -> Result<(usize, Vec<IndexedFile>)> {
+    const SMALL_EXACT_LIMIT: usize = 256;
+
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+
+    let push_dir_match = |dir: &str, out: &mut String, params: &mut Vec<rusqlite::types::Value>| {
+        let trimmed = dir.trim_end_matches('/');
+        if trimmed.is_empty() {
+            out.push_str("(f.path = '/' OR f.path >= '/')");
+        } else {
+            let prefix = format!("{trimmed}/");
+            let end = format!("{prefix}\u{10FFFF}");
+            out.push_str("(f.path = ? OR (f.path >= ? AND f.path < ?))");
+            params.push(rusqlite::types::Value::Text(trimmed.to_string()));
+            params.push(rusqlite::types::Value::Text(prefix));
+            params.push(rusqlite::types::Value::Text(end));
+        }
+    };
+
+    if let Some(dir) = folder.map(|f| f.trim_end_matches('/')).filter(|f| !f.is_empty()) {
+        let mut clause = String::new();
+        push_dir_match(dir, &mut clause, &mut bind);
+        clauses.push(clause);
+    }
+
+    if let Some(allowed) = kinds {
+        if allowed.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let mut sorted: Vec<&str> = allowed.iter().map(|k| k.as_str()).collect();
+        sorted.sort_unstable();
+        let placeholders = vec!["?"; sorted.len()].join(",");
+        clauses.push(format!("f.kind IN ({placeholders})"));
+        for kind in sorted {
+            bind.push(rusqlite::types::Value::Text(kind.to_string()));
+        }
+    }
+
+    if !scope.roots.is_empty() {
+        let mut root_branches = Vec::with_capacity(scope.roots.len());
+        for root in scope.roots {
+            let mut branch = String::from("(");
+            push_dir_match(root, &mut branch, &mut bind);
+            for skip in scope.skipped {
+                if folders::is_inside(skip, root) {
+                    branch.push_str(" AND NOT ");
+                    push_dir_match(skip, &mut branch, &mut bind);
+                }
+            }
+            branch.push(')');
+            root_branches.push(branch);
+        }
+        clauses.push(format!("({})", root_branches.join(" OR ")));
+    }
+
+    for ext in scope.excluded_types {
+        if ext.is_empty() {
+            continue;
+        }
+        let escaped = escape_like(&ext.to_lowercase());
+        clauses.push("NOT (LOWER(f.path) LIKE ? ESCAPE '\\' AND LOWER(f.path) NOT LIKE ? ESCAPE '\\')".into());
+        bind.push(rusqlite::types::Value::Text(format!("%.{escaped}")));
+        bind.push(rusqlite::types::Value::Text(format!("%/.{escaped}")));
+    }
+
+    let base_where = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+
+    let needs_ts = matches!(sort, FileSort::Recent | FileSort::Oldest) || after.is_some() || before.is_some();
+    let has_taken = if needs_ts {
+        let sql = if clauses.is_empty() {
+            "SELECT EXISTS(SELECT 1 FROM files f WHERE f.info LIKE '%\"taken\"%')".to_string()
+        } else {
+            format!("SELECT EXISTS(SELECT 1 FROM files f{base_where} AND f.info LIKE '%\"taken\"%')")
+        };
+        db.query_row(&sql, rusqlite::params_from_iter(bind.iter()), |r| r.get::<_, i64>(0))? != 0
+    } else {
+        false
+    };
+
+    let parse_row = |row: &rusqlite::Row| -> rusqlite::Result<Option<(i64, f64, IndexedFile)>> {
+        let id: i64 = row.get(0)?;
+        let path: String = row.get(1)?;
+        let kind_str: String = row.get(2)?;
+        let Some(kind) = FileKind::parse(&kind_str) else {
+            return Ok(None);
+        };
+        let size: i64 = row.get(3)?;
+        let modified: f64 = row.get(4)?;
+        let state: String = row.get(5)?;
+        let info_str: Option<String> = row.get(6)?;
+        let info = info_str.as_deref().and_then(store::parse_info).unwrap_or_default();
+        let taken = info.get("taken").cloned();
+        let ts = effective_timestamp(modified, taken.as_deref());
+        Ok(Some((
+            id,
+            ts,
+            IndexedFile { path, kind, size, modified, taken, state, info, segments: 0 },
+        )))
+    };
+
+    let (total, mut page): (usize, Vec<(i64, IndexedFile)>) = if !has_taken {
+        // Pure SQL fast path: date bounds, ORDER BY, and LIMIT/OFFSET execute directly in SQLite.
+        if let Some(min_ts) = after {
+            clauses.push("f.mtime >= ?".into());
+            bind.push(rusqlite::types::Value::Real(min_ts));
+        }
+        if let Some(max_ts) = before {
+            clauses.push("f.mtime <= ?".into());
+            bind.push(rusqlite::types::Value::Real(max_ts));
+        }
+        let where_sql = if clauses.is_empty() {
             String::new()
         } else {
             format!(" WHERE {}", clauses.join(" AND "))
         };
-
-        let needs_ts = matches!(sort, FileSort::Recent | FileSort::Oldest) || after.is_some() || before.is_some();
-        let has_taken = if needs_ts {
-            let sql = if clauses.is_empty() {
-                "SELECT EXISTS(SELECT 1 FROM files f WHERE f.info LIKE '%\"taken\"%')".to_string()
-            } else {
-                format!("SELECT EXISTS(SELECT 1 FROM files f{base_where} AND f.info LIKE '%\"taken\"%')")
-            };
-            self.store.db.query_row(&sql, rusqlite::params_from_iter(bind.iter()), |r| r.get::<_, i64>(0))? != 0
-        } else {
-            false
+        let count_sql = format!("SELECT COUNT(*) FROM files f{where_sql}");
+        let sql_total = db
+            .query_row(&count_sql, rusqlite::params_from_iter(bind.iter()), |r| r.get::<_, i64>(0))?
+            .max(0) as usize;
+        if sql_total == 0 {
+            return Ok((0, Vec::new()));
+        }
+        let order_sql = match sort {
+            FileSort::Recent => "ORDER BY f.mtime DESC, f.path ASC",
+            FileSort::Oldest => "ORDER BY f.mtime ASC, f.path ASC",
+            FileSort::Path => "ORDER BY f.path ASC",
+            FileSort::Size => "ORDER BY f.size DESC, f.path ASC",
         };
-
-        let parse_row = |row: &rusqlite::Row| -> rusqlite::Result<Option<(i64, f64, IndexedFile)>> {
-            let id: i64 = row.get(0)?;
-            let path: String = row.get(1)?;
-            let kind_str: String = row.get(2)?;
-            let Some(kind) = FileKind::parse(&kind_str) else {
-                return Ok(None);
-            };
-            let size: i64 = row.get(3)?;
-            let modified: f64 = row.get(4)?;
-            let state: String = row.get(5)?;
-            let info_str: Option<String> = row.get(6)?;
-            let info = info_str.as_deref().and_then(store::parse_info).unwrap_or_default();
-            let taken = info.get("taken").cloned();
-            let ts = effective_timestamp(modified, taken.as_deref());
-            Ok(Some((
-                id,
-                ts,
-                IndexedFile { path, kind, size, modified, taken, state, info, segments: 0 },
-            )))
-        };
-
-        let (total, mut page): (usize, Vec<(i64, IndexedFile)>) = if !has_taken {
-            // Pure SQL fast path: date bounds, ORDER BY, and LIMIT/OFFSET execute directly in SQLite.
-            if let Some(min_ts) = after {
-                clauses.push("f.mtime >= ?".into());
-                bind.push(rusqlite::types::Value::Real(min_ts));
-            }
-            if let Some(max_ts) = before {
-                clauses.push("f.mtime <= ?".into());
-                bind.push(rusqlite::types::Value::Real(max_ts));
-            }
-            let where_sql = if clauses.is_empty() {
-                String::new()
-            } else {
-                format!(" WHERE {}", clauses.join(" AND "))
-            };
-            let count_sql = format!("SELECT COUNT(*) FROM files f{where_sql}");
-            let sql_total = self
-                .store
-                .db
-                .query_row(&count_sql, rusqlite::params_from_iter(bind.iter()), |r| r.get::<_, i64>(0))?
-                .max(0) as usize;
-            if sql_total == 0 {
-                return Ok((0, Vec::new()));
-            }
-            let order_sql = match sort {
-                FileSort::Recent => "ORDER BY f.mtime DESC, f.path ASC",
-                FileSort::Oldest => "ORDER BY f.mtime ASC, f.path ASC",
-                FileSort::Path => "ORDER BY f.path ASC",
-                FileSort::Size => "ORDER BY f.size DESC, f.path ASC",
-            };
-            if sql_total <= SMALL_EXACT_LIMIT {
-                let select_sql = format!(
-                    "SELECT f.id, f.path, f.kind, f.size, f.mtime, f.state, f.info FROM files f{where_sql} {order_sql}"
-                );
-                let mut stmt = self.store.db.prepare(&select_sql)?;
-                let mut cursor = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
-                let mut valid_seen = 0usize;
-                let mut page = Vec::with_capacity(limit.min(sql_total));
-                while let Some(row) = cursor.next()? {
-                    let Some((id, _ts, file)) = parse_row(row)? else {
-                        continue;
-                    };
-                    if !is_allowed_path(&file.path) {
-                        continue;
-                    }
-                    if valid_seen >= offset && page.len() < limit {
-                        page.push((id, file));
-                    }
-                    valid_seen += 1;
-                }
-                (valid_seen, page)
-            } else {
-                let select_sql = format!(
-                    "SELECT f.id, f.path, f.kind, f.size, f.mtime, f.state, f.info FROM files f{where_sql} {order_sql} LIMIT ? OFFSET ?"
-                );
-                let mut stmt = self.store.db.prepare(&select_sql)?;
-                let mut sql_offset = offset;
-                let mut rejected = 0usize;
-                let mut page = Vec::with_capacity(limit);
-                while page.len() < limit {
-                    let remaining = limit - page.len();
-                    let batch_limit = if rejected == 0 { remaining } else { remaining.max(16) };
-                    let mut batch_params = bind.clone();
-                    batch_params.push(rusqlite::types::Value::Integer(batch_limit as i64));
-                    batch_params.push(rusqlite::types::Value::Integer(sql_offset as i64));
-                    let mut cursor = stmt.query(rusqlite::params_from_iter(batch_params.iter()))?;
-                    let mut fetched = 0usize;
-                    while let Some(row) = cursor.next()? {
-                        fetched += 1;
-                        let Some((id, _ts, file)) = parse_row(row)? else {
-                            rejected += 1;
-                            continue;
-                        };
-                        if !is_allowed_path(&file.path) {
-                            rejected += 1;
-                            continue;
-                        }
-                        if page.len() < limit {
-                            page.push((id, file));
-                        }
-                    }
-                    sql_offset += fetched;
-                    if fetched < batch_limit {
-                        break;
-                    }
-                }
-                (sql_total.saturating_sub(rejected), page)
-            }
-        } else {
-            // Rows with EXIF `taken` timestamps require Rust-side effective_timestamp evaluation,
-            // while still applying all SQL scope/folder/kind/extension filters and skipping segment subqueries.
+        if sql_total <= SMALL_EXACT_LIMIT {
             let select_sql = format!(
-                "SELECT f.id, f.path, f.kind, f.size, f.mtime, f.state, f.info FROM files f{base_where}"
+                "SELECT f.id, f.path, f.kind, f.size, f.mtime, f.state, f.info FROM files f{where_sql} {order_sql}"
             );
-            let mut stmt = self.store.db.prepare(&select_sql)?;
+            let mut stmt = db.prepare(&select_sql)?;
             let mut cursor = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
-            let mut rows_out: Vec<(i64, f64, IndexedFile)> = Vec::new();
+            let mut valid_seen = 0usize;
+            let mut page = Vec::with_capacity(limit.min(sql_total));
             while let Some(row) = cursor.next()? {
-                let Some((id, ts, file)) = parse_row(row)? else {
+                let Some((id, _ts, file)) = parse_row(row)? else {
                     continue;
                 };
-                if let Some(min_ts) = after {
-                    if ts < min_ts {
-                        continue;
-                    }
+                if !is_allowed_path(&file.path) {
+                    continue;
                 }
-                if let Some(max_ts) = before {
-                    if ts > max_ts {
-                        continue;
-                    }
+                if valid_seen >= offset && page.len() < limit {
+                    page.push((id, file));
                 }
-                rows_out.push((id, ts, file));
+                valid_seen += 1;
             }
-            match sort {
-                FileSort::Recent => rows_out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.path.cmp(&b.2.path))),
-                FileSort::Oldest => rows_out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.path.cmp(&b.2.path))),
-                FileSort::Path => rows_out.sort_by(|a, b| a.2.path.cmp(&b.2.path)),
-                FileSort::Size => rows_out.sort_by(|a, b| b.2.size.cmp(&a.2.size).then(a.2.path.cmp(&b.2.path))),
-            }
-            if rows_out.len() <= SMALL_EXACT_LIMIT {
-                let mut valid_seen = 0usize;
-                let mut page = Vec::with_capacity(limit.min(rows_out.len()));
-                for (id, _ts, file) in rows_out {
-                    if !is_allowed_path(&file.path) {
+            (valid_seen, page)
+        } else {
+            let select_sql = format!(
+                "SELECT f.id, f.path, f.kind, f.size, f.mtime, f.state, f.info FROM files f{where_sql} {order_sql} LIMIT ? OFFSET ?"
+            );
+            let mut stmt = db.prepare(&select_sql)?;
+            let mut sql_offset = offset;
+            let mut rejected = 0usize;
+            let mut page = Vec::with_capacity(limit);
+            while page.len() < limit {
+                let remaining = limit - page.len();
+                let batch_limit = if rejected == 0 { remaining } else { remaining.max(16) };
+                let mut batch_params = bind.clone();
+                batch_params.push(rusqlite::types::Value::Integer(batch_limit as i64));
+                batch_params.push(rusqlite::types::Value::Integer(sql_offset as i64));
+                let mut cursor = stmt.query(rusqlite::params_from_iter(batch_params.iter()))?;
+                let mut fetched = 0usize;
+                while let Some(row) = cursor.next()? {
+                    fetched += 1;
+                    let Some((id, _ts, file)) = parse_row(row)? else {
+                        rejected += 1;
                         continue;
-                    }
-                    if valid_seen >= offset && page.len() < limit {
-                        page.push((id, file));
-                    }
-                    valid_seen += 1;
-                }
-                (valid_seen, page)
-            } else {
-                let total_candidates = rows_out.len();
-                let mut rejected = 0usize;
-                let mut page = Vec::with_capacity(limit);
-                for (id, _ts, file) in rows_out.into_iter().skip(offset) {
+                    };
                     if !is_allowed_path(&file.path) {
                         rejected += 1;
                         continue;
                     }
-                    page.push((id, file));
-                    if page.len() >= limit {
-                        break;
+                    if page.len() < limit {
+                        page.push((id, file));
                     }
                 }
-                (total_candidates.saturating_sub(rejected), page)
+                sql_offset += fetched;
+                if fetched < batch_limit {
+                    break;
+                }
             }
-        };
-
-        // Fetch segment counts in one batched query for only the returned page rows.
-        if !page.is_empty() {
-            let ids: Vec<i64> = page.iter().map(|(id, _)| *id).collect();
-            let count_sql = format!(
-                "{} AND kind != 'name' GROUP BY file",
-                sql_in_list("SELECT file, COUNT(*) FROM segments WHERE file IN (", &ids)
-            );
-            let mut counts: HashMap<i64, usize> = HashMap::with_capacity(ids.len());
-            let mut stmt = self.store.db.prepare(&count_sql)?;
-            let mut cursor = stmt.query([])?;
-            while let Some(row) = cursor.next()? {
-                let file_id: i64 = row.get(0)?;
-                let count = row.get::<_, i64>(1)?.max(0) as usize;
-                counts.insert(file_id, count);
-            }
-            for (id, file) in &mut page {
-                file.segments = counts.get(id).copied().unwrap_or(0);
-            }
+            (sql_total.saturating_sub(rejected), page)
         }
+    } else {
+        // Rows with EXIF `taken` timestamps require Rust-side effective_timestamp evaluation,
+        // while still applying all SQL scope/folder/kind/extension filters and skipping segment subqueries.
+        let select_sql = format!(
+            "SELECT f.id, f.path, f.kind, f.size, f.mtime, f.state, f.info FROM files f{base_where}"
+        );
+        let mut stmt = db.prepare(&select_sql)?;
+        let mut cursor = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
+        let mut rows_out: Vec<(i64, f64, IndexedFile)> = Vec::new();
+        while let Some(row) = cursor.next()? {
+            let Some((id, ts, file)) = parse_row(row)? else {
+                continue;
+            };
+            if let Some(min_ts) = after {
+                if ts < min_ts {
+                    continue;
+                }
+            }
+            if let Some(max_ts) = before {
+                if ts > max_ts {
+                    continue;
+                }
+            }
+            rows_out.push((id, ts, file));
+        }
+        match sort {
+            FileSort::Recent => rows_out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.path.cmp(&b.2.path))),
+            FileSort::Oldest => rows_out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.path.cmp(&b.2.path))),
+            FileSort::Path => rows_out.sort_by(|a, b| a.2.path.cmp(&b.2.path)),
+            FileSort::Size => rows_out.sort_by(|a, b| b.2.size.cmp(&a.2.size).then(a.2.path.cmp(&b.2.path))),
+        }
+        if rows_out.len() <= SMALL_EXACT_LIMIT {
+            let mut valid_seen = 0usize;
+            let mut page = Vec::with_capacity(limit.min(rows_out.len()));
+            for (id, _ts, file) in rows_out {
+                if !is_allowed_path(&file.path) {
+                    continue;
+                }
+                if valid_seen >= offset && page.len() < limit {
+                    page.push((id, file));
+                }
+                valid_seen += 1;
+            }
+            (valid_seen, page)
+        } else {
+            let total_candidates = rows_out.len();
+            let mut rejected = 0usize;
+            let mut page = Vec::with_capacity(limit);
+            for (id, _ts, file) in rows_out.into_iter().skip(offset) {
+                if !is_allowed_path(&file.path) {
+                    rejected += 1;
+                    continue;
+                }
+                page.push((id, file));
+                if page.len() >= limit {
+                    break;
+                }
+            }
+            (total_candidates.saturating_sub(rejected), page)
+        }
+    };
 
-        let files = page.into_iter().map(|(_, f)| f).collect();
-        Ok((total, files))
+    // Fetch segment counts in one batched query for only the returned page rows.
+    if !page.is_empty() {
+        let ids: Vec<i64> = page.iter().map(|(id, _)| *id).collect();
+        let count_sql = format!(
+            "{} AND kind != 'name' GROUP BY file",
+            sql_in_list("SELECT file, COUNT(*) FROM segments WHERE file IN (", &ids)
+        );
+        let mut counts: HashMap<i64, usize> = HashMap::with_capacity(ids.len());
+        let mut stmt = db.prepare(&count_sql)?;
+        let mut cursor = stmt.query([])?;
+        while let Some(row) = cursor.next()? {
+            let file_id: i64 = row.get(0)?;
+            let count = row.get::<_, i64>(1)?.max(0) as usize;
+            counts.insert(file_id, count);
+        }
+        for (id, file) in &mut page {
+            file.segments = counts.get(id).copied().unwrap_or(0);
+        }
     }
+
+    let files = page.into_iter().map(|(_, f)| f).collect();
+    Ok((total, files))
+}
+
+/// Shared scoped file-listing helper for both `daemon` (read-only WAL pool) and `recall-engine serve`.
+/// Resolves roots/skips once, pushes scope into SQL, and verifies output rows with a parent-directory
+/// canonicalization cache to preserve exact symlink-escape exclusion without per-file `canonicalize()`.
+#[allow(clippy::too_many_arguments)]
+pub fn list_files_in_scope(
+    db: &Connection,
+    folders: &[String],
+    skips: &[String],
+    excluded_types: &HashSet<String>,
+    code: bool,
+    folder: Option<&str>,
+    kinds: Option<&HashSet<FileKind>>,
+    after: Option<f64>,
+    before: Option<f64>,
+    sort: FileSort,
+    limit: usize,
+    offset: usize,
+) -> Result<(usize, Vec<IndexedFile>)> {
+    let canon_folders: Vec<String> = folders
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect();
+    let canon_skips: Vec<String> = skips
+        .iter()
+        .map(|dir| {
+            std::fs::canonicalize(dir)
+                .unwrap_or_else(|_| crate::paths::standardize(std::path::Path::new(dir)))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let mut sql_roots: Vec<String> = Vec::with_capacity(folders.len() + canon_folders.len());
+    for root in folders.iter().chain(canon_folders.iter()) {
+        if !sql_roots.contains(root) {
+            sql_roots.push(root.clone());
+        }
+    }
+    let mut sql_skips: Vec<String> = Vec::with_capacity(skips.len() + canon_skips.len());
+    for skip in skips.iter().chain(canon_skips.iter()) {
+        if !sql_skips.contains(skip) {
+            sql_skips.push(skip.clone());
+        }
+    }
+    let mut types: Vec<String> = if code { Vec::new() } else { excluded_types.iter().cloned().collect() };
+    types.sort();
+    let scope = FileScope {
+        roots: &sql_roots,
+        skipped: &sql_skips,
+        excluded_types: &types,
+    };
+    let mut dir_cache: HashMap<std::path::PathBuf, Option<std::path::PathBuf>> = HashMap::new();
+    list_files_scoped(
+        db,
+        &scope,
+        folder,
+        if code { None } else { kinds },
+        after,
+        before,
+        sort,
+        limit,
+        offset,
+        |path| {
+            let p = std::path::Path::new(path);
+            let Ok(meta) = std::fs::symlink_metadata(p) else {
+                return false;
+            };
+            let canonical = if meta.file_type().is_file() {
+                let Some(parent) = p.parent() else {
+                    return false;
+                };
+                let Some(name) = p.file_name() else {
+                    return false;
+                };
+                let parent_canon = dir_cache
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| std::fs::canonicalize(parent).ok());
+                let Some(dir) = parent_canon.as_ref() else {
+                    return false;
+                };
+                dir.join(name)
+            } else {
+                let Ok(real) = std::fs::canonicalize(p) else {
+                    return false;
+                };
+                if !real.is_file() {
+                    return false;
+                }
+                real
+            };
+            if !code && !excluded_types.is_empty() {
+                let extension = canonical
+                    .extension()
+                    .map(|ext| ext.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if excluded_types.contains(&extension) {
+                    return false;
+                }
+            }
+            folders.is_empty() || folders::is_searched(&canonical.to_string_lossy(), &canon_folders, &canon_skips)
+        },
+    )
 }
 
 fn escape_like(input: &str) -> String {
@@ -2442,7 +2994,7 @@ mod tests {
     }
 
     #[test]
-    fn invalidate_keeps_vectors_when_unchanged_and_drops_when_modified() {
+    fn invalidate_keeps_vectors_when_unchanged_and_updates_incrementally_when_modified() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let mut vec = vec![0f32; DIMENSION];
@@ -2461,13 +3013,16 @@ mod tests {
         let mut searcher = Searcher::new(store, true).unwrap();
         assert!(searcher.vectors_loaded);
         assert_eq!(searcher.vector_count(), 1);
+        assert_eq!(searcher.full_reload_count(), 1);
+        assert_eq!(searcher.incremental_update_count(), 0);
 
-        // No database changes: invalidate_if_changed keeps loaded vectors hot in memory.
+        // No database changes: invalidate_if_changed is a no-op and keeps loaded vectors hot in memory.
         assert!(!searcher.invalidate_if_changed().unwrap());
         assert!(searcher.vectors_loaded);
         assert_eq!(searcher.vector_count(), 1);
+        assert_eq!(searcher.full_reload_count(), 1);
 
-        // A write from another connection bumps PRAGMA data_version and invalidates loaded vectors.
+        // A write from another connection bumps PRAGMA data_version and updates the matrix incrementally.
         let writer = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let id2 = writer
             .insert(&crate::crawler::Candidate {
@@ -2481,11 +3036,12 @@ mod tests {
             .unwrap();
         writer.add_segment(id2, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("beta"), Some(&vec)).unwrap();
         assert!(searcher.invalidate_if_changed().unwrap());
-        assert!(!searcher.vectors_loaded);
-        searcher.reload().unwrap();
+        assert!(searcher.vectors_loaded);
         assert_eq!(searcher.vector_count(), 2);
+        assert_eq!(searcher.full_reload_count(), 1);
+        assert_eq!(searcher.incremental_update_count(), 1);
 
-        // A write on the searcher's own connection bumps total_changes and also invalidates.
+        // A write on the searcher's own connection bumps total_changes and also updates incrementally.
         let id3 = searcher
             .store
             .insert(&crate::crawler::Candidate {
@@ -2502,9 +3058,144 @@ mod tests {
             .add_segment(id3, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("gamma"), Some(&vec))
             .unwrap();
         assert!(searcher.invalidate_if_changed().unwrap());
-        assert!(!searcher.vectors_loaded);
-        searcher.reload().unwrap();
+        assert!(searcher.vectors_loaded);
         assert_eq!(searcher.vector_count(), 3);
+        assert_eq!(searcher.full_reload_count(), 1);
+        assert_eq!(searcher.incremental_update_count(), 2);
+
+        // Explicit invalidate() still releases vectors to free RAM.
+        searcher.invalidate().unwrap();
+        assert!(!searcher.vectors_loaded);
+        assert_eq!(searcher.vector_count(), 0);
+    }
+
+    #[test]
+    fn incremental_inserts_edits_deletes_tombstones_and_compaction_match_full_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let unit = |seed: usize| -> Vec<f32> {
+            let mut v = vec![0f32; DIMENSION];
+            let a = (seed * 7) % DIMENSION;
+            let b = (seed * 13 + 3) % DIMENSION;
+            v[a] = 0.8;
+            v[b] += 0.6;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter_mut().for_each(|x| *x /= norm);
+            v
+        };
+        let make_cand = |i: usize, mtime: f64| crate::crawler::Candidate {
+            path: format!("/d/file_{i:02}.txt"),
+            kind: FileKind::Doc,
+            size: 100 + i as i64,
+            mtime,
+            inode: (i + 1) as u64,
+            device: 1,
+        };
+
+        // Seed 30 files with 1 vector segment each.
+        let mut fids = Vec::new();
+        for i in 0..30usize {
+            let fid = writer.insert(&make_cand(i, 10.0 + i as f64)).unwrap();
+            let v = unit(i + 1);
+            writer
+                .add_segment(fid, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some(&format!("topic {i}")), Some(&v))
+                .unwrap();
+            writer.finish(fid, "done", None, &store::Info::new()).unwrap();
+            fids.push(fid);
+        }
+
+        let reader_store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        let mut inc = Searcher::new(reader_store, true).unwrap();
+        assert_eq!(inc.vector_count(), 30);
+        assert_eq!(inc.full_reload_count(), 1);
+        assert_eq!(inc.tombstone_count(), 0);
+
+        let assert_parity = |inc: &mut Searcher, query_vec: &[f32], query_text: &str| {
+            let fresh_store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+            let mut fresh = Searcher::new(fresh_store, true).unwrap();
+            let a = inc.search(query_text, Some(query_vec), None, 10, 0.5, None, false).unwrap();
+            let b = fresh.search(query_text, Some(query_vec), None, 10, 0.5, None, false).unwrap();
+            assert_eq!(inc.vector_count(), fresh.vector_count());
+            assert_eq!(a.len(), b.len(), "hit count mismatch for {query_text}");
+            for (ha, hb) in a.iter().zip(&b) {
+                assert_eq!(ha.path, hb.path);
+                assert_eq!(ha.segment_id, hb.segment_id);
+                assert!((ha.score - hb.score).abs() < 1e-5, "score {} vs {}", ha.score, hb.score);
+                assert!((ha.z.unwrap_or(0.0) - hb.z.unwrap_or(0.0)).abs() < 1e-5);
+                assert!((ha.cosine.unwrap_or(0.0) - hb.cosine.unwrap_or(0.0)).abs() < 1e-5);
+            }
+            if let (Some((oa, da)), Some((ob, db))) = (inc.last_text_scale, fresh.last_text_scale) {
+                assert!((oa - ob).abs() < 1e-6 && (da - db).abs() < 1e-6);
+            }
+        };
+
+        // 1. Edit the newest file (fids[29]) — its segment was max rowid, so SQLite reuses the exact same segment id!
+        let edited_vec = unit(99);
+        writer.requeue_as(fids[29], &make_cand(29, 200.0)).unwrap();
+        writer
+            .add_segment(fids[29], SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("rewritten newest"), Some(&edited_vec))
+            .unwrap();
+        writer.finish(fids[29], "done", None, &store::Info::new()).unwrap();
+
+        assert!(inc.invalidate_if_changed().unwrap());
+        assert_eq!(inc.full_reload_count(), 1, "single-file edit must not trigger full reload");
+        assert_eq!(inc.incremental_update_count(), 1);
+        assert_eq!(inc.tombstone_count(), 1);
+        assert_eq!(inc.compaction_count(), 0);
+        assert_eq!(inc.vector_count(), 30);
+        assert_parity(&mut inc, &edited_vec, "rewritten");
+        assert_parity(&mut inc, &unit(30), "topic");
+
+        // 2. Delete a middle file (fids[5]) via Store::delete (triggers files_vec_bd + remaps row_file_idx)
+        //    and another via raw SQL DELETE FROM files (testing ON DELETE CASCADE trigger directly).
+        writer.delete(fids[5]).unwrap();
+        writer.db.execute("DELETE FROM files WHERE id = ?", [fids[10]]).unwrap();
+        // Also insert 2 brand-new files.
+        for i in 30..32usize {
+            let fid = writer.insert(&make_cand(i, 300.0 + i as f64)).unwrap();
+            let v = unit(i + 1);
+            writer
+                .add_segment(fid, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some(&format!("added {i}")), Some(&v))
+                .unwrap();
+            writer.finish(fid, "done", None, &store::Info::new()).unwrap();
+            fids.push(fid);
+        }
+        assert!(inc.invalidate_if_changed().unwrap());
+        assert_eq!(inc.full_reload_count(), 1);
+        assert_eq!(inc.tombstone_count(), 3); // 3 / 33 = 9.1% <= 20%
+        assert_eq!(inc.compaction_count(), 0);
+        assert_eq!(inc.vector_count(), 30);
+        assert_parity(&mut inc, &unit(6), "topic");
+        assert_parity(&mut inc, &unit(31), "added");
+
+        // 3. Delete 5 more files -> 8 / 33 = 24.2% > 20% -> triggers in-place compaction with ZERO full reload!
+        for &fid in &fids[0..5] {
+            writer.delete(fid).unwrap();
+        }
+        assert!(inc.invalidate_if_changed().unwrap());
+        assert_eq!(inc.full_reload_count(), 1, "compaction must run in place without full SQLite BLOB reload");
+        assert_eq!(inc.compaction_count(), 1);
+        assert_eq!(inc.tombstone_count(), 0);
+        assert_eq!(inc.vector_count(), 25);
+        assert_parity(&mut inc, &edited_vec, "rewritten");
+        assert_parity(&mut inc, &unit(15), "topic");
+
+        // 4. Full reset_all() bumps vector_reset_epoch -> Searcher cleanly falls back to full reload.
+        writer.reset_all().unwrap();
+        assert!(inc.invalidate_if_changed().unwrap());
+        assert_eq!(inc.full_reload_count(), 2);
+        assert_eq!(inc.vector_count(), 0);
+        assert_eq!(inc.tombstone_count(), 0);
+
+        // 5. After reset_all(), subsequent inserts still apply incrementally without colliding with floor!
+        let post_vec = unit(77);
+        writer
+            .add_segment(fids[15], SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("after reset"), Some(&post_vec))
+            .unwrap();
+        assert!(inc.invalidate_if_changed().unwrap());
+        assert_eq!(inc.full_reload_count(), 2);
+        assert_eq!(inc.vector_count(), 1);
+        assert_parity(&mut inc, &post_vec, "after reset");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::crawler::Candidate;
@@ -27,6 +27,43 @@ pub const MAIN_FILE: &str = "index.sqlite";
 /// results, the vectors search keeps in memory), and turning it off deletes one file.
 pub const CODE_FILE: &str = "code.sqlite";
 pub const SCHEMA_VERSION: i64 = 5;
+
+/// Additive change-log table + triggers tracking vector segment inserts, updates, and deletes (including cascaded
+/// file deletions) so `Searcher` can update its in-memory vector matrix incrementally without a `SCHEMA_VERSION` bump.
+const VECTOR_CHANGES_DDL: &str = "
+CREATE TABLE IF NOT EXISTS vector_changes(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    segment_id INTEGER NOT NULL,
+    op INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS segments_vec_ai AFTER INSERT ON segments WHEN NEW.vec IS NOT NULL BEGIN
+    INSERT INTO vector_changes(segment_id, op) VALUES(NEW.id, 1);
+END;
+CREATE TRIGGER IF NOT EXISTS segments_vec_ad AFTER DELETE ON segments WHEN OLD.vec IS NOT NULL BEGIN
+    INSERT INTO vector_changes(segment_id, op) VALUES(OLD.id, 0);
+END;
+CREATE TRIGGER IF NOT EXISTS segments_vec_au AFTER UPDATE OF vec, file, modality, kind, loc ON segments
+WHEN OLD.vec IS NOT NULL OR NEW.vec IS NOT NULL BEGIN
+    INSERT INTO vector_changes(segment_id, op) VALUES(OLD.id, 0);
+    INSERT INTO vector_changes(segment_id, op) VALUES(NEW.id, CASE WHEN NEW.vec IS NOT NULL THEN 1 ELSE 0 END);
+END;
+CREATE TRIGGER IF NOT EXISTS files_vec_bd BEFORE DELETE ON files BEGIN
+    INSERT INTO vector_changes(segment_id, op)
+    SELECT id, 0 FROM segments WHERE file = OLD.id AND vec IS NOT NULL;
+END;";
+
+const MAX_VECTOR_CHANGES: i64 = 8_192;
+const KEEP_VECTOR_CHANGES: i64 = 2_048;
+
+/// Outcome of opening an index database in read-only WAL mode without creating or migrating it.
+pub enum ReadOpen {
+    /// Database exists at `SCHEMA_VERSION` and is ready for concurrent read-only queries.
+    Ready(Store),
+    /// Database file does not exist yet (index is empty).
+    Missing,
+    /// Database exists at an older schema version and must be migrated by a read-write opener first.
+    NeedsMigration,
+}
 
 /// Keyword search's tokenizer. Marks (M*) count as letters, so Bengali vowel signs and Arabic harakat stay inside
 /// their words: by default SQLite splits on them ("কলকাতায়" became "কলক", "ত", "য").
@@ -146,8 +183,52 @@ impl Store {
                 )
             })?;
         }
+        let vector_log_objects: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE (type = 'table' AND name = 'vector_changes') \
+                OR (type = 'trigger' AND name IN ('segments_vec_ai', 'segments_vec_ad', 'segments_vec_au', 'files_vec_bd'))",
+            [],
+            |row| row.get(0),
+        )?;
+        if vector_log_objects < 5 {
+            retry_busy(|| store.db.execute_batch(VECTOR_CHANGES_DDL))?;
+        }
         store.db.busy_timeout(Duration::from_secs(5))?;
         Ok(store)
+    }
+
+    /// Opens an existing index database strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`)
+    /// so metadata/file-listing RPCs run concurrently against WAL snapshots without blocking behind indexer writes.
+    pub fn open_readonly(directory: &Path, name: &str) -> Result<ReadOpen> {
+        let file = directory.join(name);
+        if !file.is_file() {
+            return Ok(ReadOpen::Missing);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = match Connection::open_with_flags(&file, flags) {
+            Ok(db) => db,
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::CannotOpen && !file.is_file() =>
+            {
+                return Ok(ReadOpen::Missing);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA query_only = ON;")?;
+        let version: i64 = retry_busy(|| db.query_row("PRAGMA user_version", [], |row| row.get(0)))?;
+        if version > SCHEMA_VERSION {
+            bail!("this index was made by a newer Recall (schema {version})");
+        }
+        if version < SCHEMA_VERSION {
+            return Ok(ReadOpen::NeedsMigration);
+        }
+        Ok(ReadOpen::Ready(Self {
+            directory: directory.to_path_buf(),
+            file,
+            db,
+            scope: None,
+        }))
     }
 
     pub fn is_code(&self) -> bool {
@@ -175,7 +256,10 @@ impl Store {
             if version < SCHEMA_VERSION {
                 // Older layouts came before this engine: start over (the next sync reads everything again).
                 tx.execute_batch(
-                    "DROP TABLE IF EXISTS kept; DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS segments; \
+                    "DROP TRIGGER IF EXISTS files_vec_bd; DROP TRIGGER IF EXISTS segments_vec_au; \
+                     DROP TRIGGER IF EXISTS segments_vec_ad; DROP TRIGGER IF EXISTS segments_vec_ai; \
+                     DROP TABLE IF EXISTS vector_changes; \
+                     DROP TABLE IF EXISTS kept; DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS segments; \
                      DROP TABLE IF EXISTS files; \
                      DROP TABLE IF EXISTS meta;",
                 )?;
@@ -215,6 +299,7 @@ impl Store {
                         vec BLOB NOT NULL,
                         PRIMARY KEY(file, digest)
                     ) WITHOUT ROWID;
+                    {VECTOR_CHANGES_DDL}
                     PRAGMA user_version = {SCHEMA_VERSION};"
                 ))?;
             }
@@ -412,7 +497,60 @@ impl Store {
             self.db.execute("DELETE FROM segments WHERE kind != 'name'", [])?;
             self.db.execute("DELETE FROM kept", [])?; // another model's vectors
             self.db.execute("UPDATE files SET state = 'pending', detail = NULL, info = NULL, indexed_at = NULL", [])?;
-            self.set_meta("fingerprint", None)
+            self.set_meta("fingerprint", None)?;
+            self.advance_vector_log_floor_and_clear()
+        })
+    }
+
+    fn advance_vector_log_floor_and_clear(&self) -> Result<()> {
+        let max_seq: i64 = self
+            .db
+            .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM vector_changes")?
+            .query_row([], |row| row.get(0))?;
+        let current_floor: i64 = self
+            .meta("vector_log_floor")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let current_epoch: i64 = self
+            .meta("vector_reset_epoch")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let next_floor = max_seq.max(current_floor);
+        let next_epoch = current_epoch.saturating_add(1);
+        self.db.execute("DELETE FROM vector_changes", [])?;
+        self.set_meta("vector_log_floor", Some(&next_floor.to_string()))?;
+        self.set_meta("vector_reset_epoch", Some(&next_epoch.to_string()))
+    }
+
+    /// Trims old `vector_changes` entries once the log exceeds `MAX_VECTOR_CHANGES`, retaining the latest
+    /// `KEEP_VECTOR_CHANGES` entries for incremental readers and advancing `vector_log_floor` so older readers
+    /// cleanly fall back to a full reload.
+    pub fn prune_vector_changes(&self) -> Result<()> {
+        let count: i64 = self
+            .db
+            .prepare_cached("SELECT COUNT(*) FROM vector_changes")?
+            .query_row([], |row| row.get(0))?;
+        if count <= MAX_VECTOR_CHANGES {
+            return Ok(());
+        }
+        let cutoff: Option<i64> = self
+            .db
+            .prepare_cached("SELECT seq FROM vector_changes ORDER BY seq DESC LIMIT 1 OFFSET ?")?
+            .query_row([KEEP_VECTOR_CHANGES], |row| row.get(0))
+            .optional()?;
+        let Some(cutoff) = cutoff else {
+            return Ok(());
+        };
+        self.transaction(|| {
+            let current_floor: i64 = self
+                .meta("vector_log_floor")?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            self.db
+                .prepare_cached("DELETE FROM vector_changes WHERE seq <= ?")?
+                .execute([cutoff])?;
+            let floor = current_floor.max(cutoff);
+            self.set_meta("vector_log_floor", Some(&floor.to_string()))
         })
     }
 

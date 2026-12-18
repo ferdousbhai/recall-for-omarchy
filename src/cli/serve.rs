@@ -34,9 +34,8 @@ use serde_json::{json, Value};
 use recall::embed::Embedder;
 use recall::folders;
 use recall::llama::LlamaModels;
-use recall::model::{code_query, prompts, FileKind, SegmentKind};
-use recall::paths;
-use recall::searcher::{self, FileSort, SearchFilter, Searcher, SegmentItem};
+use recall::model::{code_query, prompts, FileKind};
+use recall::searcher::{self, FileSort, SearchFilter, Searcher};
 use recall::shared;
 use recall::store::{self, Store};
 
@@ -136,47 +135,6 @@ fn read_requests(inbox: Shared) {
 
 fn strings(value: &Value) -> Vec<String> {
     value.as_array().map(|list| list.iter().filter_map(|item| item.as_str().map(String::from)).collect()).unwrap_or_default()
-}
-
-fn segment_location(kind: SegmentKind, loc: Option<f64>, loc_end: Option<f64>) -> String {
-    let Some(loc) = loc else {
-        return if kind == SegmentKind::Ocr { "text in image".into() } else { String::new() };
-    };
-    let end = loc_end.unwrap_or(loc);
-    match kind {
-        SegmentKind::Page | SegmentKind::PageImage => format!("p. {}", loc as u64),
-        SegmentKind::Audio | SegmentKind::Frame => format!("{}:{:02}", loc as u64 / 60, loc as u64 % 60),
-        SegmentKind::Lines => format!("L{}–{}", loc as u64, end as u64),
-        SegmentKind::Chunk => format!("part {}", loc as u64),
-        SegmentKind::Cells => format!("cell {}", loc as u64),
-        SegmentKind::Ocr => "text in image".into(),
-        SegmentKind::Name | SegmentKind::Image => String::new(),
-    }
-}
-
-fn segment_row(seg: &SegmentItem, include_text: bool) -> Value {
-    let mut row = json!({
-        "segment_id": seg.segment_id,
-        "kind": seg.kind.as_str(),
-        "modality": seg.modality.as_str(),
-        "location": segment_location(seg.kind, seg.loc, seg.loc_end),
-    });
-    if let Some(loc) = seg.loc {
-        row["loc"] = loc.into();
-    }
-    if let Some(end) = seg.loc_end {
-        row["loc_end"] = end.into();
-    }
-    if let Some(excerpt) = &seg.excerpt {
-        row["excerpt"] = excerpt.clone().into();
-    }
-    if include_text {
-        row["text"] = match &seg.text {
-            Some(t) => t.clone().into(),
-            None => Value::Null,
-        };
-    }
-    row
 }
 
 impl Service {
@@ -368,10 +326,10 @@ impl Service {
             "segment_id": ctx.segment_id,
             "path": ctx.path,
             "kind": ctx.kind.as_str(),
-            "location": segment_location(ctx.kind, ctx.loc, ctx.loc_end),
+            "location": searcher::segment_location(ctx.kind, ctx.loc, ctx.loc_end),
             "text": ctx.text,
-            "before": ctx.before.iter().map(|seg| segment_row(seg, true)).collect::<Vec<_>>(),
-            "after": ctx.after.iter().map(|seg| segment_row(seg, true)).collect::<Vec<_>>(),
+            "before": ctx.before.iter().map(|seg| searcher::segment_row(seg, true)).collect::<Vec<_>>(),
+            "after": ctx.after.iter().map(|seg| searcher::segment_row(seg, true)).collect::<Vec<_>>(),
         });
         if let Some(loc) = ctx.loc {
             reply["loc"] = loc.into();
@@ -416,7 +374,7 @@ impl Service {
             "info": found.info,
             "code": code,
             "total": found.total,
-            "segments": found.segments.iter().map(|seg| segment_row(seg, include_text)).collect::<Vec<_>>(),
+            "segments": found.segments.iter().map(|seg| searcher::segment_row(seg, include_text)).collect::<Vec<_>>(),
         }))
     }
 
@@ -455,116 +413,23 @@ impl Service {
         }
         let folders = if code { self.code_roots.clone() } else { self.roots.clone() };
         let skips = if code { self.code_skipped.clone() } else { self.skipped.clone() };
-        let canon_folders: Vec<String> = folders
-            .iter()
-            .filter_map(|root| std::fs::canonicalize(root).ok())
-            .map(|root| root.to_string_lossy().into_owned())
-            .collect();
-        let canon_skips: Vec<String> = skips
-            .iter()
-            .map(|dir| {
-                std::fs::canonicalize(dir)
-                    .unwrap_or_else(|_| paths::standardize(Path::new(dir)))
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        let mut sql_roots: Vec<String> = Vec::with_capacity(folders.len() + canon_folders.len());
-        for root in folders.iter().chain(canon_folders.iter()) {
-            if !sql_roots.contains(root) {
-                sql_roots.push(root.clone());
-            }
-        }
-        let mut sql_skips: Vec<String> = Vec::with_capacity(skips.len() + canon_skips.len());
-        for skip in skips.iter().chain(canon_skips.iter()) {
-            if !sql_skips.contains(skip) {
-                sql_skips.push(skip.clone());
-            }
-        }
         let types_set = self.types.clone();
-        let mut types: Vec<String> = if code { Vec::new() } else { types_set.iter().cloned().collect() };
-        types.sort();
-        let scope = searcher::FileScope {
-            roots: &sql_roots,
-            skipped: &sql_skips,
-            excluded_types: &types,
-        };
-        let mut dir_cache: std::collections::HashMap<PathBuf, Option<PathBuf>> = std::collections::HashMap::new();
         let searcher = self.searcher_for(code);
-        let (total, files) = searcher.list_files_scoped(
-            &scope,
+        let (total, files) = searcher::list_files_in_scope(
+            &searcher.store.db,
+            &folders,
+            &skips,
+            &types_set,
+            code,
             folder,
-            if code { None } else { kinds.as_ref() },
+            kinds.as_ref(),
             after,
             before,
             sort,
             limit,
             offset,
-            |path| {
-                let p = Path::new(path);
-                let Ok(meta) = std::fs::symlink_metadata(p) else {
-                    return false;
-                };
-                let canonical = if meta.file_type().is_file() {
-                    // Regular non-symlink file: resolve its parent directory once via cache instead of calling
-                    // canonicalize() per file.
-                    let Some(parent) = p.parent() else {
-                        return false;
-                    };
-                    let Some(name) = p.file_name() else {
-                        return false;
-                    };
-                    let parent_canon = dir_cache
-                        .entry(parent.to_path_buf())
-                        .or_insert_with(|| std::fs::canonicalize(parent).ok());
-                    let Some(dir) = parent_canon.as_ref() else {
-                        return false;
-                    };
-                    dir.join(name)
-                } else {
-                    let Ok(real) = std::fs::canonicalize(p) else {
-                        return false;
-                    };
-                    if !real.is_file() {
-                        return false;
-                    }
-                    real
-                };
-                if !code && !types_set.is_empty() {
-                    let extension = canonical
-                        .extension()
-                        .map(|ext| ext.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-                    if types_set.contains(&extension) {
-                        return false;
-                    }
-                }
-                folders.is_empty() || folders::is_searched(&canonical.to_string_lossy(), &canon_folders, &canon_skips)
-            },
         )?;
-        let rows: Vec<Value> = files
-            .into_iter()
-            .map(|f| {
-                let p = Path::new(&f.path);
-                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                let dir = p.parent().unwrap_or(Path::new("")).to_string_lossy().to_string();
-                let mut row = json!({
-                    "path": f.path,
-                    "name": name,
-                    "folder": dir,
-                    "kind": f.kind.as_str(),
-                    "size": f.size,
-                    "modified": f.modified,
-                    "state": f.state,
-                    "info": f.info,
-                    "segments": f.segments,
-                });
-                if let Some(taken) = f.taken {
-                    row["taken"] = taken.into();
-                }
-                row
-            })
-            .collect();
+        let rows: Vec<Value> = files.into_iter().map(searcher::indexed_file_row).collect();
         Ok(json!({"total": total, "offset": offset, "code": code, "files": rows}))
     }
 
