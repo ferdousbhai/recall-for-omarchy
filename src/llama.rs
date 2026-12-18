@@ -138,6 +138,84 @@ fn path_cstring(path: &Path) -> CString {
     CString::new(path.as_os_str().as_bytes()).unwrap_or_default()
 }
 
+/// Minimum free VRAM (GiB) that an active `omarchy-local-ai` GPU model must leave before Recall
+/// automatically falls back to CPU embedding so both local AI stacks coexist without GPU OOMs.
+pub const LOCAL_AI_VRAM_FLOOR_GIB: f64 = 1.5;
+
+/// Where `omarchy-local-ai` publishes its live status snapshot (`$HOME/.local/state/omarchy/agent-local/status.json`).
+pub fn local_ai_status_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/state/omarchy/agent-local/status.json"))
+}
+
+/// True when `omarchy-local-ai`'s `status.json` at `path` reports an active/activating GPU model
+/// leaving less than `LOCAL_AI_VRAM_FLOOR_GIB` free VRAM.
+pub fn local_ai_vram_tight_at(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(status) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let Some(vram_free) = status.get("vram_free_gib").and_then(serde_json::Value::as_f64) else {
+        return false;
+    };
+    if !vram_free.is_finite() {
+        return false;
+    }
+    let Some(models) = status.get("models").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let mut active_gpu = false;
+    let mut activating_gpu = false;
+    let mut activating_expected_gib = 0.0f64;
+    for model in models.values() {
+        let unit = model.get("unit").and_then(serde_json::Value::as_str).unwrap_or("");
+        if unit != "active" && unit != "activating" {
+            continue;
+        }
+        let memory_kind = model.get("memory_kind").and_then(serde_json::Value::as_str);
+        let observed_gpu = model
+            .get("observed")
+            .and_then(|o| o.get("gpu_used_gib"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let is_gpu_model = match memory_kind {
+            Some("vram") => true,
+            Some("ram") => observed_gpu.is_some(),
+            _ => true,
+        };
+        if !is_gpu_model {
+            continue;
+        }
+        if unit == "active" {
+            active_gpu = true;
+        } else {
+            activating_gpu = true;
+            if let Some(used) = observed_gpu {
+                activating_expected_gib += used;
+            }
+        }
+    }
+    if active_gpu && vram_free < LOCAL_AI_VRAM_FLOOR_GIB {
+        return true;
+    }
+    if activating_gpu
+        && (vram_free < LOCAL_AI_VRAM_FLOOR_GIB
+            || (activating_expected_gib > 0.0
+                && (vram_free - activating_expected_gib) < LOCAL_AI_VRAM_FLOOR_GIB))
+    {
+        return true;
+    }
+    false
+}
+
+/// True when `omarchy-local-ai` currently has an active/activating GPU model leaving `< 1.5 GiB` free VRAM.
+pub fn local_ai_vram_tight() -> bool {
+    local_ai_status_path().is_some_and(|path| local_ai_vram_tight_at(&path))
+}
+
 static BACKEND: Once = Once::new();
 
 /// llama.cpp's process-wide setup, once: the backend plugins this machine can run, and the device
@@ -146,7 +224,15 @@ fn backend() {
     BACKEND.call_once(|| {
         let folder = path_cstring(&backend_folder());
         let choice = std::env::var("RECALL_DEVICE").unwrap_or_default().to_lowercase();
-        let wanted = cstring(if choice == "auto" { "" } else { &choice });
+        let effective = if (choice.is_empty() || choice == "auto") && local_ai_vram_tight() {
+            log_line("omarchy-local-ai GPU VRAM tight (<1.5 GiB free); falling back to CPU");
+            "cpu"
+        } else if choice == "auto" {
+            ""
+        } else {
+            &choice
+        };
+        let wanted = cstring(effective);
         unsafe { recall_backend_init(folder.as_ptr(), wanted.as_ptr()) };
     });
 }
@@ -458,5 +544,48 @@ mod tests {
             137];
         assert_eq!(resize(7, 2), pil);
         assert_eq!(resize(7, 5), SOURCE);
+    }
+
+    #[test]
+    fn local_ai_vram_tight_detects_active_gpu_models_below_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("status.json");
+        // Missing file -> false.
+        assert!(!local_ai_vram_tight_at(&status));
+        // Active GPU model with < 1.5 GiB free VRAM -> true.
+        std::fs::write(
+            &status,
+            r#"{"vram_free_gib": 1.2, "models": {"qwen": {"unit": "active", "memory_kind": "vram"}}}"#,
+        )
+        .unwrap();
+        assert!(local_ai_vram_tight_at(&status));
+        // Active GPU model with >= 1.5 GiB free VRAM -> false.
+        std::fs::write(
+            &status,
+            r#"{"vram_free_gib": 2.4, "models": {"qwen": {"unit": "active", "memory_kind": "vram"}}}"#,
+        )
+        .unwrap();
+        assert!(!local_ai_vram_tight_at(&status));
+        // Inactive model even with low VRAM -> false.
+        std::fs::write(
+            &status,
+            r#"{"vram_free_gib": 0.8, "models": {"qwen": {"unit": "inactive", "memory_kind": "vram"}}}"#,
+        )
+        .unwrap();
+        assert!(!local_ai_vram_tight_at(&status));
+        // CPU-only RAM model active with low VRAM -> false.
+        std::fs::write(
+            &status,
+            r#"{"vram_free_gib": 0.8, "models": {"voice": {"unit": "active", "memory_kind": "ram"}}}"#,
+        )
+        .unwrap();
+        assert!(!local_ai_vram_tight_at(&status));
+        // Activating GPU model whose observed GPU usage would leave < 1.5 GiB -> true.
+        std::fs::write(
+            &status,
+            r#"{"vram_free_gib": 22.0, "models": {"big": {"unit": "activating", "memory_kind": "vram", "observed": {"gpu_used_gib": 21.0}}}}"#,
+        )
+        .unwrap();
+        assert!(local_ai_vram_tight_at(&status));
     }
 }

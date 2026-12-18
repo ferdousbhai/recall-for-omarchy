@@ -9,12 +9,14 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::SystemTime;
 
 const TEXT_CACHE_CAP: usize = 256;
 
 enum Message {
     Request(Value, Arc<Value>, mpsc::Sender<Result<Value>>),
     Prewarm(Arc<Value>),
+    Release(mpsc::Sender<()>),
 }
 pub struct Service {
     tx: mpsc::SyncSender<Message>,
@@ -31,6 +33,8 @@ impl Service {
                 worker_source: String::new(),
                 models: String::new(),
                 media: false,
+                cpu_fallback: false,
+                local_ai_status: None,
                 cache: None,
                 text_source: String::new(),
                 text_cache: HashMap::new(),
@@ -62,7 +66,17 @@ impl Service {
                             }
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => owner.worker = None,
+                    Ok(Message::Release(reply)) => {
+                        owner.worker = None;
+                        owner.media = false;
+                        owner.cpu_fallback = false;
+                        let _ = reply.send(());
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        owner.worker = None;
+                        owner.media = false;
+                        owner.cpu_fallback = false;
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -86,6 +100,19 @@ impl Service {
             self.prewarm_queued.store(false, Ordering::Release);
         }
     }
+    /// Drop any resident embedding worker so its GPU VRAM and RAM allocation are returned immediately.
+    pub fn release(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.try_send(Message::Release(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+struct LocalAiStatusCache {
+    path: PathBuf,
+    stat: Option<(SystemTime, u64)>,
+    tight: bool,
 }
 
 struct Owner {
@@ -93,6 +120,8 @@ struct Owner {
     worker_source: String,
     models: String,
     media: bool,
+    cpu_fallback: bool,
+    local_ai_status: Option<LocalAiStatusCache>,
     cache: Option<(PathBuf, Connection)>,
     text_source: String,
     text_cache: HashMap<String, Vec<f32>>,
@@ -121,6 +150,28 @@ impl Owner {
         self.text_order.push_back(text.clone());
         self.text_cache.insert(text, vector);
     }
+    /// Cached `(mtime, len)` check against `omarchy-local-ai`'s `status.json`: returns true when an
+    /// active/activating GPU model leaves `<1.5 GiB` free VRAM and the user hasn't pinned `RECALL_DEVICE`.
+    fn want_cpu_fallback(&mut self) -> bool {
+        let explicit = std::env::var("RECALL_DEVICE").unwrap_or_default();
+        if !explicit.is_empty() && !explicit.eq_ignore_ascii_case("auto") {
+            return false;
+        }
+        let Some(path) = recall::llama::local_ai_status_path() else {
+            return false;
+        };
+        let stat = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+        if let Some(cached) = &self.local_ai_status {
+            if cached.path == path && cached.stat == stat {
+                return cached.tight;
+            }
+        }
+        let tight = stat.is_some() && recall::llama::local_ai_vram_tight_at(&path);
+        self.local_ai_status = Some(LocalAiStatusCache { path, stat, tight });
+        tight
+    }
     fn worker(&mut self, config: &Value, media: bool) -> Result<&mut EmbeddingWorker> {
         let models = config["models_directory"]
             .as_str()
@@ -130,6 +181,7 @@ impl Owner {
         {
             bail!("Recall models are not ready; keyword search remains available");
         }
+        let want_cpu = self.want_cpu_fallback();
         if self.models != models {
             self.text_cache.clear();
             self.text_order.clear();
@@ -137,6 +189,7 @@ impl Owner {
         }
         if self.models != models
             || (media && !self.media)
+            || (self.worker.is_some() && self.cpu_fallback != want_cpu)
             || self.worker.as_mut().is_some_and(|w| !w.is_alive())
         {
             self.worker = None;
@@ -147,6 +200,9 @@ impl Owner {
                 ("RECALL_MODELS".into(), models.into()),
                 ("RECALL_SHARED_INFERENCE".into(), "1".into()),
             ];
+            if want_cpu {
+                worker.environment.push(("RECALL_DEVICE".into(), "cpu".into()));
+            }
             worker.log = Some(
                 Path::new(config["index_directory"].as_str().unwrap()).join("shared-inference.log"),
             );
@@ -155,6 +211,7 @@ impl Owner {
             self.worker = Some(started);
             self.models = models.into();
             self.media = media;
+            self.cpu_fallback = want_cpu;
         }
         Ok(self.worker.as_mut().unwrap())
     }
@@ -233,7 +290,7 @@ impl Owner {
                             error: None,
                         })
                         .collect();
-                    return Ok(json!({"api":1,"source":source,"embeddings":embeddings}));
+                    return Ok(format_embed_reply(request, &source, embeddings));
                 }
                 let worker = self.worker(config, true)?;
                 let embeddings = match kind {
@@ -243,7 +300,7 @@ impl Owner {
                     )?,
                     _ => worker.embed_audio(&inputs)?,
                 };
-                Ok(json!({"api":1,"source":self.worker_source,"embeddings":embeddings}))
+                Ok(format_embed_reply(request, &self.worker_source, embeddings))
             }
             Some("records.search") => self.rank(request, config),
             Some("records.forget") => {
@@ -484,6 +541,25 @@ impl Owner {
         });
         hits.truncate(limit);
         Ok(json!({"api":1,"meaning":true,"source":source,"hits":hits}))
+    }
+}
+fn format_embed_reply(
+    request: &Value,
+    source: &str,
+    embeddings: Vec<recall::embed::Embedding>,
+) -> Value {
+    if request["format"].as_str() == Some(recall::shared::COMPACT_VECTOR_FORMAT) {
+        let (dim, vectors_b64, errors) = recall::shared::encode_f32_vectors_b64(&embeddings);
+        json!({
+            "api": recall::shared::API_VERSION,
+            "source": source,
+            "format": recall::shared::COMPACT_VECTOR_FORMAT,
+            "dim": dim,
+            "vectors_b64": vectors_b64,
+            "errors": errors,
+        })
+    } else {
+        json!({"api": recall::shared::API_VERSION, "source": source, "embeddings": embeddings})
     }
 }
 fn transact(db: &Connection, body: impl FnOnce() -> Result<()>) -> Result<()> {

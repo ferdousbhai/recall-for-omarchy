@@ -469,9 +469,30 @@ impl Service {
                     .into_owned()
             })
             .collect();
-        let types = self.types.clone();
+        let mut sql_roots: Vec<String> = Vec::with_capacity(folders.len() + canon_folders.len());
+        for root in folders.iter().chain(canon_folders.iter()) {
+            if !sql_roots.contains(root) {
+                sql_roots.push(root.clone());
+            }
+        }
+        let mut sql_skips: Vec<String> = Vec::with_capacity(skips.len() + canon_skips.len());
+        for skip in skips.iter().chain(canon_skips.iter()) {
+            if !sql_skips.contains(skip) {
+                sql_skips.push(skip.clone());
+            }
+        }
+        let types_set = self.types.clone();
+        let mut types: Vec<String> = if code { Vec::new() } else { types_set.iter().cloned().collect() };
+        types.sort();
+        let scope = searcher::FileScope {
+            roots: &sql_roots,
+            skipped: &sql_skips,
+            excluded_types: &types,
+        };
+        let mut dir_cache: std::collections::HashMap<PathBuf, Option<PathBuf>> = std::collections::HashMap::new();
         let searcher = self.searcher_for(code);
-        let (total, files) = searcher.list_files(
+        let (total, files) = searcher.list_files_scoped(
+            &scope,
             folder,
             if code { None } else { kinds.as_ref() },
             after,
@@ -480,18 +501,41 @@ impl Service {
             limit,
             offset,
             |path| {
-                let Ok(canonical) = std::fs::canonicalize(path) else {
+                let p = Path::new(path);
+                let Ok(meta) = std::fs::symlink_metadata(p) else {
                     return false;
                 };
-                if !canonical.is_file() {
-                    return false;
-                }
-                if !code && !types.is_empty() {
+                let canonical = if meta.file_type().is_file() {
+                    // Regular non-symlink file: resolve its parent directory once via cache instead of calling
+                    // canonicalize() per file.
+                    let Some(parent) = p.parent() else {
+                        return false;
+                    };
+                    let Some(name) = p.file_name() else {
+                        return false;
+                    };
+                    let parent_canon = dir_cache
+                        .entry(parent.to_path_buf())
+                        .or_insert_with(|| std::fs::canonicalize(parent).ok());
+                    let Some(dir) = parent_canon.as_ref() else {
+                        return false;
+                    };
+                    dir.join(name)
+                } else {
+                    let Ok(real) = std::fs::canonicalize(p) else {
+                        return false;
+                    };
+                    if !real.is_file() {
+                        return false;
+                    }
+                    real
+                };
+                if !code && !types_set.is_empty() {
                     let extension = canonical
                         .extension()
                         .map(|ext| ext.to_string_lossy().to_lowercase())
                         .unwrap_or_default();
-                    if types.contains(&extension) {
+                    if types_set.contains(&extension) {
                         return false;
                     }
                 }

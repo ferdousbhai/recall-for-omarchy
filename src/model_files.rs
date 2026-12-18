@@ -353,18 +353,59 @@ fn lock(path: &Path) -> io::Result<FsFile> {
 }
 
 fn curl(file: &ModelFile, partial: &Path) -> io::Result<()> {
-    let status = Command::new("curl")
-        .args(["-fL", "--retry", "3", "--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "60", "-C", "-", "-o"])
-        .arg(partial)
-        .arg(file.url())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("Command failed: {status}")))
+    curl_program("curl", file, partial)
+}
+
+fn curl_program(program: &str, file: &ModelFile, partial: &Path) -> io::Result<()> {
+    // An oversized partial can never resume cleanly (always triggers HTTP 416); drop it up front.
+    if partial.metadata().is_ok_and(|meta| meta.len() > file.bytes) {
+        let _ = fs::remove_file(partial);
     }
+    for attempt in 0..2 {
+        let output = Command::new(program)
+            .args([
+                "-fsSL",
+                "--retry",
+                "3",
+                "--connect-timeout",
+                "15",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "60",
+                "-C",
+                "-",
+                "-o",
+            ])
+            .arg(partial)
+            .arg(file.url())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        // curl exit 33 = CURLE_RANGE_ERROR (HTTP 416 Range Not Satisfiable): discard the poisoned partial and retry once from byte 0.
+        if output.status.code() == Some(33) && attempt == 0 {
+            let _ = fs::remove_file(partial);
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let trimmed: String = detail.chars().take(240).collect();
+        let message = if trimmed.is_empty() {
+            format!("Command failed: {}", output.status)
+        } else {
+            format!("Command failed ({}): {trimmed}", output.status)
+        };
+        return Err(io::Error::other(message));
+    }
+    unreachable!()
 }
 
 /// The SHA-256 of a file as lowercase hex, read in 8 MB pieces.
@@ -662,5 +703,45 @@ mod tests {
         let flat = tempfile::tempdir().unwrap();
         fs::write(flat.path().join(format!("{}.part", TEXT.name)), b"123").unwrap();
         assert_eq!(received(flat.path(), &TEXT), 3);
+    }
+
+    #[test]
+    fn curl_clears_poisoned_partial_on_exit_33_and_captures_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("blob.incomplete");
+        let file = spec("text.gguf", b"valid-payload");
+        // Seed a stale partial that triggers HTTP 416 (curl exit 33) on the first call.
+        fs::write(&partial, b"stale").unwrap();
+        let stub = dir.path().join("fake-curl");
+        fs::write(
+            &stub,
+            "#!/usr/bin/env bash\n\
+             out=\"\"\n\
+             while (( $# )); do\n\
+               if [[ $1 == -o ]]; then out=$2; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             if [[ -f \"$out\" ]]; then\n\
+               echo 'curl: (33) HTTP server doesnt seem to support byte ranges (416)' >&2\n\
+               exit 33\n\
+             fi\n\
+             printf 'valid-payload' > \"$out\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        curl_program(stub.to_str().unwrap(), &file, &partial).unwrap();
+        assert_eq!(fs::read(&partial).unwrap(), b"valid-payload");
+
+        // On non-33 failure, stderr diagnostic is captured into the returned error.
+        let fail_stub = dir.path().join("fail-curl");
+        fs::write(
+            &fail_stub,
+            "#!/usr/bin/env bash\necho 'curl: (6) Could not resolve host: huggingface.co' >&2\nexit 6\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fail_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = curl_program(fail_stub.to_str().unwrap(), &file, &partial).unwrap_err();
+        assert!(err.to_string().contains("Could not resolve host"), "{err}");
     }
 }

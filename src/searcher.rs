@@ -44,6 +44,17 @@ pub enum FileSort {
     Size,
 }
 
+/// SQL-pushed scope filters for `Searcher::list_files_scoped`.
+#[derive(Clone, Debug, Default)]
+pub struct FileScope<'a> {
+    /// Allowed root folders (raw and/or canonical); empty means unrestricted.
+    pub roots: &'a [String],
+    /// Excluded folders (applied inside any root that contains them, matching `folders::is_searched`).
+    pub skipped: &'a [String],
+    /// Lowercase file extensions (without leading dot) to exclude.
+    pub excluded_types: &'a [String],
+}
+
 impl FileSort {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
@@ -1605,88 +1616,325 @@ impl Searcher {
         sort: FileSort,
         limit: usize,
         offset: usize,
-        is_allowed_path: impl Fn(&str) -> bool,
+        mut is_allowed_path: impl FnMut(&str) -> bool,
     ) -> Result<(usize, Vec<IndexedFile>)> {
-        let folder = folder.map(|f| f.trim_end_matches('/')).filter(|f| !f.is_empty());
-        let mut rows_out: Vec<(f64, IndexedFile)> = Vec::new();
-        let mut collect_row = |row: &rusqlite::Row| -> rusqlite::Result<()> {
-            let path: String = row.get(0)?;
-            let kind_str: String = row.get(1)?;
-            let Some(kind) = FileKind::parse(&kind_str) else {
-                return Ok(());
+        self.list_files_scoped(
+            &FileScope::default(),
+            folder,
+            kinds,
+            after,
+            before,
+            sort,
+            limit,
+            offset,
+            &mut is_allowed_path,
+        )
+    }
+
+    /// Lists indexed files with root/skip/extension scope, sort, and `LIMIT`/`OFFSET` pushed into SQL.
+    /// Segment counts are fetched only for the returned page, and `is_allowed_path` runs only on output
+    /// rows on large indexes (or all rows when `<= 256` rows match SQL filters for exact symlink accounting).
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_files_scoped(
+        &self,
+        scope: &FileScope<'_>,
+        folder: Option<&str>,
+        kinds: Option<&HashSet<FileKind>>,
+        after: Option<f64>,
+        before: Option<f64>,
+        sort: FileSort,
+        limit: usize,
+        offset: usize,
+        mut is_allowed_path: impl FnMut(&str) -> bool,
+    ) -> Result<(usize, Vec<IndexedFile>)> {
+        const SMALL_EXACT_LIMIT: usize = 256;
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+
+        let push_dir_match = |dir: &str, out: &mut String, params: &mut Vec<rusqlite::types::Value>| {
+            let trimmed = dir.trim_end_matches('/');
+            if trimmed.is_empty() {
+                out.push_str("(f.path = '/' OR f.path >= '/')");
+            } else {
+                let prefix = format!("{trimmed}/");
+                let end = format!("{prefix}\u{10FFFF}");
+                out.push_str("(f.path = ? OR (f.path >= ? AND f.path < ?))");
+                params.push(rusqlite::types::Value::Text(trimmed.to_string()));
+                params.push(rusqlite::types::Value::Text(prefix));
+                params.push(rusqlite::types::Value::Text(end));
+            }
+        };
+
+        if let Some(dir) = folder.map(|f| f.trim_end_matches('/')).filter(|f| !f.is_empty()) {
+            let mut clause = String::new();
+            push_dir_match(dir, &mut clause, &mut bind);
+            clauses.push(clause);
+        }
+
+        if let Some(allowed) = kinds {
+            if allowed.is_empty() {
+                return Ok((0, Vec::new()));
+            }
+            let mut sorted: Vec<&str> = allowed.iter().map(|k| k.as_str()).collect();
+            sorted.sort_unstable();
+            let placeholders = vec!["?"; sorted.len()].join(",");
+            clauses.push(format!("f.kind IN ({placeholders})"));
+            for kind in sorted {
+                bind.push(rusqlite::types::Value::Text(kind.to_string()));
+            }
+        }
+
+        if !scope.roots.is_empty() {
+            let mut root_branches = Vec::with_capacity(scope.roots.len());
+            for root in scope.roots {
+                let mut branch = String::from("(");
+                push_dir_match(root, &mut branch, &mut bind);
+                for skip in scope.skipped {
+                    if folders::is_inside(skip, root) {
+                        branch.push_str(" AND NOT ");
+                        push_dir_match(skip, &mut branch, &mut bind);
+                    }
+                }
+                branch.push(')');
+                root_branches.push(branch);
+            }
+            clauses.push(format!("({})", root_branches.join(" OR ")));
+        }
+
+        for ext in scope.excluded_types {
+            if ext.is_empty() {
+                continue;
+            }
+            let escaped = escape_like(&ext.to_lowercase());
+            clauses.push("NOT (LOWER(f.path) LIKE ? ESCAPE '\\' AND LOWER(f.path) NOT LIKE ? ESCAPE '\\')".into());
+            bind.push(rusqlite::types::Value::Text(format!("%.{escaped}")));
+            bind.push(rusqlite::types::Value::Text(format!("%/.{escaped}")));
+        }
+
+        let base_where = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+
+        let needs_ts = matches!(sort, FileSort::Recent | FileSort::Oldest) || after.is_some() || before.is_some();
+        let has_taken = if needs_ts {
+            let sql = if clauses.is_empty() {
+                "SELECT EXISTS(SELECT 1 FROM files f WHERE f.info LIKE '%\"taken\"%')".to_string()
+            } else {
+                format!("SELECT EXISTS(SELECT 1 FROM files f{base_where} AND f.info LIKE '%\"taken\"%')")
             };
-            if let Some(allowed) = kinds {
-                if !allowed.contains(&kind) {
-                    return Ok(());
-                }
-            }
-            if let Some(dir) = folder {
-                if path != dir && !folders::is_inside(&path, dir) {
-                    return Ok(());
-                }
-            }
-            let size: i64 = row.get(2)?;
-            let modified: f64 = row.get(3)?;
-            let state: String = row.get(4)?;
-            let info_str: Option<String> = row.get(5)?;
-            let segments = row.get::<_, i64>(6)?.max(0) as usize;
+            self.store.db.query_row(&sql, rusqlite::params_from_iter(bind.iter()), |r| r.get::<_, i64>(0))? != 0
+        } else {
+            false
+        };
+
+        let parse_row = |row: &rusqlite::Row| -> rusqlite::Result<Option<(i64, f64, IndexedFile)>> {
+            let id: i64 = row.get(0)?;
+            let path: String = row.get(1)?;
+            let kind_str: String = row.get(2)?;
+            let Some(kind) = FileKind::parse(&kind_str) else {
+                return Ok(None);
+            };
+            let size: i64 = row.get(3)?;
+            let modified: f64 = row.get(4)?;
+            let state: String = row.get(5)?;
+            let info_str: Option<String> = row.get(6)?;
             let info = info_str.as_deref().and_then(store::parse_info).unwrap_or_default();
             let taken = info.get("taken").cloned();
             let ts = effective_timestamp(modified, taken.as_deref());
-            if let Some(min_ts) = after {
-                if ts < min_ts {
-                    return Ok(());
-                }
-            }
-            if let Some(max_ts) = before {
-                if ts > max_ts {
-                    return Ok(());
-                }
-            }
-            if !is_allowed_path(&path) {
-                return Ok(());
-            }
-            rows_out.push((
+            Ok(Some((
+                id,
                 ts,
-                IndexedFile { path, kind, size, modified, taken, state, info, segments },
-            ));
-            Ok(())
+                IndexedFile { path, kind, size, modified, taken, state, info, segments: 0 },
+            )))
         };
 
-        if let Some(dir) = folder {
-            let prefix = format!("{dir}/");
-            let end = format!("{prefix}\u{10FFFF}");
-            let mut stmt = self.store.db.prepare_cached(
-                "SELECT f.path, f.kind, f.size, f.mtime, f.state, f.info, \
-                 (SELECT COUNT(*) FROM segments s WHERE s.file = f.id AND s.kind != 'name') \
-                 FROM files f WHERE f.path = ? OR (f.path >= ? AND f.path < ?)",
-            )?;
-            let mut cursor = stmt.query(params![dir, prefix, end])?;
-            while let Some(row) = cursor.next()? {
-                collect_row(row)?;
+        let (total, mut page): (usize, Vec<(i64, IndexedFile)>) = if !has_taken {
+            // Pure SQL fast path: date bounds, ORDER BY, and LIMIT/OFFSET execute directly in SQLite.
+            if let Some(min_ts) = after {
+                clauses.push("f.mtime >= ?".into());
+                bind.push(rusqlite::types::Value::Real(min_ts));
+            }
+            if let Some(max_ts) = before {
+                clauses.push("f.mtime <= ?".into());
+                bind.push(rusqlite::types::Value::Real(max_ts));
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let count_sql = format!("SELECT COUNT(*) FROM files f{where_sql}");
+            let sql_total = self
+                .store
+                .db
+                .query_row(&count_sql, rusqlite::params_from_iter(bind.iter()), |r| r.get::<_, i64>(0))?
+                .max(0) as usize;
+            if sql_total == 0 {
+                return Ok((0, Vec::new()));
+            }
+            let order_sql = match sort {
+                FileSort::Recent => "ORDER BY f.mtime DESC, f.path ASC",
+                FileSort::Oldest => "ORDER BY f.mtime ASC, f.path ASC",
+                FileSort::Path => "ORDER BY f.path ASC",
+                FileSort::Size => "ORDER BY f.size DESC, f.path ASC",
+            };
+            if sql_total <= SMALL_EXACT_LIMIT {
+                let select_sql = format!(
+                    "SELECT f.id, f.path, f.kind, f.size, f.mtime, f.state, f.info FROM files f{where_sql} {order_sql}"
+                );
+                let mut stmt = self.store.db.prepare(&select_sql)?;
+                let mut cursor = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
+                let mut valid_seen = 0usize;
+                let mut page = Vec::with_capacity(limit.min(sql_total));
+                while let Some(row) = cursor.next()? {
+                    let Some((id, _ts, file)) = parse_row(row)? else {
+                        continue;
+                    };
+                    if !is_allowed_path(&file.path) {
+                        continue;
+                    }
+                    if valid_seen >= offset && page.len() < limit {
+                        page.push((id, file));
+                    }
+                    valid_seen += 1;
+                }
+                (valid_seen, page)
+            } else {
+                let select_sql = format!(
+                    "SELECT f.id, f.path, f.kind, f.size, f.mtime, f.state, f.info FROM files f{where_sql} {order_sql} LIMIT ? OFFSET ?"
+                );
+                let mut stmt = self.store.db.prepare(&select_sql)?;
+                let mut sql_offset = offset;
+                let mut rejected = 0usize;
+                let mut page = Vec::with_capacity(limit);
+                while page.len() < limit {
+                    let remaining = limit - page.len();
+                    let batch_limit = if rejected == 0 { remaining } else { remaining.max(16) };
+                    let mut batch_params = bind.clone();
+                    batch_params.push(rusqlite::types::Value::Integer(batch_limit as i64));
+                    batch_params.push(rusqlite::types::Value::Integer(sql_offset as i64));
+                    let mut cursor = stmt.query(rusqlite::params_from_iter(batch_params.iter()))?;
+                    let mut fetched = 0usize;
+                    while let Some(row) = cursor.next()? {
+                        fetched += 1;
+                        let Some((id, _ts, file)) = parse_row(row)? else {
+                            rejected += 1;
+                            continue;
+                        };
+                        if !is_allowed_path(&file.path) {
+                            rejected += 1;
+                            continue;
+                        }
+                        if page.len() < limit {
+                            page.push((id, file));
+                        }
+                    }
+                    sql_offset += fetched;
+                    if fetched < batch_limit {
+                        break;
+                    }
+                }
+                (sql_total.saturating_sub(rejected), page)
             }
         } else {
-            let mut stmt = self.store.db.prepare_cached(
-                "SELECT f.path, f.kind, f.size, f.mtime, f.state, f.info, \
-                 (SELECT COUNT(*) FROM segments s WHERE s.file = f.id AND s.kind != 'name') \
-                 FROM files f",
-            )?;
+            // Rows with EXIF `taken` timestamps require Rust-side effective_timestamp evaluation,
+            // while still applying all SQL scope/folder/kind/extension filters and skipping segment subqueries.
+            let select_sql = format!(
+                "SELECT f.id, f.path, f.kind, f.size, f.mtime, f.state, f.info FROM files f{base_where}"
+            );
+            let mut stmt = self.store.db.prepare(&select_sql)?;
+            let mut cursor = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
+            let mut rows_out: Vec<(i64, f64, IndexedFile)> = Vec::new();
+            while let Some(row) = cursor.next()? {
+                let Some((id, ts, file)) = parse_row(row)? else {
+                    continue;
+                };
+                if let Some(min_ts) = after {
+                    if ts < min_ts {
+                        continue;
+                    }
+                }
+                if let Some(max_ts) = before {
+                    if ts > max_ts {
+                        continue;
+                    }
+                }
+                rows_out.push((id, ts, file));
+            }
+            match sort {
+                FileSort::Recent => rows_out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.path.cmp(&b.2.path))),
+                FileSort::Oldest => rows_out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.path.cmp(&b.2.path))),
+                FileSort::Path => rows_out.sort_by(|a, b| a.2.path.cmp(&b.2.path)),
+                FileSort::Size => rows_out.sort_by(|a, b| b.2.size.cmp(&a.2.size).then(a.2.path.cmp(&b.2.path))),
+            }
+            if rows_out.len() <= SMALL_EXACT_LIMIT {
+                let mut valid_seen = 0usize;
+                let mut page = Vec::with_capacity(limit.min(rows_out.len()));
+                for (id, _ts, file) in rows_out {
+                    if !is_allowed_path(&file.path) {
+                        continue;
+                    }
+                    if valid_seen >= offset && page.len() < limit {
+                        page.push((id, file));
+                    }
+                    valid_seen += 1;
+                }
+                (valid_seen, page)
+            } else {
+                let total_candidates = rows_out.len();
+                let mut rejected = 0usize;
+                let mut page = Vec::with_capacity(limit);
+                for (id, _ts, file) in rows_out.into_iter().skip(offset) {
+                    if !is_allowed_path(&file.path) {
+                        rejected += 1;
+                        continue;
+                    }
+                    page.push((id, file));
+                    if page.len() >= limit {
+                        break;
+                    }
+                }
+                (total_candidates.saturating_sub(rejected), page)
+            }
+        };
+
+        // Fetch segment counts in one batched query for only the returned page rows.
+        if !page.is_empty() {
+            let ids: Vec<i64> = page.iter().map(|(id, _)| *id).collect();
+            let count_sql = format!(
+                "{} AND kind != 'name' GROUP BY file",
+                sql_in_list("SELECT file, COUNT(*) FROM segments WHERE file IN (", &ids)
+            );
+            let mut counts: HashMap<i64, usize> = HashMap::with_capacity(ids.len());
+            let mut stmt = self.store.db.prepare(&count_sql)?;
             let mut cursor = stmt.query([])?;
             while let Some(row) = cursor.next()? {
-                collect_row(row)?;
+                let file_id: i64 = row.get(0)?;
+                let count = row.get::<_, i64>(1)?.max(0) as usize;
+                counts.insert(file_id, count);
+            }
+            for (id, file) in &mut page {
+                file.segments = counts.get(id).copied().unwrap_or(0);
             }
         }
 
-        match sort {
-            FileSort::Recent => rows_out.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.path.cmp(&b.1.path))),
-            FileSort::Oldest => rows_out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.path.cmp(&b.1.path))),
-            FileSort::Path => rows_out.sort_by(|a, b| a.1.path.cmp(&b.1.path)),
-            FileSort::Size => rows_out.sort_by(|a, b| b.1.size.cmp(&a.1.size).then(a.1.path.cmp(&b.1.path))),
-        }
-        let total = rows_out.len();
-        let files = rows_out.into_iter().skip(offset).take(limit).map(|(_, f)| f).collect();
+        let files = page.into_iter().map(|(_, f)| f).collect();
         Ok((total, files))
     }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn sql_in_list(prefix: &str, ids: &[i64]) -> String {
@@ -2802,5 +3050,76 @@ mod tests {
         let ctx_all = searcher.text_with_context(mid, usize::MAX).unwrap().unwrap();
         assert_eq!(ctx_all.before.len(), 14);
         assert_eq!(ctx_all.after.len(), 15);
+    }
+
+    #[test]
+    fn list_files_scoped_pushes_scope_sort_limit_into_sql_and_validates_only_output_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "index.sqlite").unwrap();
+        store
+            .transaction(|| {
+                // Insert 300 in-scope docs (> 256 threshold), plus excluded-folder, nested-root, excluded-ext, and dotfile rows.
+                for i in 0..300i64 {
+                    let id = store.insert(&crate::crawler::Candidate {
+                        path: format!("/root/doc_{i:03}.txt"),
+                        kind: FileKind::Doc,
+                        size: (i + 1) * 10,
+                        mtime: (i + 1) as f64,
+                        inode: (i + 1) as u64,
+                        device: 1,
+                    })?;
+                    if i == 299 {
+                        store.add_segment(id, SegmentKind::Chunk, Modality::Text, Some(0.0), None, None, Some("hi"), None)?;
+                        store.add_segment(id, SegmentKind::Chunk, Modality::Text, Some(1.0), None, None, Some("there"), None)?;
+                    }
+                    store.finish(id, "done", None, &Info::new())?;
+                }
+                for (offset, path) in [
+                    (1000, "/root/skip/hidden_inside_skip.txt"),
+                    (1001, "/root/skip/keep/re_included.txt"),
+                    (1002, "/root/noise.log"),
+                    (1003, "/root/.log"),
+                    (1004, "/other/outside.txt"),
+                ] {
+                    let id = store.insert(&crate::crawler::Candidate {
+                        path: path.into(),
+                        kind: FileKind::Doc,
+                        size: 50,
+                        mtime: 500.0 + offset as f64,
+                        inode: offset as u64,
+                        device: 1,
+                    })?;
+                    store.finish(id, "done", None, &Info::new())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let searcher = Searcher::new(store, false).unwrap();
+        let roots = vec!["/root".to_string(), "/root/skip/keep".to_string()];
+        let skipped = vec!["/root/skip".to_string()];
+        let excluded_types = vec!["log".to_string()];
+        let scope = FileScope {
+            roots: &roots,
+            skipped: &skipped,
+            excluded_types: &excluded_types,
+        };
+        let mut checked = 0usize;
+        let (total, page) = searcher
+            .list_files_scoped(&scope, None, None, None, None, FileSort::Recent, 10, 0, |_| {
+                checked += 1;
+                true
+            })
+            .unwrap();
+        // 300 regular docs + 1 re_included inside nested root + 1 dotfile `/root/.log` (no extension) = 302.
+        // `/root/skip/hidden_inside_skip.txt`, `/root/noise.log`, `/other/outside.txt` were all excluded in SQL.
+        assert_eq!(total, 302);
+        assert_eq!(page.len(), 10);
+        // Only the 10 output rows were passed to the filesystem validator (not all 305 indexed rows!).
+        assert_eq!(checked, 10);
+        assert_eq!(page[0].path, "/root/.log");
+        assert_eq!(page[1].path, "/root/skip/keep/re_included.txt");
+        assert_eq!(page[2].path, "/root/doc_299.txt");
+        assert_eq!(page[2].segments, 2);
     }
 }

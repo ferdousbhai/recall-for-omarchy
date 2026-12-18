@@ -1225,6 +1225,138 @@ for line in sys.stdin:
     let embed3 = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["still full"]}));
     assert!(embed3.get("error").is_none(), "{embed3}");
     assert_eq!(launches(), vec!["worker --text-only", "worker"]);
+
+    // Compact base64-f32 wire format avoids JSON decimal-float arrays over RECALL_SHARED_SOCKET.
+    let compact = f.rpc(json!({
+        "api": 1,
+        "op": "embed",
+        "kind": "text",
+        "inputs": ["hello", "compact"],
+        "format": recall::shared::COMPACT_VECTOR_FORMAT,
+    }));
+    assert!(compact.get("error").is_none(), "{compact}");
+    assert!(compact.get("embeddings").is_none(), "compact reply must not serialize JSON float arrays: {compact}");
+    let decoded = recall::shared::decode_f32_vectors_b64(
+        compact["dim"].as_u64().unwrap() as usize,
+        2,
+        compact["vectors_b64"].as_str().unwrap(),
+        serde_json::from_value(compact["errors"].clone()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decoded[0].vector.as_ref().unwrap()[0], 6.0);
+    assert_eq!(decoded[1].vector.as_ref().unwrap()[0], 8.0);
+
+    // `release` drops the resident shared worker immediately (freeing GPU VRAM), so the next embed launches a fresh worker.
+    assert_eq!(f.rpc(json!({"op":"release"}))["ok"], true);
+    let after_release = f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["fresh"]}));
+    assert!(after_release.get("error").is_none(), "{after_release}");
+    assert_eq!(launches(), vec!["worker --text-only", "worker", "worker --text-only"]);
+}
+
+#[test]
+fn local_ai_tight_vram_switches_shared_worker_to_cpu_and_back() {
+    let mut f = Fixture::new();
+    let folder = f.dir.path().join("files");
+    fs::create_dir(&folder).unwrap();
+    let models = f.dir.path().join("models");
+    fs::create_dir(&models).unwrap();
+    for model in recall::model_files::ALL {
+        fs::write(models.join(model.name), b"stub").unwrap();
+    }
+
+    let bundle = f.dir.path().join("bundle");
+    fs::create_dir(&bundle).unwrap();
+    let binary = bundle.join("recall");
+    fs::copy(CLI, &binary).unwrap();
+    let device_log = f.dir.path().join("device.log");
+    let shim = bundle.join("recall-engine");
+    let real_engine = env!("CARGO_BIN_EXE_recall-engine");
+    let info_json = serde_json::to_string(&recall::llama::model_info()).unwrap();
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import base64, json, os, struct, sys
+
+if len(sys.argv) < 2 or sys.argv[1] != "worker":
+    os.execv({real_engine:?}, [{real_engine:?}] + sys.argv[1:])
+
+with open(os.environ["RECALL_TEST_DEVICE_LOG"], "a") as log:
+    log.write(os.environ.get("RECALL_DEVICE", "<unset>") + "\n")
+
+info = json.loads({info_json:?})
+info["text_only"] = "--text-only" in sys.argv[2:]
+print(json.dumps({{"ready": True, "info": info}}), flush=True)
+
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("op") == "quit":
+        print(json.dumps({{"id": req.get("id"), "ok": True}}), flush=True)
+        break
+    inputs = req.get("inputs", [])
+    vec = b"".join(struct.pack("<768f", 1.0, *([0.0] * 767)) for _ in inputs)
+    print(json.dumps({{
+        "id": req.get("id"),
+        "ok": True,
+        "dim": 768,
+        "count": len(inputs),
+        "vectors": base64.b64encode(vec).decode("ascii"),
+        "errors": [None] * len(inputs),
+    }}), flush=True)
+"#
+    );
+    fs::write(&shim, script).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let environment = f.command();
+    let mut daemon = Command::new(&binary);
+    daemon
+        .envs(environment.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .env_remove("RECALL_DEVICE")
+        .env("RECALL_TEST_DEVICE_LOG", &device_log)
+        .arg("daemon")
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(f.dir.path().join("daemon.log")).unwrap());
+    f.daemon = Some(spawn_copied(&mut daemon));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f.dir.path().join("recall-for-omarchy.sock").exists() {
+        assert!(Instant::now() < deadline, "{}", f.daemon_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    while f.rpc(json!({"op":"status"}))["download"] == "needed" {
+        assert!(Instant::now() < deadline, "{}", f.daemon_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let devices = || -> Vec<String> {
+        fs::read_to_string(&device_log)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    };
+
+    // Without omarchy-local-ai status.json, worker spawns without forced CPU fallback.
+    assert!(f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["a"]})).get("error").is_none());
+    assert_eq!(devices(), vec!["<unset>"]);
+
+    // When omarchy-local-ai leaves <1.5 GiB free VRAM on an active GPU model, worker recycles to RECALL_DEVICE=cpu.
+    let status_path = f.dir.path().join(".local/state/omarchy/agent-local/status.json");
+    fs::create_dir_all(status_path.parent().unwrap()).unwrap();
+    fs::write(
+        &status_path,
+        r#"{"vram_free_gib": 0.9, "models": {"qwen": {"unit": "active", "memory_kind": "vram"}}}"#,
+    )
+    .unwrap();
+    assert!(f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["b"]})).get("error").is_none());
+    assert_eq!(devices(), vec!["<unset>", "cpu"]);
+
+    // Once omarchy-local-ai stops its GPU model (or leaves >=1.5 GiB free), worker upgrades back to auto/GPU.
+    fs::write(
+        &status_path,
+        r#"{"vram_free_gib": 16.0, "models": {"qwen": {"unit": "inactive", "memory_kind": "vram"}}}"#,
+    )
+    .unwrap();
+    assert!(f.rpc(json!({"api":1,"op":"embed","kind":"text","inputs":["c"]})).get("error").is_none());
+    assert_eq!(devices(), vec!["<unset>", "cpu", "<unset>"]);
 }
 
 #[test]

@@ -5,11 +5,12 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::embed::{Embedder, Embedding, WorkerError, WorkerInfo};
+use crate::embed::{Embedder, Embedding, WorkerError, WorkerInfo, decode_base64, encode_base64};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub const API_VERSION: u64 = 1;
+pub const COMPACT_VECTOR_FORMAT: &str = "f32_le_b64";
 pub const BATCH: usize = 32;
 pub const MEDIA_BATCH: usize = 8;
 /// Maximum UTF-8 byte length of a single text input accepted by `embed` and `records.search` (64 KiB, well above
@@ -134,12 +135,79 @@ fn exchange_stream(
     Ok(reply)
 }
 
+/// Encodes a batch of embeddings as compact base64 little-endian f32 bytes plus per-item error slots,
+/// avoiding JSON decimal-float serialization over `RECALL_SHARED_SOCKET`.
+pub fn encode_f32_vectors_b64(embeddings: &[Embedding]) -> (usize, String, Vec<Option<String>>) {
+    let dim = embeddings
+        .iter()
+        .find_map(|e| e.vector.as_ref().map(Vec::len))
+        .unwrap_or(crate::vectors::DIMENSION);
+    let mut bytes = Vec::with_capacity(embeddings.len() * dim * 4);
+    let mut errors = Vec::with_capacity(embeddings.len());
+    for embedding in embeddings {
+        match &embedding.vector {
+            Some(vector) => {
+                for &v in vector {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                errors.push(embedding.error.clone());
+            }
+            None => {
+                bytes.extend(std::iter::repeat_n(0u8, dim * 4));
+                errors.push(Some(embedding.error.clone().unwrap_or_default()));
+            }
+        }
+    }
+    (dim, encode_base64(&bytes), errors)
+}
+
+/// Decodes compact base64 little-endian f32 embeddings produced by `encode_f32_vectors_b64`.
+pub fn decode_f32_vectors_b64(
+    dim: usize,
+    count: usize,
+    vectors_b64: &str,
+    errors: Option<Vec<Option<String>>>,
+) -> Result<Vec<Embedding>, WorkerError> {
+    let raw = decode_base64(vectors_b64)
+        .ok_or_else(|| WorkerError::Failed("Invalid base64 embedding payload".into()))?;
+    let expected_bytes = dim
+        .checked_mul(count)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| WorkerError::Failed("Invalid embedding dimensions".into()))?;
+    if raw.len() != expected_bytes {
+        return Err(WorkerError::Failed("Invalid embedding batch".into()));
+    }
+    let errs = errors.unwrap_or_default();
+    let row_bytes = dim * 4;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let error = errs.get(i).cloned().flatten();
+        let vector = if error.is_none() {
+            let slice = &raw[i * row_bytes..(i + 1) * row_bytes];
+            let floats = slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            Some(floats)
+        } else {
+            None
+        };
+        out.push(Embedding { vector, error });
+    }
+    Ok(out)
+}
+
 #[derive(Deserialize)]
 struct EmbedReply {
     api: Option<u64>,
     error: Option<String>,
     source: Option<String>,
     embeddings: Option<Vec<Embedding>>,
+    dim: Option<usize>,
+    vectors_b64: Option<String>,
+    errors: Option<Vec<Option<String>>>,
 }
 
 fn exchange_embed_stream(
@@ -240,7 +308,7 @@ impl RemoteEmbedder {
         let payload_budget = MAX_REQUEST_BYTES.saturating_sub(512);
         for batch in byte_budgeted_batches(inputs, max_items, payload_budget, |s| json_string_len(s)) {
             let reply = self.exchange_embed(
-                &json!({"api":API_VERSION,"op":"embed","kind":kind,"inputs":batch,"budget":budget}),
+                &json!({"api":API_VERSION,"op":"embed","kind":kind,"inputs":batch,"budget":budget,"format":COMPACT_VECTOR_FORMAT}),
                 Duration::from_secs(115),
             )?;
             if reply.source.as_deref() != Some(self.source.as_str()) {
@@ -248,12 +316,20 @@ impl RemoteEmbedder {
                     "Recall model version changed; restart the engine".into(),
                 ));
             }
-            let embeddings = reply
-                .embeddings
-                .ok_or_else(|| WorkerError::Failed("Invalid embedding batch".into()))?;
-            if embeddings.len() != batch.len() {
-                return Err(WorkerError::Failed("Invalid embedding batch".into()));
-            }
+            let embeddings = if let Some(vectors_b64) = reply.vectors_b64 {
+                let dim = reply
+                    .dim
+                    .ok_or_else(|| WorkerError::Failed("Invalid embedding batch".into()))?;
+                decode_f32_vectors_b64(dim, batch.len(), &vectors_b64, reply.errors)?
+            } else {
+                let embeddings = reply
+                    .embeddings
+                    .ok_or_else(|| WorkerError::Failed("Invalid embedding batch".into()))?;
+                if embeddings.len() != batch.len() {
+                    return Err(WorkerError::Failed("Invalid embedding batch".into()));
+                }
+                embeddings
+            };
             output.extend(embeddings);
         }
         Ok(output)
@@ -389,6 +465,60 @@ mod tests {
         let vectors = embedder.embed_texts(&inputs).unwrap();
         assert_eq!(vectors.len(), BATCH);
         assert!(requests.load(Ordering::SeqCst) >= 2, "must split heavily escaped batch across multiple frames");
+        embedder.close();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn remote_embedder_negotiates_and_decodes_compact_base64_f32_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("compact.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let source = crate::llama::model_info().vector_source();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            for _ in 0..2 {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["format"].as_str(), Some(COMPACT_VECTOR_FORMAT));
+                let kind = req["kind"].as_str().unwrap();
+                let batch = if kind == "text" {
+                    vec![
+                        Embedding { vector: Some(vec![0.25, -0.5, 1.5]), error: None },
+                        Embedding { vector: Some(vec![2.0, 3.25, -4.0]), error: None },
+                    ]
+                } else {
+                    vec![
+                        Embedding { vector: Some(vec![1.0, 0.5]), error: None },
+                        Embedding { vector: None, error: Some("corrupt image".into()) },
+                    ]
+                };
+                let (dim, vectors_b64, errors) = encode_f32_vectors_b64(&batch);
+                let reply = json!({
+                    "api": API_VERSION,
+                    "source": source,
+                    "format": COMPACT_VECTOR_FORMAT,
+                    "dim": dim,
+                    "vectors_b64": vectors_b64,
+                    "errors": errors,
+                });
+                writeln!(reader.get_mut(), "{reply}").unwrap();
+            }
+        });
+
+        let mut embedder = RemoteEmbedder::new(sock);
+        let texts = embedder.embed_texts(&["a".into(), "b".into()]).unwrap();
+        assert_eq!(texts, vec![vec![0.25, -0.5, 1.5], vec![2.0, 3.25, -4.0]]);
+        let imgs = embedder.embed_images(&["/a.png".into(), "/b.png".into()], 280).unwrap();
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0].vector.as_deref(), Some(&[1.0, 0.5][..]));
+        assert!(imgs[0].error.is_none());
+        assert!(imgs[1].vector.is_none());
+        assert_eq!(imgs[1].error.as_deref(), Some("corrupt image"));
         embedder.close();
         handle.join().unwrap();
     }

@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 const QUIET: Duration = Duration::from_millis(750);
 /// A folder that never goes quiet (a download, a build) is still synced this long after its first change.
 const BURST: Duration = Duration::from_secs(5);
-/// The safety net: inotify drops events when its queue overflows or the watch limit is reached, so the folders are
-/// crawled again this often whatever was heard.
+/// The safety net: when inotify watch setup is incomplete (watch exhaustion / missing root), retry every 300 s;
+/// when all watches are healthy, keep the descriptor intact and only run a quiet full crawl on `SAFETY_SYNC`.
 pub(super) const RECOVERY: Duration = Duration::from_secs(300);
+const SAFETY_SYNC: Duration = Duration::from_secs(1800);
 const NOISE: &[&str] = &[
     "node_modules",
     "bower_components",
@@ -43,13 +44,16 @@ pub(super) struct Watcher {
     watched: HashSet<(std::path::PathBuf, bool)>,
     by_wd: HashMap<i32, WatchEntry>,
     excluded_sets: Vec<Vec<String>>,
+    watch_incomplete: bool,
     changed: Option<Instant>,
     first: Option<Instant>,
     recovery: Instant,
+    last_sync: Instant,
 }
 impl Watcher {
     pub fn new(config: &Value) -> Self {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        let now = Instant::now();
         let mut result = Self {
             fd: if fd < 0 {
                 None
@@ -59,9 +63,11 @@ impl Watcher {
             watched: HashSet::new(),
             by_wd: HashMap::new(),
             excluded_sets: Vec::new(),
+            watch_incomplete: fd < 0,
             changed: None,
             first: None,
-            recovery: Instant::now(),
+            recovery: now,
+            last_sync: now,
         };
         result.add_roots(config);
         result
@@ -112,6 +118,7 @@ impl Watcher {
             | libc::IN_ONLYDIR;
         let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), name.as_ptr(), mask) };
         if wd < 0 {
+            self.watch_incomplete = true;
             return;
         }
         self.watched.insert((path.to_path_buf(), code));
@@ -215,10 +222,12 @@ impl Watcher {
             let first = self.first;
             let changed = self.changed;
             let recovery = self.recovery;
+            let last_sync = self.last_sync;
             *self = Self::new(config);
             self.first = first;
             self.changed = changed;
             self.recovery = recovery;
+            self.last_sync = last_sync;
         } else {
             for (parent_wd, child_name) in new_dirs {
                 let text = child_name.to_string_lossy();
@@ -240,13 +249,27 @@ impl Watcher {
         let periodic = self.recovery.elapsed() >= RECOVERY;
         let settled = self.changed.is_some_and(|t| t.elapsed() >= QUIET)
             || self.first.is_some_and(|t| t.elapsed() >= BURST);
-        if periodic || settled {
+        if periodic {
+            self.recovery = Instant::now();
+            if self.watch_incomplete {
+                // Only rebuild on the periodic timer when watches were incomplete (e.g. ENOSPC or unmounted root);
+                // healthy descriptors are rebuilt only on actual IN_Q_OVERFLOW / root-move events above.
+                *self = Self::new(config);
+                return true;
+            }
+            if settled || self.last_sync.elapsed() >= SAFETY_SYNC {
+                self.changed = None;
+                self.first = None;
+                self.last_sync = Instant::now();
+                return true;
+            }
+            return false;
+        }
+        if settled {
             self.changed = None;
             self.first = None;
             self.recovery = Instant::now();
-            if periodic {
-                *self = Self::new(config);
-            }
+            self.last_sync = Instant::now();
             true
         } else {
             false
@@ -439,6 +462,25 @@ mod tests {
         assert_eq!(watcher.fd(), original_fd);
         assert!(!watcher.watched.contains(&(added, false)));
         assert!(watcher.watched.contains(&(keep, false)));
+    }
+    #[test]
+    fn periodic_recovery_does_not_rebuild_healthy_watcher_but_rebuilds_incomplete_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({"roots":[directory.path()],"code_roots":[],"excluded_folders":[],"code_excluded":[]});
+        let mut watcher = Watcher::new(&config);
+        let original_fd = watcher.fd();
+        assert!(!watcher.watch_incomplete);
+
+        // Simulate 300 s recovery tick with healthy watches: descriptor must NOT be rebuilt and no spurious sync fires.
+        watcher.recovery = Instant::now() - RECOVERY - Duration::from_secs(1);
+        assert!(!watcher.tick(&config));
+        assert_eq!(watcher.fd(), original_fd);
+
+        // Simulate an incomplete watch (e.g. ENOSPC or root mounted later): periodic tick DOES rebuild and trigger sync.
+        watcher.watch_incomplete = true;
+        watcher.recovery = Instant::now() - RECOVERY - Duration::from_secs(1);
+        assert!(watcher.tick(&config));
+        assert!(!watcher.watch_incomplete);
     }
     #[test]
     fn a_replaced_settings_file_is_noticed_and_its_neighbours_are_not() {

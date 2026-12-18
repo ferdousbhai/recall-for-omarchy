@@ -87,13 +87,27 @@ impl RpcQueue {
         self.cond.notify_one();
         Ok(())
     }
+    fn try_push_prewarm(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.len() >= Self::CAP
+            || queue
+                .iter()
+                .any(|(req, _)| matches!(req["op"].as_str(), Some("prewarm" | "search")))
+        {
+            return;
+        }
+        let (tx, _rx) = mpsc::channel();
+        queue.push_back((json!({"op": "prewarm"}), tx));
+        self.cond.notify_one();
+    }
     fn pop(&self) -> (RpcMessage, bool) {
         let mut queue = self.queue.lock().unwrap();
         while queue.is_empty() {
             queue = self.cond.wait(queue).unwrap();
         }
         let msg = queue.pop_front().unwrap();
-        let overtaken = search_overtaken(&msg.0, queue.iter().map(|(req, _)| req));
+        let overtaken = search_overtaken(&msg.0, queue.iter().map(|(req, _)| req))
+            || (msg.0["op"] == "prewarm" && queue.iter().any(|(req, _)| req["op"] == "search"));
         (msg, overtaken)
     }
 }
@@ -286,11 +300,11 @@ impl State {
         self.models_wake.1.notify_all();
     }
     /// The model thread's wait between looks at the model folder: until it is woken, or the timeout as a safety net
-    /// for files that appear or vanish without anyone telling it.
-    fn wait_models(&self, timeout: Duration) {
+    /// for files that appear or vanish without anyone telling it. Returns true if woken early by a signal.
+    fn wait_models(&self, timeout: Duration) -> bool {
         let (lock, wake) = &self.models_wake;
         let (mut woken, _) = wake.wait_timeout_while(lock.lock().unwrap(), timeout, |woken| !*woken).unwrap();
-        *woken = false;
+        std::mem::replace(&mut *woken, false)
     }
     fn config_snapshot(&self) -> Arc<Value> {
         Arc::clone(&self.config.lock().unwrap().config)
@@ -376,10 +390,11 @@ impl State {
             }
 
             "status" => {
-                // Someone is looking, so the download state is brought up to date for the next look; nothing checks
-                // the model folder on a timer otherwise.
-                self.wake_models();
                 let mut s = self.status.lock().unwrap().clone();
+                // Only wake the model thread when models are not already ready or in retry backoff.
+                if s["download"] != "ready" && s["download"] != "retrying" {
+                    self.wake_models();
+                }
                 let config = self.config_snapshot();
                 s["roots"] = config["roots"].clone();
                 s["code_roots"] = config["code_roots"].clone();
@@ -830,9 +845,12 @@ impl State {
                 if self.models_prepared.load(Ordering::Acquire) {
                     self.shared.prewarm(Arc::clone(&config));
                 }
-                self.engine_request(value)
+                // Warm `serve` vectors asynchronously so opening the panel never blocks `status` or live typing.
+                self.rpc_queue.try_push_prewarm();
+                Ok(json!({"ok":true}))
             }
             "release" => {
+                self.shared.release();
                 self.lastbook.release();
                 self.engine_request(value)
             }
@@ -1106,6 +1124,7 @@ impl Drop for PowerEvents {
 fn maintain_models(state: Arc<State>, offline: bool) {
     thread::spawn(move || {
         let mut prepared = None;
+        let mut retry_backoff = MODELS_RETRY_INITIAL;
         loop {
             let config = state.config_snapshot();
             let saved = config["models_directory"].as_str().unwrap();
@@ -1120,6 +1139,7 @@ fn maintain_models(state: Arc<State>, offline: bool) {
                 state.models_prepared.store(true, Ordering::Release);
                 state.request_reload();
                 state.request_sync();
+                retry_backoff = MODELS_RETRY_INITIAL;
                 continue;
             }
             if offline {
@@ -1127,7 +1147,7 @@ fn maintain_models(state: Arc<State>, offline: bool) {
                     json!(if model_files::missing(&folder).is_empty() { "ready" } else { "offline" });
                 state.wait_models(MODELS_SAFETY);
             } else {
-                download_missing(&state, &config, &folder);
+                download_missing(&state, &config, &folder, &mut retry_backoff);
             }
         }
     });
@@ -1135,7 +1155,9 @@ fn maintain_models(state: Arc<State>, offline: bool) {
 /// How long the model thread waits when nothing tells it to look: new settings, a caller needing a model and a status
 /// request all wake it at once, so this only covers model files changed by hand while nobody is looking.
 const MODELS_SAFETY: Duration = Duration::from_secs(300);
-fn download_missing(state: &State, config: &Value, folder: &Path) {
+const MODELS_RETRY_INITIAL: Duration = Duration::from_secs(30);
+const MODELS_RETRY_MAX: Duration = Duration::from_secs(300);
+fn download_missing(state: &State, config: &Value, folder: &Path, retry_backoff: &mut Duration) {
     let wanted = if !folders(config, "roots").is_empty()
         || !folders(config, "code_roots").is_empty()
     {
@@ -1143,6 +1165,7 @@ fn download_missing(state: &State, config: &Value, folder: &Path) {
     } else {
         state.model_requests.load(Ordering::Acquire)
     };
+    // `model_files::missing` returns TEXT before MEDIA so text search/sync can proceed as soon as TEXT finishes.
     let missing: Vec<_> = model_files::missing(folder)
         .into_iter()
         .filter(|f| {
@@ -1156,6 +1179,7 @@ fn download_missing(state: &State, config: &Value, folder: &Path) {
         })
         .collect();
     if wanted == 0 || missing.is_empty() {
+        *retry_backoff = MODELS_RETRY_INITIAL;
         state.status.lock().unwrap()["download"] = json!(if wanted == 0 && !model_files::missing(folder).is_empty() {
                 "needed"
             } else {
@@ -1165,21 +1189,32 @@ fn download_missing(state: &State, config: &Value, folder: &Path) {
         return;
     }
     state.status.lock().unwrap()["download"] = json!("downloading");
-    let result = missing.iter().try_for_each(|file| model_files::install(folder, file));
-    match result {
-        Ok(()) => {
-            state.status.lock().unwrap()["download"] = json!("ready");
-            state.request_sync();
-        }
-        Err(e) => {
-            let mut s = state.status.lock().unwrap();
-            s["download"] = json!("retrying");
-            s["line"] = json!(format!("Model download: {e}"));
-            drop(s);
-            // A pause between attempts, so a failing download is not retried in a tight loop; nothing should cut it short.
-            thread::sleep(Duration::from_secs(30));
+    for file in &missing {
+        match model_files::install(folder, file) {
+            Ok(()) => {
+                *retry_backoff = MODELS_RETRY_INITIAL;
+                if file.name == model_files::TEXT.name {
+                    // Text queries and file-name syncing only need TEXT; trigger sync immediately while MEDIA downloads.
+                    state.request_sync();
+                }
+            }
+            Err(e) => {
+                let mut s = state.status.lock().unwrap();
+                s["download"] = json!("retrying");
+                s["line"] = json!(format!("Model download: {e}"));
+                drop(s);
+                let woken = state.wait_models(*retry_backoff);
+                if woken {
+                    *retry_backoff = MODELS_RETRY_INITIAL;
+                } else {
+                    *retry_backoff = (*retry_backoff * 2).min(MODELS_RETRY_MAX);
+                }
+                return;
+            }
         }
     }
+    state.status.lock().unwrap()["download"] = json!("ready");
+    state.request_sync();
 }
 pub(super) fn run() -> Result<i32> {
     // Acquire an exclusive lock before touching the socket; a second daemon cannot replace a live one.
