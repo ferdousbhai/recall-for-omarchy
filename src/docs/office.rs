@@ -1,10 +1,9 @@
 //! In-process Office archives, bounded metadata, and incremental XML text/rows.
-use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use quick_xml::{Reader, events::{BytesStart, Event}};
-use zip::{ZipArchive, read::ZipFile};
+use super::xml::{Event, Tag, XmlReader, push_unescaped};
+use super::zip::{ZipArchive, ZipMember};
 
 use crate::tools::{ExtractError, Result};
 
@@ -19,46 +18,18 @@ fn unreadable(error: impl std::fmt::Display) -> ExtractError {
     ExtractError::Unreadable(format!("Office document: {error}"))
 }
 
-pub(super) fn attr(tag: &BytesStart<'_>, name: &str) -> Option<String> {
-    tag.try_get_attribute(name).ok().flatten().map(|a| super::unescape(&a.value))
-}
-
-pub(super) fn push_entity(out: &mut String, reference: &str) {
-    match reference {
-        "lt" => out.push('<'),
-        "gt" => out.push('>'),
-        "quot" => out.push('"'),
-        "apos" => out.push('\''),
-        "amp" => out.push('&'),
-        other => {
-            if let Some(code) = other.strip_prefix('#') {
-                if let Some(ch) = super::decode_numeric_code(code) {
-                    out.push(ch);
-                    return;
-                }
-            }
-            out.push('&');
-            out.push_str(other);
-            out.push(';');
-        }
-    }
-}
-
-pub(super) struct Archive(ZipArchive<File>);
+pub(super) struct Archive(ZipArchive);
 
 impl Archive {
     pub(super) fn open(path: &Path) -> Result<Self> {
-        Ok(Self(ZipArchive::new(File::open(path).map_err(unreadable)?).map_err(unreadable)?))
+        Ok(Self(ZipArchive::open(path).map_err(unreadable)?))
     }
 
     pub(super) fn members(&self) -> Result<Vec<(String, u64)>> {
-        (0..self.0.len()).map(|index| {
-            let file = self.0.by_index_data(index).map_err(unreadable)?;
-            Ok((file.name().map_err(unreadable)?.into_owned(), file.size()))
-        }).collect()
+        Ok(self.0.members())
     }
 
-    pub(super) fn member(&mut self, name: &str) -> Result<ZipFile<'_, File>> {
+    pub(super) fn member(&mut self, name: &str) -> Result<ZipMember<'_>> {
         self.0.by_name(name).map_err(unreadable)
     }
 
@@ -96,14 +67,12 @@ pub(super) struct Cell {
     pub(super) inline: String,
 }
 
-fn parse_cell_attrs(tag: &BytesStart<'_>) -> (Option<usize>, CellType, Option<usize>) {
+fn parse_cell_attrs(tag: &Tag<'_>) -> (Option<usize>, CellType, Option<usize>) {
     let (mut column, mut cell_type, mut style) = (None, CellType::Other, None);
-    for attr in tag.attributes().flatten() {
-        let key = attr.key.as_ref();
+    for (key, raw) in tag.attributes() {
         if !matches!(key, "r" | "t" | "s") {
             continue;
         }
-        let raw = &*attr.value;
         let decoded = if raw.contains('&') {
             std::borrow::Cow::Owned(super::unescape(raw))
         } else {
@@ -140,14 +109,14 @@ fn cell_target(cell: &mut Cell, in_v: bool, in_t: bool) -> Option<&mut String> {
 
 /// Worksheet `<row>` elements parsed directly from XML, one row at a time.
 pub(super) struct Rows<R: Read> {
-    reader: Reader<BufReader<std::io::Take<R>>>,
+    reader: XmlReader<BufReader<std::io::Take<R>>>,
     buffer: Vec<u8>,
     done: bool,
 }
 
 impl<R: Read> Rows<R> {
     pub(super) fn new(reader: R) -> Self {
-        Self { reader: Reader::from_reader(BufReader::new(reader.take(MAX_XML + 1))), buffer: Vec::new(), done: false }
+        Self { reader: XmlReader::new(BufReader::new(reader.take(MAX_XML + 1))), buffer: Vec::new(), done: false }
     }
 
     fn next_row(&mut self) -> Result<Option<Vec<Cell>>> {
@@ -161,10 +130,9 @@ impl<R: Read> Rows<R> {
         let mut phonetic = 0usize;
 
         loop {
-            self.buffer.clear();
-            let event_start = self.reader.buffer_position();
-            let event = self.reader.read_event_into(&mut self.buffer).map_err(unreadable)?;
-            let pos = self.reader.buffer_position();
+            let event_start = self.reader.position();
+            let event = self.reader.next_event(&mut self.buffer).map_err(unreadable)?;
+            let pos = self.reader.position();
             if pos > MAX_XML {
                 return Err(unreadable("XML scan exceeds 64 MiB"));
             }
@@ -175,13 +143,13 @@ impl<R: Read> Rows<R> {
                 Event::Start(tag) => {
                     let name = tag.name();
                     if row_depth == 0 {
-                        if name.as_ref() == "row" {
+                        if name == "row" {
                             row_depth = 1;
                             row_start = event_start;
                         }
                     } else {
                         row_depth += 1;
-                        if row_depth == 2 && name.as_ref() == "c" {
+                        if row_depth == 2 && name == "c" {
                             let (column, cell_type, style) = parse_cell_attrs(&tag);
                             current = Some(Cell {
                                 position: cell_pos,
@@ -193,12 +161,12 @@ impl<R: Read> Rows<R> {
                             });
                             cell_pos += 1;
                         } else if let Some(cell) = current.as_mut() {
-                            if phonetic > 0 || name.as_ref() == "rPh" {
+                            if phonetic > 0 || name == "rPh" {
                                 phonetic += 1;
-                            } else if name.as_ref() == "v" {
+                            } else if name == "v" {
                                 in_v = true;
                                 cell.value.get_or_insert_with(String::new);
-                            } else if name.as_ref() == "t" {
+                            } else if name == "t" {
                                 in_t = true;
                             }
                         }
@@ -206,22 +174,21 @@ impl<R: Read> Rows<R> {
                 }
                 Event::Empty(tag) => {
                     let name = tag.name();
-                    if row_depth == 0 && name.as_ref() == "row" {
+                    if row_depth == 0 && name == "row" {
                         return Ok(Some(Vec::new()));
-                    } else if row_depth == 1 && name.as_ref() == "c" {
+                    } else if row_depth == 1 && name == "c" {
                         cell_pos += 1;
                     }
                 }
-                Event::End(tag) if row_depth > 0 => {
-                    let name = tag.name();
+                Event::End(name) if row_depth > 0 => {
                     if current.is_some() {
                         if phonetic > 0 {
                             phonetic -= 1;
-                        } else if name.as_ref() == "v" {
+                        } else if name == "v" {
                             in_v = false;
-                        } else if name.as_ref() == "t" {
+                        } else if name == "t" {
                             in_t = false;
-                        } else if row_depth == 2 && name.as_ref() == "c" {
+                        } else if row_depth == 2 && name == "c" {
                             if let Some(cell) = current.take() {
                                 if cell.value.is_some() || !cell.inline.is_empty() {
                                     cells.push(cell);
@@ -236,17 +203,12 @@ impl<R: Read> Rows<R> {
                 }
                 Event::Text(text) if phonetic == 0 => {
                     if let Some(dest) = current.as_mut().and_then(|c| cell_target(c, in_v, in_t)) {
-                        dest.push_str(&text);
+                        push_unescaped(dest, text);
                     }
                 }
                 Event::CData(text) if phonetic == 0 => {
                     if let Some(dest) = current.as_mut().and_then(|c| cell_target(c, in_v, in_t)) {
-                        dest.push_str(&text);
-                    }
-                }
-                Event::GeneralRef(reference) if phonetic == 0 => {
-                    if let Some(dest) = current.as_mut().and_then(|c| cell_target(c, in_v, in_t)) {
-                        push_entity(dest, &reference);
+                        dest.push_str(text);
                     }
                 }
                 Event::Eof if row_depth > 0 => return Err(unreadable("unfinished XML element")),
@@ -281,7 +243,7 @@ impl<R: Read> Iterator for Rows<R> {
 /// Shared string table (`xl/sharedStrings.xml`) parsed directly in one pass, keeping empty `<si/>` entries and
 /// skipping phonetic `<rPh>` runs.
 pub(super) fn shared_strings(input: impl Read) -> Result<Vec<String>> {
-    let mut reader = Reader::from_reader(BufReader::new(input.take(MAX_XML + 1)));
+    let mut reader = XmlReader::new(BufReader::new(input.take(MAX_XML + 1)));
     let mut buffer = Vec::new();
     let mut strings = Vec::new();
     let mut bytes = 0usize;
@@ -303,10 +265,9 @@ pub(super) fn shared_strings(input: impl Read) -> Result<Vec<String>> {
     };
 
     loop {
-        buffer.clear();
-        let event_start = reader.buffer_position();
-        let event = reader.read_event_into(&mut buffer).map_err(unreadable)?;
-        let pos = reader.buffer_position();
+        let event_start = reader.position();
+        let event = reader.next_event(&mut buffer).map_err(unreadable)?;
+        let pos = reader.position();
         if pos > MAX_XML {
             return Err(unreadable("XML scan exceeds 64 MiB"));
         }
@@ -317,7 +278,7 @@ pub(super) fn shared_strings(input: impl Read) -> Result<Vec<String>> {
             Event::Start(tag) => {
                 let name = tag.name();
                 if si_depth == 0 {
-                    if name.as_ref() == "si" {
+                    if name == "si" {
                         si_depth = 1;
                         si_start = event_start;
                         current.clear();
@@ -326,20 +287,20 @@ pub(super) fn shared_strings(input: impl Read) -> Result<Vec<String>> {
                     }
                 } else {
                     si_depth += 1;
-                    if phonetic > 0 || name.as_ref() == "rPh" {
+                    if phonetic > 0 || name == "rPh" {
                         phonetic += 1;
-                    } else if name.as_ref() == "t" {
+                    } else if name == "t" {
                         in_t = true;
                     }
                 }
             }
-            Event::Empty(tag) if si_depth == 0 && tag.name().as_ref() == "si" => {
+            Event::Empty(tag) if si_depth == 0 && tag.name() == "si" => {
                 push_entry(&mut strings, &mut bytes, String::new())?;
             }
-            Event::End(tag) if si_depth > 0 => {
+            Event::End(name) if si_depth > 0 => {
                 if phonetic > 0 {
                     phonetic -= 1;
-                } else if tag.name().as_ref() == "t" {
+                } else if name == "t" {
                     in_t = false;
                 }
                 si_depth -= 1;
@@ -347,11 +308,8 @@ pub(super) fn shared_strings(input: impl Read) -> Result<Vec<String>> {
                     push_entry(&mut strings, &mut bytes, std::mem::take(&mut current))?;
                 }
             }
-            Event::Text(text) if si_depth > 0 && phonetic == 0 && in_t => current.push_str(&text),
-            Event::CData(text) if si_depth > 0 && phonetic == 0 && in_t => current.push_str(&text),
-            Event::GeneralRef(reference) if si_depth > 0 && phonetic == 0 && in_t => {
-                push_entity(&mut current, &reference);
-            }
+            Event::Text(text) if si_depth > 0 && phonetic == 0 && in_t => push_unescaped(&mut current, text),
+            Event::CData(text) if si_depth > 0 && phonetic == 0 && in_t => current.push_str(text),
             Event::Eof if si_depth > 0 => return Err(unreadable("unfinished XML element")),
             Event::Eof => break,
             _ => {}
@@ -362,7 +320,7 @@ pub(super) fn shared_strings(input: impl Read) -> Result<Vec<String>> {
 
 /// Word-processing paragraphs and slide text, with one XML token in memory.
 pub(super) fn text(input: impl Read, paragraph: &str, tab: &str, br: &str, space: Option<&str>, notes: bool) -> Result<String> {
-    let mut reader = Reader::from_reader(BufReader::new(input.take(MAX_XML + 1)));
+    let mut reader = XmlReader::new(BufReader::new(input.take(MAX_XML + 1)));
     let mut buffer = Vec::new();
     let mut out = String::new();
     let mut skipped = 0;
@@ -372,32 +330,30 @@ pub(super) fn text(input: impl Read, paragraph: &str, tab: &str, br: &str, space
     };
     let is_para = |name: &str| name == p1 || p2 == Some(name);
     loop {
-        buffer.clear();
-        let event = reader.read_event_into(&mut buffer).map_err(unreadable)?;
-        if reader.buffer_position() > MAX_XML {
+        let event = reader.next_event(&mut buffer).map_err(unreadable)?;
+        if reader.position() > MAX_XML {
             return Err(unreadable("XML scan exceeds 64 MiB"));
         }
         match event {
             Event::Start(tag) => {
-                if skipped > 0 || (notes && tag.name().as_ref() == "a:fld") {
+                if skipped > 0 || (notes && tag.name() == "a:fld") {
                     skipped += 1;
                 }
             }
             Event::End(_) if skipped > 0 => skipped -= 1,
-            Event::End(tag) if is_para(tag.name().as_ref()) => out.push('\n'),
+            Event::End(name) if is_para(name) => out.push('\n'),
             Event::Empty(tag) if skipped == 0 => {
                 let name = tag.name();
-                if is_para(name.as_ref()) || br == name.as_ref() {
+                if is_para(name) || br == name {
                     out.push('\n');
-                } else if tab == name.as_ref() {
+                } else if tab == name {
                     out.push('\t');
-                } else if space == Some(name.as_ref()) {
+                } else if space == Some(name) {
                     out.push(' ');
                 }
             }
-            Event::Text(text) if skipped == 0 => out.push_str(&text),
-            Event::CData(text) if skipped == 0 => out.push_str(&text),
-            Event::GeneralRef(reference) if skipped == 0 => push_entity(&mut out, &reference),
+            Event::Text(text) if skipped == 0 => push_unescaped(&mut out, text),
+            Event::CData(text) if skipped == 0 => out.push_str(text),
             Event::Eof => break,
             _ => {}
         }

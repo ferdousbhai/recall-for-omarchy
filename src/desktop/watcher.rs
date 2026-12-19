@@ -395,7 +395,7 @@ mod tests {
     }
     #[test]
     fn sleeps_until_the_debounce_ends_and_otherwise_until_the_recovery_rescan() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = recall::paths::tempdir().unwrap();
         let config = serde_json::json!({"roots":[directory.path()],"code_roots":[],"excluded_folders":[],"code_excluded":[]});
         let mut watcher = Watcher::new(&config);
         // Idle, the only deadline is the safety rescan, minutes away.
@@ -435,7 +435,7 @@ mod tests {
     }
     #[test]
     fn incremental_dir_events_avoid_full_rebuild_and_skip_hidden_dirs() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = recall::paths::tempdir().unwrap();
         let keep = directory.path().join("keep");
         std::fs::create_dir(&keep).unwrap();
         let config = serde_json::json!({"roots":[directory.path()],"code_roots":[],"excluded_folders":[],"code_excluded":[]});
@@ -465,7 +465,7 @@ mod tests {
     }
     #[test]
     fn periodic_recovery_does_not_rebuild_healthy_watcher_but_rebuilds_incomplete_one() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = recall::paths::tempdir().unwrap();
         let config = serde_json::json!({"roots":[directory.path()],"code_roots":[],"excluded_folders":[],"code_excluded":[]});
         let mut watcher = Watcher::new(&config);
         let original_fd = watcher.fd();
@@ -484,7 +484,7 @@ mod tests {
     }
     #[test]
     fn a_replaced_settings_file_is_noticed_and_its_neighbours_are_not() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = recall::paths::tempdir().unwrap();
         let path = directory.path().join("settings.json");
         let mut watch = FileWatch::new(&path);
         assert!(!watch.changed());
@@ -506,7 +506,7 @@ mod tests {
     }
     #[test]
     fn a_settings_folder_made_later_or_replaced_is_followed() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = recall::paths::tempdir().unwrap();
         let folder = directory.path().join("config/recall");
         let path = folder.join("settings.json");
         let mut watch = FileWatch::new(&path);

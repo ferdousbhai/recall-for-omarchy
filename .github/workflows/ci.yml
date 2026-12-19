@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: [stable, "1.89"] # 1.89 is the MSRV in Cargo.toml (rusqlite and zip in Cargo.lock need it)
+        toolchain: [stable, "1.89"] # 1.89 is the MSRV in Cargo.toml (rusqlite in Cargo.lock needs it)
     runs-on: ubuntu-24.04
     steps:
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
@@ -149,6 +149,9 @@ jobs:
           tests/install_command_test.sh
           python3 tests/release_security_test.py
           test -z "$(git ls-files -s | awk '$1 == 120000')"
+          max_crates=$(sed -n 's/^max_external_crates=//p' bin/check)
+          external_crates=$(python3 -c 'import tomllib; print(sum(1 for p in tomllib.load(open("Cargo.lock", "rb")).get("package", []) if "source" in p))')
+          test -n "$max_crates" && test "$external_crates" -le "$max_crates"
       - if: steps.changed.outputs.installer != 'skip'
         run: tests/install_test.sh
       - if: steps.changed.outputs.links != 'skip'

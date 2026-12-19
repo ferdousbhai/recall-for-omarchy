@@ -1727,7 +1727,7 @@ mod tests {
     }
     #[test]
     fn read_pool_reads_wal_concurrently_during_active_write_transaction_and_detects_replacement() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = recall::paths::tempdir().unwrap();
         let writer = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let fid = writer
             .insert(&recall::crawler::Candidate {

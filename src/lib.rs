@@ -6,6 +6,7 @@ pub mod code;
 pub mod crawler;
 pub mod docs;
 pub mod embed;
+pub mod error;
 pub mod estimator;
 pub mod folders;
 pub mod image;

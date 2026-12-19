@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn remote_embedder_reuses_connection_and_reconnects_on_peer_close() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let sock = dir.path().join("shared.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let accepts = Arc::new(AtomicUsize::new(0));
@@ -445,7 +445,7 @@ mod tests {
 
         // End-to-end: 32 strings of 64 KiB control characters expand to ~12 MiB in JSON (> 8 MiB MAX_REQUEST_BYTES),
         // so RemoteEmbedder must split them into multiple requests each under MAX_REQUEST_BYTES.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let sock = dir.path().join("budget.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn remote_embedder_negotiates_and_decodes_compact_base64_f32_vectors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let sock = dir.path().join("compact.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let source = crate::llama::model_info().vector_source();

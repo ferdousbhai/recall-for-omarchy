@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use anyhow::{bail, Result};
+use crate::{bail, format_err};
+use crate::error::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -161,9 +162,9 @@ pub fn parse_timestamp(raw: &str, end_of_day: bool) -> Result<f64> {
     if (sep != b'-' && sep != b':') || bytes[7] != sep {
         bail!("Date must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS[Z|±HH:MM]");
     }
-    let year = parse_digits(&text[0..4]).ok_or_else(|| anyhow::anyhow!("Invalid year in date"))?;
-    let month = parse_digits(&text[5..7]).ok_or_else(|| anyhow::anyhow!("Invalid month in date"))? as u32;
-    let day = parse_digits(&text[8..10]).ok_or_else(|| anyhow::anyhow!("Invalid day in date"))? as u32;
+    let year = parse_digits(&text[0..4]).ok_or_else(|| format_err!("Invalid year in date"))?;
+    let month = parse_digits(&text[5..7]).ok_or_else(|| format_err!("Invalid month in date"))? as u32;
+    let day = parse_digits(&text[8..10]).ok_or_else(|| format_err!("Invalid day in date"))? as u32;
     if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         bail!("Calendar date out of range: {text}");
     }
@@ -175,9 +176,9 @@ pub fn parse_timestamp(raw: &str, end_of_day: bool) -> Result<f64> {
     if bytes.len() < 19 || !matches!(bytes[10], b'T' | b't' | b' ') || bytes[13] != b':' || bytes[16] != b':' {
         bail!("Date must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS[Z|±HH:MM]");
     }
-    let hour = parse_digits(&text[11..13]).ok_or_else(|| anyhow::anyhow!("Invalid hour in date"))?;
-    let minute = parse_digits(&text[14..16]).ok_or_else(|| anyhow::anyhow!("Invalid minute in date"))?;
-    let second = parse_digits(&text[17..19]).ok_or_else(|| anyhow::anyhow!("Invalid second in date"))?;
+    let hour = parse_digits(&text[11..13]).ok_or_else(|| format_err!("Invalid hour in date"))?;
+    let minute = parse_digits(&text[14..16]).ok_or_else(|| format_err!("Invalid minute in date"))?;
+    let second = parse_digits(&text[17..19]).ok_or_else(|| format_err!("Invalid second in date"))?;
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         bail!("Clock time out of range: {text}");
     }
@@ -204,8 +205,8 @@ pub fn parse_timestamp(raw: &str, end_of_day: bool) -> Result<f64> {
             } else {
                 bail!("Invalid timezone offset in date: {text}");
             };
-            let tzh = parse_digits(hh).ok_or_else(|| anyhow::anyhow!("Invalid timezone hour"))?;
-            let tzm = parse_digits(mm).ok_or_else(|| anyhow::anyhow!("Invalid timezone minute"))?;
+            let tzh = parse_digits(hh).ok_or_else(|| format_err!("Invalid timezone hour"))?;
+            let tzm = parse_digits(mm).ok_or_else(|| format_err!("Invalid timezone minute"))?;
             if !(0..=23).contains(&tzh) || !(0..=59).contains(&tzm) {
                 bail!("Timezone offset out of range: {text}");
             }
@@ -1561,10 +1562,10 @@ impl Searcher {
             let mut check = self.store.db.prepare_cached("SELECT rowid FROM fts WHERE fts MATCH ? LIMIT 1")?;
             let mut rows = check
                 .query([query])
-                .map_err(|err| anyhow::anyhow!("Invalid FTS5 query: {err}"))?;
+                .map_err(|err| format_err!("Invalid FTS5 query: {err}"))?;
             let _ = rows
                 .next()
-                .map_err(|err| anyhow::anyhow!("Invalid FTS5 query: {err}"))?;
+                .map_err(|err| format_err!("Invalid FTS5 query: {err}"))?;
             return Ok(Vec::new());
         }
         let selective_filter = allowed_files
@@ -1583,12 +1584,12 @@ impl Searcher {
         let mut file_stmt = self.store.db.prepare_cached("SELECT file FROM segments WHERE id = ?")?;
         let mut rows = statement
             .query([query])
-            .map_err(|err| anyhow::anyhow!("Invalid FTS5 query: {err}"))?;
+            .map_err(|err| format_err!("Invalid FTS5 query: {err}"))?;
         let mut selected: Vec<(i64, i64, f64)> = Vec::new();
         let mut seen_per_file: HashMap<i64, usize> = HashMap::new();
         while let Some(row) = rows
             .next()
-            .map_err(|err| anyhow::anyhow!("Invalid FTS5 query: {err}"))?
+            .map_err(|err| format_err!("Invalid FTS5 query: {err}"))?
         {
             let segment_id: i64 = row.get(0)?;
             let bm25_rank: f64 = row.get(1)?;
@@ -2873,7 +2874,7 @@ mod tests {
 
     #[test]
     fn search_skips_files_deleted_concurrently() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let mut target = vec![0f32; DIMENSION];
         target[0] = 1.0;
@@ -2904,7 +2905,7 @@ mod tests {
 
     #[test]
     fn deferred_snippets_and_multiword_coverage_preserve_original_and_ocr_fallback() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let mut target = vec![0f32; DIMENSION];
         target[0] = 1.0;
@@ -2995,7 +2996,7 @@ mod tests {
 
     #[test]
     fn invalidate_keeps_vectors_when_unchanged_and_updates_incrementally_when_modified() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let mut vec = vec![0f32; DIMENSION];
         vec[0] = 1.0;
@@ -3071,7 +3072,7 @@ mod tests {
 
     #[test]
     fn incremental_inserts_edits_deletes_tombstones_and_compaction_match_full_reload() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let writer = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let unit = |seed: usize| -> Vec<f32> {
             let mut v = vec![0f32; DIMENSION];
@@ -3242,7 +3243,7 @@ mod tests {
 
     #[test]
     fn cross_modal_spread_and_segment_local_coverage_let_photos_rank_fairly() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let mut query = vec![0f32; DIMENSION];
         query[0] = 1.0;
@@ -3345,7 +3346,7 @@ mod tests {
 
     #[test]
     fn closed_loop_filters_fts_segments_and_files_work_without_loading_vectors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let jan = parse_timestamp("2026-01-15T10:00:00Z", false).unwrap();
         let mar = parse_timestamp("2026-03-20T10:00:00Z", false).unwrap();
@@ -3470,7 +3471,7 @@ mod tests {
 
     #[test]
     fn fts_raw_and_keyword_filters_do_not_drop_hits_behind_large_noise_docs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
 
         // One large noise file outside `/d/target` with 5,500 short segments matching "indemnity"
@@ -3550,7 +3551,7 @@ mod tests {
 
     #[test]
     fn multiword_keyword_coverage_does_not_stop_at_100_files_or_64_terms() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
 
         // 1. 120 short single-word docs rank ahead by BM25 on `"alpha" OR "beta"`, while 1 longer doc has BOTH words.
@@ -3594,7 +3595,7 @@ mod tests {
         assert_eq!(hits[0].path, "/d/both_words.txt", "both-words doc must not be dropped past file 100");
 
         // 2. Queries with > 64 distinct terms must count terms past index 63 in coverage.
-        let dir2 = tempfile::tempdir().unwrap();
+        let dir2 = crate::paths::tempdir().unwrap();
         let store2 = Store::open(dir2.path(), store::MAIN_FILE).unwrap();
         let query_terms: Vec<String> = (0..70).map(|i| format!("qterm{i:02}")).collect();
         let query = query_terms.join(" ");
@@ -3627,7 +3628,7 @@ mod tests {
 
     #[test]
     fn code_place_finds_definitions_past_300_stretches() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::CODE_FILE).unwrap();
         let file_id = store
             .insert(&crate::crawler::Candidate {
@@ -3678,7 +3679,7 @@ mod tests {
 
     #[test]
     fn list_files_paginates_with_offset_and_text_context_exceeds_10_without_overflow() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let mut first_file_id = 0i64;
         store
@@ -3745,7 +3746,7 @@ mod tests {
 
     #[test]
     fn list_files_scoped_pushes_scope_sort_limit_into_sql_and_validates_only_output_rows() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), "index.sqlite").unwrap();
         store
             .transaction(|| {

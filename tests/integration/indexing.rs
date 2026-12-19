@@ -60,7 +60,7 @@ impl Embedder for FakeEmbedder {
 }
 
 struct Setup {
-    _dir: tempfile::TempDir,
+    _dir: recall::paths::TempDir,
     folder: PathBuf,
     texts: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
@@ -68,7 +68,7 @@ struct Setup {
 
 impl Setup {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = recall::paths::tempdir().unwrap();
         // The real path, as the crawler reports it.
         let folder = dir.path().canonicalize().unwrap();
         Self {
@@ -387,12 +387,7 @@ fn machine_made_giants_stop_at_the_cap() {
 
 #[test]
 fn spreadsheet_budget_follows_max_chunks_and_surfaces_truncation() {
-    use std::io::Write;
-    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
-
     let write_xlsx = |path: &std::path::Path, rows_sheet1: usize, rows_sheet2: usize| {
-        let mut writer = ZipWriter::new(std::fs::File::create(path).unwrap());
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let sheet_xml = |n: usize, tag: &str| {
             // Each Bengali row is ~28 graphemes (~140 UTF-8 bytes), so byte count is ~5x grapheme count.
             let body: String = (0..n)
@@ -400,16 +395,14 @@ fn spreadsheet_budget_follows_max_chunks_and_surfaces_truncation() {
                 .collect();
             format!("<worksheet><sheetData>{body}</sheetData></worksheet>")
         };
-        for (name, content) in [
-            ("xl/workbook.xml", r#"<workbook><sheets><sheet name="First" r:id="r1"/><sheet name="Second" r:id="r2"/></sheets></workbook>"#.to_string()),
-            ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/><Relationship Id="r2" Target="worksheets/sheet2.xml"/></Relationships>"#.to_string()),
-            ("xl/worksheets/sheet1.xml", sheet_xml(rows_sheet1, "প্রথম")),
-            ("xl/worksheets/sheet2.xml", sheet_xml(rows_sheet2, "দ্বিতীয়")),
-        ] {
-            writer.start_file(name, opts).unwrap();
-            writer.write_all(content.as_bytes()).unwrap();
-        }
-        writer.finish().unwrap();
+        let sheet1 = sheet_xml(rows_sheet1, "প্রথম");
+        let sheet2 = sheet_xml(rows_sheet2, "দ্বিতীয়");
+        crate::common::write_zip(path, true, &[
+            ("xl/workbook.xml", r#"<workbook><sheets><sheet name="First" r:id="r1"/><sheet name="Second" r:id="r2"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/><Relationship Id="r2" Target="worksheets/sheet2.xml"/></Relationships>"#),
+            ("xl/worksheets/sheet1.xml", &sheet1),
+            ("xl/worksheets/sheet2.xml", &sheet2),
+        ]);
     };
 
     // 1. Multi-sheet Bengali workbook fitting inside `max_chunks = 2` indexes both sheets cleanly with detail = None.

@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn hashes_files_in_pieces() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let path = dir.path().join("f");
         let bytes: Vec<u8> = (0..(9u32 << 20)).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn missing_files_in_download_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         assert_eq!(missing(dir.path()), vec![TEXT, MEDIA]);
         std::fs::write(dir.path().join(TEXT.name), b"x").unwrap();
         assert_eq!(missing(dir.path()), vec![MEDIA]);
@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn publishes_a_real_hub_layout() {
-        let hub = tempfile::tempdir().unwrap();
+        let hub = crate::paths::tempdir().unwrap();
         let snapshot = cached_snapshot(hub.path());
         let file = spec("model.gguf", b"weights");
         install_with(&snapshot, &file, &|_, partial| fs::write(partial, b"weights")).unwrap();
@@ -517,7 +517,7 @@ mod tests {
 
     #[test]
     fn a_bad_download_is_never_published() {
-        let hub = tempfile::tempdir().unwrap();
+        let hub = crate::paths::tempdir().unwrap();
         let snapshot = cached_snapshot(hub.path());
         let file = spec("model.gguf", b"weights");
         let error = install_with(&snapshot, &file, &|_, partial| fs::write(partial, b"tampers")).unwrap_err();
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn a_new_revision_gets_its_own_snapshot_and_reuses_blobs() {
-        let hub = tempfile::tempdir().unwrap();
+        let hub = crate::paths::tempdir().unwrap();
         let repo = hub.path().join(repo_folder());
         let file = spec("model.gguf", b"weights");
         install_with(&repo.join("snapshots/old"), &file, &|_, partial| fs::write(partial, b"weights")).unwrap();
@@ -541,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_blob_is_repaired_and_a_tools_ref_is_kept() {
-        let hub = tempfile::tempdir().unwrap();
+        let hub = crate::paths::tempdir().unwrap();
         let repo = hub.path().join(repo_folder());
         let snapshot = cached_snapshot(hub.path());
         let file = spec("model.gguf", b"weights");
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn checking_a_snapshot_drops_only_wrong_entries() {
-        let hub = tempfile::tempdir().unwrap();
+        let hub = crate::paths::tempdir().unwrap();
         let repo = hub.path().join(repo_folder());
         let snapshot = cached_snapshot(hub.path());
         let good = spec("good.gguf", b"good");
@@ -583,14 +583,14 @@ mod tests {
 
     #[test]
     fn checking_an_empty_snapshot_writes_nothing() {
-        let hub = tempfile::tempdir().unwrap();
+        let hub = crate::paths::tempdir().unwrap();
         check_snapshot(&cached_snapshot(hub.path()), &[spec("model.gguf", b"weights")]).unwrap();
         assert_eq!(fs::read_dir(hub.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn a_legacy_install_moves_without_a_download_and_stays_usable_until_it_has() {
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::paths::tempdir().unwrap();
         let legacy = base.path().join("Models");
         let snapshot = cached_snapshot(&base.path().join("hub"));
         let text = spec("text.gguf", b"text");
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn a_legacy_file_already_in_the_cache_is_just_removed() {
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::paths::tempdir().unwrap();
         let legacy = base.path().join("Models");
         let snapshot = cached_snapshot(&base.path().join("hub"));
         let file = spec("text.gguf", b"text");
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn a_wrong_legacy_file_is_set_aside_and_not_adopted() {
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::paths::tempdir().unwrap();
         let legacy = base.path().join("Models");
         let snapshot = cached_snapshot(&base.path().join("hub"));
         let good = spec("good.gguf", b"good");
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn a_failed_adoption_keeps_the_legacy_folder() {
-        let base = tempfile::tempdir().unwrap();
+        let base = crate::paths::tempdir().unwrap();
         let legacy = base.path().join("Models");
         let hub = base.path().join("hub");
         let snapshot = cached_snapshot(&hub);
@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn a_plain_folder_keeps_plain_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let folder = dir.path().join("my-models");
         // No name of the real files, so a cache on this machine can't be picked up.
         let file = spec("custom.gguf", b"weights");
@@ -693,21 +693,21 @@ mod tests {
 
     #[test]
     fn progress_counts_the_partial_file() {
-        let hub = tempfile::tempdir().unwrap();
+        let hub = crate::paths::tempdir().unwrap();
         let snapshot = cached_snapshot(hub.path());
         let blobs = hub.path().join(repo_folder()).join("blobs");
         fs::create_dir_all(&blobs).unwrap();
         fs::write(blobs.join(format!("{}.incomplete", TEXT.sha256)), b"12345").unwrap();
         assert_eq!(received(&snapshot, &TEXT), 5);
         assert_eq!(received(&snapshot, &MEDIA), 0);
-        let flat = tempfile::tempdir().unwrap();
+        let flat = crate::paths::tempdir().unwrap();
         fs::write(flat.path().join(format!("{}.part", TEXT.name)), b"123").unwrap();
         assert_eq!(received(flat.path(), &TEXT), 3);
     }
 
     #[test]
     fn curl_clears_poisoned_partial_on_exit_33_and_captures_stderr() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let partial = dir.path().join("blob.incomplete");
         let file = spec("text.gguf", b"valid-payload");
         // Seed a stale partial that triggers HTTP 416 (curl exit 33) on the first call.

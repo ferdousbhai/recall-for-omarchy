@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use recall::error::Result;
 use serde_json::{json, Map, Value};
 
 use recall::embed::{Embedder, Embedding, WorkerError, WorkerInfo};

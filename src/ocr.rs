@@ -130,8 +130,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn script(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        let directory = tempfile::tempdir().unwrap();
+    fn script(body: &str) -> (crate::paths::TempDir, std::path::PathBuf) {
+        let directory = crate::paths::tempdir().unwrap();
         let file = directory.path().join("ocr");
         std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();

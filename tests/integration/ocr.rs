@@ -10,7 +10,7 @@ fn system_ocr_recovers_after_invalid_image_and_handles_path_spaces() {
     if recall::tools::path("tesseract").is_none() {
         return common::skip("system_ocr_recovers_after_invalid_image_and_handles_path_spaces", "tesseract", common::in_ci());
     }
-    let folder = tempfile::tempdir().unwrap();
+    let folder = recall::paths::tempdir().unwrap();
     let invalid = folder.path().join("invalid.png");
     std::fs::write(&invalid, "not an image").unwrap();
     assert!(recall::ocr::text(&invalid).is_empty());

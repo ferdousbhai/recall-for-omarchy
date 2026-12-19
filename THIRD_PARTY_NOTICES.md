@@ -57,9 +57,9 @@ cache the first time it runs.
 On Linux, also
 ================================================================================
 
-The engine's Rust crates (rusqlite with SQLite, serde, serde_json, regex, half, sha2, base64, uuid, libc,
-anyhow, unicode-normalization, unicode-segmentation, unicode-general-category, cc, zip, quick-xml): MIT or Apache License
-2.0 (SQLite: public domain). `cargo tree` lists them with their versions.
+The engine's Rust crates (rusqlite with SQLite, serde, serde_json, sha2, libc, unicode-normalization,
+unicode-segmentation, cc): MIT or Apache License 2.0 (SQLite: public domain). `cargo tree` lists them with their
+versions.
 
 Tesseract (https://github.com/tesseract-ocr/tesseract), Apache License 2.0, is
 used as a separate system program for OCR and is not included.

@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Result};
+use crate::bail;
+use crate::error::Result;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -805,7 +806,7 @@ mod tests {
 
     #[test]
     fn failed_files_are_queued_again_only_when_the_tools_change() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), MAIN_FILE).unwrap();
         let file = |path: &str, inode: u64| Candidate {
             path: path.into(),
@@ -829,7 +830,7 @@ mod tests {
 
     #[test]
     fn files_under_deduplicates_identical_roots_and_root_summary_counts_matches() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), MAIN_FILE).unwrap();
         let candidate = |path: &str, kind: FileKind, inode: u64| Candidate {
             path: path.into(),
@@ -852,7 +853,7 @@ mod tests {
 
     #[test]
     fn concurrent_open_of_fresh_store_does_not_fail_with_database_locked() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
         let handles: Vec<_> = (0..4)
             .map(|_| {
@@ -871,7 +872,7 @@ mod tests {
 
     #[test]
     fn counts_uses_covering_segments_meta_index_and_matches_vectors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let mut store = Store::open(dir.path(), MAIN_FILE).unwrap();
         let a = store
             .insert(&Candidate { path: "/a/doc.txt".into(), kind: FileKind::Doc, size: 10, mtime: 1.0, inode: 1, device: 1 })

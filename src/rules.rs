@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn typescript_is_not_video_but_a_real_transport_stream_is() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let script = dir.path().join("app.ts");
         fs::write(&script, "export const x = 1;\n".repeat(50)).unwrap();
         assert_eq!(classify(&script, &IndexOptions::default()), Classification::Skip("code or data file".into()));

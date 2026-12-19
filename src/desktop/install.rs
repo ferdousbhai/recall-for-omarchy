@@ -500,7 +500,7 @@ mod tests {
     use super::*;
     #[test]
     fn the_launcher_entry_is_translated_from_the_panel_catalogs() {
-        let catalogs = tempfile::tempdir().unwrap();
+        let catalogs = recall::paths::tempdir().unwrap();
         let write = |name: &str, value: Value| fs::write(catalogs.path().join(name), value.to_string()).unwrap();
         write("en.json", json!({"desktop.name":"Recall","desktop.comment":"Search local files by meaning"}));
         write("da.json", json!({"desktop.name":"Recall","desktop.comment":"Søg i lokale filer efter mening"}));
@@ -523,8 +523,8 @@ mod tests {
     }
     #[test]
     fn the_panel_is_copied_with_its_catalogs_and_stale_ones_are_removed() {
-        let source = tempfile::tempdir().unwrap();
-        let plugin = tempfile::tempdir().unwrap();
+        let source = recall::paths::tempdir().unwrap();
+        let plugin = recall::paths::tempdir().unwrap();
         fs::create_dir(source.path().join("i18n")).unwrap();
         fs::write(source.path().join("Panel.qml"), "color: Commons.Color.menu.text").unwrap();
         fs::write(source.path().join("i18n/en.json"), "{\"a\":\"Color.menu\"}").unwrap();
@@ -538,7 +538,7 @@ mod tests {
     }
     #[test]
     fn shell_json_migration_renames_in_place_and_deduplicates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = recall::paths::tempdir().unwrap();
         let path = dir.path().join("shell.json");
         let before = json!({
             "bar": {
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn skill_refresh_requires_explicit_opt_in_and_refuses_symlinks_and_unmanaged_dirs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = recall::paths::tempdir().unwrap();
         let home = dir.path();
         let shared = home.join(".agents/skills/recall");
         fs::create_dir_all(&shared).unwrap();
@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), SKILL);
 
         // 4. Symlink skill directory is never followed on refresh or install.
-        let sym_home = tempfile::tempdir().unwrap();
+        let sym_home = recall::paths::tempdir().unwrap();
         let outside = sym_home.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("SKILL.md"), "outside\n").unwrap();

@@ -7,11 +7,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use quick_xml::{Reader, events::Event};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod office;
+mod xml;
+mod zip;
 use office::{Archive, CellType, Rows};
+use xml::{Event, XmlReader};
 
 use crate::model::IndexOptions;
 use crate::rules;
@@ -123,13 +125,14 @@ fn relationships(archive: &mut Archive, part: &str) -> HashMap<String, (String, 
     let (folder, name) = part.rsplit_once('/').unwrap_or(("", part));
     let rels = if folder.is_empty() { format!("_rels/{name}.rels") } else { format!("{folder}/_rels/{name}.rels") };
     let Ok(xml) = archive.xml(&rels) else { return Default::default() };
-    let mut reader = Reader::from_str(&xml);
+    let mut reader = XmlReader::from_str(&xml);
+    let mut buf = Vec::new();
     let mut out = HashMap::new();
-    while let Ok(event) = reader.read_event() {
+    while let Ok(event) = reader.next_event(&mut buf) {
         match event {
-            Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "Relationship" => {
-                if let (Some(id), Some(target)) = (office::attr(&tag, "Id"), office::attr(&tag, "Target")) {
-                    let kind = office::attr(&tag, "Type").unwrap_or_default();
+            Event::Start(tag) | Event::Empty(tag) if tag.name() == "Relationship" => {
+                if let (Some(id), Some(target)) = (tag.attr("Id"), tag.attr("Target")) {
+                    let kind = tag.attr("Type").unwrap_or_default();
                     out.insert(id, (resolve(folder, &target), kind));
                 }
             }
@@ -177,11 +180,12 @@ fn slides(path: &Path) -> Result<String> {
     let presentation = archive.xml("ppt/presentation.xml")?;
     let rels = relationships(&mut archive, "ppt/presentation.xml");
     let mut order = Vec::new();
-    let mut reader = Reader::from_str(&presentation);
-    while let Ok(event) = reader.read_event() {
+    let mut reader = XmlReader::from_str(&presentation);
+    let mut buf = Vec::new();
+    while let Ok(event) = reader.next_event(&mut buf) {
         match event {
-            Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "p:sldId" => {
-                if let Some(member) = office::attr(&tag, "r:id").and_then(|id| rels.get(&id).map(|(m, _)| m.clone())) {
+            Event::Start(tag) | Event::Empty(tag) if tag.name() == "p:sldId" => {
+                if let Some(member) = tag.attr("r:id").and_then(|id| rels.get(&id).map(|(m, _)| m.clone())) {
                     order.push(member);
                 }
             }
@@ -262,15 +266,16 @@ fn spreadsheet(path: &Path, grapheme_cap: usize) -> Result<ExtractedText> {
     };
     let dates = date_styles(&mut archive);
     let mut sheets = Vec::new();
-    let mut reader = Reader::from_str(&workbook);
-    while let Ok(event) = reader.read_event() {
+    let mut reader = XmlReader::from_str(&workbook);
+    let mut buf = Vec::new();
+    while let Ok(event) = reader.next_event(&mut buf) {
         match event {
-            Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "sheet" => {
-                if office::attr(&tag, "state").is_some_and(|state| state != "visible") {
+            Event::Start(tag) | Event::Empty(tag) if tag.name() == "sheet" => {
+                if tag.attr("state").is_some_and(|state| state != "visible") {
                     continue;
                 }
-                if let Some((member, _)) = office::attr(&tag, "r:id").and_then(|id| rels.get(&id).cloned()) {
-                    sheets.push((office::attr(&tag, "name").unwrap_or_default(), member));
+                if let Some((member, _)) = tag.attr("r:id").and_then(|id| rels.get(&id).cloned()) {
+                    sheets.push((tag.attr("name").unwrap_or_default(), member));
                 }
             }
             Event::Eof => break,
@@ -441,14 +446,15 @@ fn date_styles(archive: &mut Archive) -> HashSet<usize> {
     let mut formats: HashSet<u32> = (14..=22).chain(45..=47).collect();
     let mut cell_xfs = Vec::new();
     let mut in_cell_xfs = false;
-    let mut reader = Reader::from_str(&xml);
-    while let Ok(event) = reader.read_event() {
+    let mut reader = XmlReader::from_str(&xml);
+    let mut buf = Vec::new();
+    while let Ok(event) = reader.next_event(&mut buf) {
         match &event {
             Event::Start(tag) | Event::Empty(tag) => {
                 let is_start = matches!(event, Event::Start(_));
-                match tag.name().as_ref() {
+                match tag.name() {
                     "numFmt" => {
-                        if let (Some(id), Some(code)) = (office::attr(tag, "numFmtId"), office::attr(tag, "formatCode")) {
+                        if let (Some(id), Some(code)) = (tag.attr("numFmtId"), tag.attr("formatCode")) {
                             if is_date_format(&code) {
                                 if let Ok(id) = id.parse() {
                                     formats.insert(id);
@@ -458,12 +464,12 @@ fn date_styles(archive: &mut Archive) -> HashSet<usize> {
                     }
                     "cellXfs" if is_start => in_cell_xfs = true,
                     "xf" if in_cell_xfs => {
-                        cell_xfs.push(office::attr(tag, "numFmtId").and_then(|id| id.parse::<u32>().ok()));
+                        cell_xfs.push(tag.attr("numFmtId").and_then(|id| id.parse::<u32>().ok()));
                     }
                     _ => {}
                 }
             }
-            Event::End(tag) if tag.name().as_ref() == "cellXfs" => in_cell_xfs = false,
+            Event::End("cellXfs") => in_cell_xfs = false,
             Event::Eof => break,
             _ => {}
         }
@@ -1109,7 +1115,7 @@ mod tests {
 
     #[test]
     fn utf16_decoding_keeps_byte_order_and_ignores_an_incomplete_unit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let path = dir.path().join("utf16.txt");
         for little in [true, false] {
             let mut bytes = if little { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };

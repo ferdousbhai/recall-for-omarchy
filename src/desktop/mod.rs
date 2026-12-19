@@ -3,8 +3,8 @@ mod install;
 mod lastbook;
 mod shared;
 mod watcher;
-use anyhow::{bail, Context, Result};
-use recall::{model_files, paths, sources};
+use recall::error::{Context, Error, Result};
+use recall::{bail, model_files, paths, sources};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -183,11 +183,11 @@ impl std::fmt::Display for Failure {
     }
 }
 impl std::error::Error for Failure {}
-fn failure(kind: &'static str, message: impl Into<String>) -> anyhow::Error {
+fn failure(kind: &'static str, message: impl Into<String>) -> Error {
     Failure { kind, message: message.into() }.into()
 }
 /// An argument error.
-fn usage(message: impl Into<String>) -> anyhow::Error {
+fn usage(message: impl Into<String>) -> Error {
     failure("usage", message)
 }
 const UNAVAILABLE: &str = "Search service unavailable; start recall-for-omarchy.service";
@@ -249,7 +249,7 @@ pub(super) fn read_json(reader: &mut impl BufRead, limit: usize) -> Result<Value
 /// Omarchy's command contract: stdout carries only what succeeded, and a failure is one JSON object on stderr,
 /// `{"error": message, "kind": kind}`, with exit status 1. The object is what the output format calls for (JSON by
 /// default), and a person at a terminal still reads the message in it.
-pub fn report(error: &anyhow::Error) -> i32 {
+pub fn report(error: &Error) -> i32 {
     let kind = error.chain().find_map(|cause| cause.downcast_ref::<Failure>()).map_or("failed", |failure| failure.kind);
     eprintln!("{}", json!({"error": format!("{error:#}"), "kind": kind}));
     1
@@ -1416,7 +1416,7 @@ mod tests {
     }
     #[test]
     fn open_actions_reject_files_outside_scope_before_launching() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = recall::paths::tempdir().unwrap();
         let file = dir.path().join("x");
         fs::write(&file, "data").unwrap();
         assert!(open_hit(&json!({"path":file}), &defaults(), false).is_err());
@@ -1428,7 +1428,7 @@ mod scope_tests {
     use super::*;
     #[test]
     fn extensions_and_symlink_escapes_respect_the_current_selection() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = recall::paths::tempdir().unwrap();
         let inside = directory.path().join("inside");
         fs::create_dir(&inside).unwrap();
         let text = inside.join("notes.txt");

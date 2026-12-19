@@ -9,12 +9,12 @@ use std::{
 };
 
 struct Fixture {
-    dir: tempfile::TempDir,
+    dir: recall::paths::TempDir,
     child: Child,
 }
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = recall::paths::tempdir().unwrap();
         fs::copy(env!("CARGO_BIN_EXE_recall"), dir.path().join("recall")).unwrap();
         fs::create_dir_all(dir.path().join("config/recall")).unwrap();
         fs::create_dir(dir.path().join("models")).unwrap();

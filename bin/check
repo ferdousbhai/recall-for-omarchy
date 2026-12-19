@@ -210,7 +210,7 @@ else
         $1 !~ /^#/ { for (i = 2; i <= NF; i++) if ($i == group) printf "%s %s", (n++ ? "," : ""), $1 }' <<< "$rules")"
     fi
   done
-  echo "run  always: bash -n on the scripts, tests/check_changed_test.sh, tests/install_command_test.sh, tests/release_security_test.py, no symbolic links"
+  echo "run  always: bash -n on the scripts, tests/check_changed_test.sh, tests/install_command_test.sh, tests/release_security_test.py, Cargo.lock crate budget, no symbolic links"
 fi
 if (( list )); then
   # For ci.yml: each group as a step output, and the decision in the job's summary, so a job that passed over its
@@ -271,6 +271,13 @@ done
 # path, so this runs whatever changed.)
 links=$(git ls-files -s 2>/dev/null | awk '$1 == 120000 { sub(/^[^\t]*\t/, ""); print }') || links=""
 [[ -z $links ]] || { printf 'A symbolic link in the repository stops `omarchy plugin add`; make it a file or remove it:\n%s\n' "$links" >&2; exit 1; }
+# Guard the supply-chain footprint: fail if Cargo.lock grows past the external-crate budget.
+max_external_crates=42
+external_crates=$(python3 -c 'import tomllib; print(sum(1 for p in tomllib.load(open("Cargo.lock", "rb")).get("package", []) if "source" in p))')
+(( external_crates <= max_external_crates )) || {
+  echo "Cargo.lock has $external_crates external crates (budget: $max_external_crates); justify or raise max_external_crates in bin/check" >&2
+  exit 1
+}
 failed=0
 wait "$install_command" || failed=1
 cat "$work/install_command"

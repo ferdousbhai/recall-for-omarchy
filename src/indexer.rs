@@ -13,7 +13,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use anyhow::Result;
+use crate::error::{Error, Result};
 
 use crate::code;
 use crate::crawler::{self, CrawlReport};
@@ -51,7 +51,7 @@ impl fmt::Display for IndexerError {
 impl std::error::Error for IndexerError {}
 
 /// Errors that stop a run (the files stay pending), rather than fail one file.
-fn stops_the_run(error: &anyhow::Error) -> bool {
+fn stops_the_run(error: &Error) -> bool {
     error.downcast_ref::<WorkerError>().is_some() || error.downcast_ref::<IndexerError>().is_some()
 }
 

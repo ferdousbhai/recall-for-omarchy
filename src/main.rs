@@ -6,7 +6,8 @@ mod cli;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
-use anyhow::{anyhow, bail, Result};
+use recall::{bail, format_err};
+use recall::error::Result;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -346,7 +347,7 @@ struct Row {
 }
 
 fn evaluate(args: &Arguments) -> Result<()> {
-    let file = args.positional.first().ok_or_else(|| anyhow!("which eval file?"))?;
+    let file = args.positional.first().ok_or_else(|| format_err!("which eval file?"))?;
     let eval: EvalFile = serde_json::from_slice(&std::fs::read(paths::expand(file))?)?;
     let base = paths::expand(&eval.base).to_string_lossy().into_owned();
     // "code: …" queries search the code index (with its prompt), the others the main one.

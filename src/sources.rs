@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn the_file_is_the_user_s_alone_and_nothing_else_is_written() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let dir = dir.path();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         // Made by the first command: the user's alone, whatever the umask; then added to.
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn each_file_a_command_showed_is_a_line_added_to_the_file() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::paths::tempdir().unwrap();
         let file = directory.path().join("sources.jsonl");
         let home = paths::home();
         let ferry = home.join("Documents/Trips/ferry.pdf").to_string_lossy().into_owned();
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn only_the_first_files_shown_are_said() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::paths::tempdir().unwrap();
         let file = directory.path().join("sources.jsonl");
         say_to(&file, How::Listed, (0..200).map(|number| item(&format!("/srv/{}.txt", number / 2), None, "")));
         assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), FILES);
@@ -244,7 +244,7 @@ mod tests {
         say_where(None, How::Listed, unread());
         say_where(Some(OsString::new()), How::Listed, unread());
         // A file that cannot be written is not an error either.
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::paths::tempdir().unwrap();
         say_where(Some(directory.path().join("missing/sources.jsonl").into()), How::Read, [item("/srv/a.txt", None, "")]);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }

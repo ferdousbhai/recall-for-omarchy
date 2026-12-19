@@ -14,8 +14,8 @@ use recall::store::{Store, MAIN_FILE};
 use recall::tools;
 
 /// A temporary folder by its real path, as crawls report it.
-fn folder() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+fn folder() -> (recall::paths::TempDir, PathBuf) {
+    let dir = recall::paths::tempdir().unwrap();
     let real = dir.path().canonicalize().unwrap();
     (dir, real)
 }
@@ -177,14 +177,8 @@ fn poppler_reads_pages_and_title() {
 
 /// A real deflated Office archive; fixtures don't depend on a system zip tool.
 fn zipped(base: &Path, name: &str, members: &[(&str, &str)]) -> PathBuf {
-    use std::io::Write;
     let out = base.join(name);
-    let mut archive = zip::ZipWriter::new(std::fs::File::create(&out).unwrap());
-    for (member, text) in members {
-        archive.start_file(*member, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
-        archive.write_all(text.as_bytes()).unwrap();
-    }
-    archive.finish().unwrap();
+    common::write_zip(&out, true, members);
     out
 }
 

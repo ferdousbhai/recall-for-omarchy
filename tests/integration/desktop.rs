@@ -8,12 +8,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 const CLI: &str = env!("CARGO_BIN_EXE_recall");
 struct Fixture {
-    dir: tempfile::TempDir,
+    dir: recall::paths::TempDir,
     daemon: Option<Child>,
 }
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = recall::paths::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("config/recall")).unwrap();
         fs::write(dir.path().join("config/recall/settings.json"),json!({"roots":[],"code_roots":[],"index_directory":dir.path().join("index"),"models_directory":dir.path().join("models")}).to_string()).unwrap();
         Self { dir, daemon: None }

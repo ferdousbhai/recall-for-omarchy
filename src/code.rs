@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn place_in_its_repo() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let folder = dir.path().canonicalize().unwrap();
         let repo = folder.join("billing");
         std::fs::create_dir_all(repo.join(".git")).unwrap();

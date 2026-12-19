@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use recall::{bail, format_err};
+use recall::error::Result;
 use serde_json::{json, Value};
 
 use recall::embed::Embedder;
@@ -229,7 +230,7 @@ impl Service {
                 Ok(json!({"ok": true}))
             }
             Some("quit") => Ok(json!({"ok": true})),
-            op => Err(anyhow!("unknown op {}", op.unwrap_or("nil"))),
+            op => Err(format_err!("unknown op {}", op.unwrap_or("nil"))),
         }
     }
 
@@ -303,12 +304,12 @@ impl Service {
 
     fn text(&mut self, request: &Value) -> Result<Value> {
         let code = request["code"].as_bool().unwrap_or(false);
-        let segment = request["segment"].as_i64().ok_or_else(|| anyhow!("which segment?"))?;
+        let segment = request["segment"].as_i64().ok_or_else(|| format_err!("which segment?"))?;
         let context = match request.get("context").filter(|v| !v.is_null()) {
             None => 0usize,
             Some(v) => {
-                let n = v.as_u64().ok_or_else(|| anyhow!("Invalid context"))?;
-                usize::try_from(n).map_err(|_| anyhow!("Invalid context"))?
+                let n = v.as_u64().ok_or_else(|| format_err!("Invalid context"))?;
+                usize::try_from(n).map_err(|_| format_err!("Invalid context"))?
             }
         };
         let searcher = if code { self.code_searcher_if_any()? } else { self.main_searcher()? };
@@ -338,7 +339,7 @@ impl Service {
             reply["loc_end"] = end.into();
         }
         if serde_json::to_vec(&reply)?.len() + 1 > shared::MAX_RESPONSE_BYTES {
-            anyhow::bail!(
+            bail!(
                 "Response exceeds {} byte limit; use a smaller --context or `recall segments`",
                 shared::MAX_RESPONSE_BYTES
             );
@@ -348,7 +349,7 @@ impl Service {
 
     fn segments(&mut self, request: &Value) -> Result<Value> {
         let code = request["code"].as_bool().unwrap_or(false);
-        let path = request["path"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("which path?"))?;
+        let path = request["path"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| format_err!("which path?"))?;
         let from = request["from"].as_f64();
         let to = request["to"].as_f64();
         let limit = request["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
@@ -393,9 +394,9 @@ impl Service {
         let limit = match request.get("limit").filter(|v| !v.is_null()) {
             None => searcher::FILES_DEFAULT_LIMIT,
             Some(v) => {
-                let n = v.as_u64().ok_or_else(|| anyhow!("Invalid limit"))?;
+                let n = v.as_u64().ok_or_else(|| format_err!("Invalid limit"))?;
                 if !(1..=searcher::FILES_MAX_LIMIT as u64).contains(&n) {
-                    anyhow::bail!("limit must be between 1 and {}", searcher::FILES_MAX_LIMIT);
+                    bail!("limit must be between 1 and {}", searcher::FILES_MAX_LIMIT);
                 }
                 n as usize
             }
@@ -403,8 +404,8 @@ impl Service {
         let offset = match request.get("offset").filter(|v| !v.is_null()) {
             None => 0usize,
             Some(v) => {
-                let n = v.as_u64().ok_or_else(|| anyhow!("Invalid offset"))?;
-                usize::try_from(n).map_err(|_| anyhow!("Invalid offset"))?
+                let n = v.as_u64().ok_or_else(|| format_err!("Invalid offset"))?;
+                usize::try_from(n).map_err(|_| format_err!("Invalid offset"))?
             }
         };
         let available = if code { self.code_searcher_if_any()?.is_some() } else { self.main_searcher()?.is_some() };
@@ -455,7 +456,7 @@ impl Service {
             Err(error) => {
                 let message = error.to_string();
                 self.fail_encoder(error);
-                anyhow::bail!("{message}");
+                bail!("{message}");
             }
         };
         let Some(query_vector) = vectors.first() else { return Ok(json!({"scores": []})) };
@@ -614,7 +615,7 @@ mod tests {
 
     #[test]
     fn idle_timeout_releases_loaded_vectors_without_an_encoder() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = recall::paths::tempdir().unwrap();
         let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
         let id = store
             .insert(&Candidate {

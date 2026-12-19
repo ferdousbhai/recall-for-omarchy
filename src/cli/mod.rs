@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use recall::{bail, format_err};
+use recall::error::Result;
 use serde_json::Value;
 
 use recall::embed::{Embedder, WorkerError};
@@ -133,7 +134,7 @@ impl Arguments {
         list.split(',')
             .map(|name| {
                 FileKind::parse(name.trim()).ok_or_else(|| {
-                    anyhow::anyhow!("unknown kind {name}; use screenshot, image, pdf, doc, audio, video")
+                    format_err!("unknown kind {name}; use screenshot, image, pdf, doc, audio, video")
                 })
             })
             .collect::<Result<HashSet<_>>>()

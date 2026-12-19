@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn local_ai_vram_tight_detects_active_gpu_models_below_floor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let status = dir.path().join("status.json");
         // Missing file -> false.
         assert!(!local_ai_vram_tight_at(&status));

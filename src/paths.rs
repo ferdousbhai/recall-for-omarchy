@@ -2,6 +2,9 @@
 //! has it.
 
 use std::env;
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +15,40 @@ pub fn unique_name() -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     format!("{:x}-{:x}-{:x}", std::process::id(), nanos, seq)
+}
+
+/// A private temporary directory removed automatically on drop.
+#[derive(Debug)]
+pub struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Atomically creates a unique, mode-0700 temporary directory inside `std::env::temp_dir()`.
+pub fn tempdir() -> io::Result<TempDir> {
+    let base = env::temp_dir();
+    let mut builder = DirBuilder::new();
+    builder.mode(0o700);
+    for _ in 0..64 {
+        let path = base.join(format!("recall-tmp-{}", unique_name()));
+        match builder.create(&path) {
+            Ok(()) => return Ok(TempDir { path }),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not create unique temporary directory"))
 }
 
 pub fn home() -> PathBuf {
@@ -67,4 +104,22 @@ pub fn standardize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn tempdir_is_private_unique_and_cleaned_on_drop() {
+        let a = tempdir().unwrap();
+        let b = tempdir().unwrap();
+        assert_ne!(a.path(), b.path());
+        assert_eq!(fs::metadata(a.path()).unwrap().permissions().mode() & 0o777, 0o700);
+        let kept_path = a.path().to_path_buf();
+        fs::write(kept_path.join("probe"), b"ok").unwrap();
+        drop(a);
+        assert!(!kept_path.exists());
+    }
 }

@@ -352,7 +352,7 @@ mod tests {
         if tools::path("ffmpeg").is_none() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let clip = dir.path().join("clip.mp4");
         let made = tools::run(
             "ffmpeg",
@@ -378,7 +378,7 @@ mod tests {
         if tools::path("ffmpeg").is_none() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::paths::tempdir().unwrap();
         let clip = dir.path().join("note.mp4");
         let made = tools::run(
             "ffmpeg",
