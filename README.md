@@ -1,28 +1,12 @@
-# Recall
+# Recall for Omarchy
 
-Offline semantic + exact-text search for local documents, screenshots, photos, audio, video, and source code on Linux. Runs EmbeddingGemma 2 locally via llama.cpp (Vulkan GPU with CPU fallback) with an Omarchy QML panel, a JSON CLI, and an embedded coding-agent skill. File contents, OCR text, and vectors never leave the machine.
+Offline Spotlight and semantic search for [Omarchy](https://omarchy.org) and Arch Linux: search photos, screenshots, PDFs, Office files, audio, video, and source code by meaning or exact text. Runs EmbeddingGemma 2 locally via llama.cpp (Vulkan GPU with CPU fallback) with an Omarchy search panel, a JSON CLI, and an embedded agent skill. File contents, OCR text, and vectors never leave your machine.
 
 ![Recall finding a contract clause, a scanned receipt and a moment in a recording from a short description of each](docs/demo.gif)
 
-## Codebase index
-
-| Path | Owns |
-|---|---|
-| `src/main.rs`, `src/desktop/` | `recall` CLI, `daemon.rs` (Unix socket, power/idle policy, downloads), `lastbook.rs` (automatic Lastbook federated search), `watcher.rs` (incremental inotify), `install.rs` (`recall setup`), `shared.rs` (shared inference socket API) |
-| `src/cli/` | `recall-engine` workers (`serve.rs` queries, `index_service.rs` indexing, `worker.rs` llama.cpp inference) |
-| `src/searcher.rs`, `src/vectors.rs` | Hybrid FTS5 + 4-row tiled SIMD fp16 vector search |
-| `src/store.rs`, `src/indexer.rs`, `src/crawler.rs`, `src/rules.rs` | SQLite index/FTS5 schema, incremental indexing, directory crawl + project-marker detection |
-| `src/text.rs`, `src/code.rs`, `src/docs.rs`, `src/docs/office.rs`, `src/pdf.rs`, `src/ocr.rs`, `src/media.rs`, `src/image.rs` | Text/code/PDF/Office extraction, system Tesseract OCR, FFmpeg media chunking |
-| `src/model_files.rs`, `src/llama.rs`, `src/embed.rs` | Pinned Hugging Face cache layout, SHA-256 verification, llama.cpp bindings |
-| `src/sources.rs` | `GHOST_SOURCES` hit reporting |
-| `omarchy/plugin/` | QML search panel, settings form, bar widget, and `i18n/<code>.json` catalogs (`manifest.json` at repo root mirrors `omarchy/plugin/manifest.json` for `omarchy plugin add`) |
-| `omarchy/skills/recall/SKILL.md` | Agent skill compiled into `recall` via `include_str!` |
-| `docs/shared-inference.md` | Shared Hugging Face model cache + Unix socket `records.search` API for sibling apps |
-| `omarchy/README.md` | Runtime architecture, source build, OCR/Office limits, and uninstall steps |
-
 ## Install
 
-Omarchy / Arch Linux (`x86_64`, `aarch64`):
+On Omarchy and Arch Linux (`x86_64`, `aarch64`):
 
 ```bash
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
@@ -81,6 +65,22 @@ recall skill install
 
 Commands print JSON on stdout (exit `0`) or `{"error": ..., "kind": "usage"|"unavailable"|"service"|"failed"}` on stderr (exit `1`). Audio hits return time intervals, not transcripts.
 
+## Codebase index
+
+| Path | Owns |
+|---|---|
+| `src/main.rs`, `src/desktop/` | `recall` CLI, `daemon.rs` (Unix socket, power/idle policy, downloads), `lastbook.rs` (automatic Lastbook federated search), `watcher.rs` (incremental inotify), `install.rs` (`recall setup`), `shared.rs` (shared inference socket API) |
+| `src/cli/` | `recall-engine` workers (`serve.rs` queries, `index_service.rs` indexing, `worker.rs` llama.cpp inference) |
+| `src/searcher.rs`, `src/vectors.rs` | Hybrid FTS5 + 4-row tiled SIMD fp16 vector search |
+| `src/store.rs`, `src/indexer.rs`, `src/crawler.rs`, `src/rules.rs` | SQLite index/FTS5 schema, incremental indexing, directory crawl + project-marker detection |
+| `src/text.rs`, `src/code.rs`, `src/docs.rs`, `src/docs/office.rs`, `src/pdf.rs`, `src/ocr.rs`, `src/media.rs`, `src/image.rs` | Text/code/PDF/Office extraction, system Tesseract OCR, FFmpeg media chunking |
+| `src/model_files.rs`, `src/llama.rs`, `src/embed.rs` | Pinned Hugging Face cache layout, SHA-256 verification, llama.cpp bindings |
+| `src/sources.rs` | `GHOST_SOURCES` hit reporting |
+| `omarchy/plugin/` | QML search panel, settings form, bar widget, and `i18n/<code>.json` catalogs (`manifest.json` at repo root mirrors `omarchy/plugin/manifest.json` for `omarchy plugin add`) |
+| `omarchy/skills/recall/SKILL.md` | Agent skill compiled into `recall` via `include_str!` |
+| `docs/shared-inference.md` | Shared Hugging Face model cache + Unix socket `records.search` API for sibling apps |
+| `omarchy/README.md` | Runtime architecture, source build, OCR/Office limits, and uninstall steps |
+
 ## Build and check
 
 ```bash
@@ -98,3 +98,13 @@ bin/build-packages "$(uname -m)"  # native Arch package into dist/<arch>
 ## Credits and license
 
 Forked from [Recall by pdstn12](https://github.com/pdstn12/Recall) (MIT; see `LICENSE` and `THIRD_PARTY_NOTICES.md`). Adds the native Rust CLI/coordinator, QML Omarchy panel/settings, shared inference API, agent skill, packaging, and ARM fixes.
+
+## More Linux & Omarchy apps
+
+All native Linux and Omarchy apps live at [ferdousbhai.com](https://ferdousbhai.com):
+
+- [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy): native GTK4 apps and CLI for Apple Notes, Photos, Find My, Reminders, Mail, Calendar, Contacts, and iCloud Drive.
+- [Omacloud](https://github.com/ferdousbhai/omacloud): encrypted backup, sync, and machine migration for Linux files, dotfiles, settings, and packages.
+- [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, and Signal in one GTK4 app with a Screener, local plaintext folders, and CLIs.
+- [Cloudmail](https://github.com/ferdousbhai/cloudmail): private custom-domain email with a Screener, native desktop app, web PWA, and CLI on Cloudflare.
+- [Ghost](https://github.com/ferdousbhai/ghost): personal desktop assistant over your local mail, chats, calendar, notes, and files.
