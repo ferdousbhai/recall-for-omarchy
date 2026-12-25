@@ -364,7 +364,7 @@ impl Service {
         let p = Path::new(&found.path);
         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
         let folder = p.parent().unwrap_or(Path::new("")).to_string_lossy().to_string();
-        Ok(json!({
+        let mut reply = json!({
             "found": true,
             "path": found.path,
             "name": name,
@@ -376,7 +376,11 @@ impl Service {
             "code": code,
             "total": found.total,
             "segments": found.segments.iter().map(|seg| searcher::segment_row(seg, include_text)).collect::<Vec<_>>(),
-        }))
+        });
+        if found.truncated {
+            reply["truncated"] = json!(true);
+        }
+        Ok(reply)
     }
 
     fn files(&mut self, request: &Value) -> Result<Value> {

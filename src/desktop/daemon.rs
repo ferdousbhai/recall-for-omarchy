@@ -546,7 +546,15 @@ impl State {
                 } else {
                     self.request_sync();
                 }
-                Ok(json!({"ok":true}))
+                Ok(json!({
+                    "ok": true,
+                    "paused": paused,
+                    "hint": if paused {
+                        "Indexing paused (reversible). Resume with: recall resume"
+                    } else {
+                        "Indexing resumed. Pause anytime with: recall pause"
+                    }
+                }))
             }
             "search" => {
                 let query = value["query"].as_str().context("Missing query")?;
@@ -924,7 +932,7 @@ impl State {
                         let p = Path::new(&found.path);
                         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
                         let folder = p.parent().unwrap_or(Path::new("")).to_string_lossy().to_string();
-                        Ok(json!({
+                        let mut reply = json!({
                             "found": true,
                             "path": found.path,
                             "name": name,
@@ -936,7 +944,11 @@ impl State {
                             "code": code,
                             "total": found.total,
                             "segments": found.segments.iter().map(|seg| searcher::segment_row(seg, include_text)).collect::<Vec<_>>(),
-                        }))
+                        });
+                        if found.truncated {
+                            reply["truncated"] = json!(true);
+                        }
+                        Ok(reply)
                     }
                 }
             }

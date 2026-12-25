@@ -1844,3 +1844,142 @@ fn files_pagination_excludes_symlink_escapes_and_text_context_exceeds_10() {
     assert!(v2["error"].is_string(), "serve must reject invalid context instead of clamping: {v2}");
     let _ = serve.wait();
 }
+
+#[test]
+fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_tty_output() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut f = Fixture::new();
+
+    // 1. Help works across `help`, `--help`, `-h`, and `<cmd> --help` without ANSI escapes.
+    for help_args in [&["--help"][..], &["help"][..], &["search", "--help"][..], &["files", "-h"][..]] {
+        let out = f.command().args(help_args).output().unwrap();
+        assert!(out.status.success(), "{help_args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("Commands:") && !text.contains('\x1b'), "{help_args:?}: {text}");
+        assert!(out.stderr.is_empty());
+    }
+
+    // 2. Self-healing errors include `"hint"` with `Try:` and never write ANSI or stdout.
+    let expect_err = |args: &[&str], kind: &str, needle: &str| {
+        let out = f.command().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains('\x1b') && stderr.lines().count() == 1, "{args:?}: {stderr}");
+        let err: Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(err["kind"], kind, "{args:?}: {err}");
+        let hint = err["hint"].as_str().unwrap_or_else(|| panic!("missing hint for {args:?}: {err}"));
+        assert!(hint.contains(needle), "args={args:?} hint={hint:?} err={err}");
+    };
+    expect_err(&["status"], "unavailable", "Try: systemctl --user start recall-for-omarchy");
+    expect_err(&["list"], "usage", "Try: recall files --limit 20");
+    expect_err(&["find", "invoice"], "usage", "Try: recall search");
+    expect_err(&["show", "12"], "usage", "Try: recall text");
+    expect_err(&["read", "12"], "usage", "Try: recall text");
+    expect_err(&["query", "invoice"], "usage", "Try: recall search");
+    expect_err(&["search", "invoice", "-n", "5"], "usage", "--limit");
+    expect_err(&["files", "/tmp"], "usage", "Try: recall files --folder /tmp --limit 20");
+    expect_err(&["segments", "/tmp/a.pdf", "--pages", "1-3"], "usage", "--from");
+    expect_err(&["config", "set", "bogus_key", "true"], "usage", "Try: recall config");
+    expect_err(&["config", "set", "roots", "not-json"], "usage", "Try: recall config set roots");
+    expect_err(&["doctor", "extra"], "usage", "Try: recall doctor");
+
+    // 3. Seed 25 files (first file with 15 pages) to verify default bounded limits, truncation & empty states.
+    let root = fs::canonicalize(f.dir.path()).unwrap().join("docs");
+    fs::create_dir_all(&root).unwrap();
+    let mut config: Value = serde_json::from_slice(&fs::read(f.settings_path()).unwrap()).unwrap();
+    config["roots"] = json!([root]);
+    fs::write(f.settings_path(), config.to_string()).unwrap();
+
+    let store = recall::store::Store::open(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap();
+    let mut first_path = std::path::PathBuf::new();
+    for i in 0..25 {
+        let p = root.join(format!("doc_{i:02}.txt"));
+        fs::write(&p, format!("document number {i}")).unwrap();
+        if i == 0 {
+            first_path = p.clone();
+        }
+        let meta = fs::metadata(&p).unwrap();
+        let id = store
+            .insert(&recall::crawler::Candidate {
+                path: p.to_string_lossy().into_owned(),
+                kind: recall::model::FileKind::Doc,
+                size: meta.len() as i64,
+                mtime: meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9,
+                inode: meta.ino(),
+                device: meta.dev(),
+            })
+            .unwrap();
+        if i == 0 {
+            for page in 1..=15 {
+                store
+                    .add_segment(
+                        id,
+                        recall::model::SegmentKind::Page,
+                        recall::model::Modality::Text,
+                        Some(page as f64),
+                        None,
+                        None,
+                        Some(&format!("page body {page}")),
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        store.finish(id, "done", None, &recall::store::Info::new()).unwrap();
+    }
+    drop(store);
+
+    f.start();
+
+    let run = |args: &[&str]| -> Value {
+        let out = f.command().args(args).output().unwrap();
+        assert!(out.status.success(), "args={args:?} stderr={}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.is_empty() && !stdout.contains('\x1b'), "{args:?}: {stdout}");
+        serde_json::from_str(&stdout).unwrap()
+    };
+
+    // Default `recall files` bounds to 20 of 25 with explicit pagination cue.
+    let files = run(&["files", "--sort", "path"]);
+    assert_eq!(files["total"], 25);
+    assert_eq!(files["files"].as_array().unwrap().len(), 20);
+    assert_eq!(files["truncated"], true);
+    assert_eq!(files["next_offset"], 20);
+    assert!(files["hint"].as_str().unwrap().contains("--offset 20"), "{files}");
+
+    // Default `recall segments --text` bounds to 10 of 15 with next page-range hint.
+    let segs = run(&["segments", first_path.to_str().unwrap(), "--text"]);
+    assert_eq!(segs["total"], 15);
+    assert_eq!(segs["segments"].as_array().unwrap().len(), 10);
+    assert_eq!(segs["truncated"], true);
+    assert!(segs["hint"].as_str().unwrap().contains("--from 11 --to 20 --text"), "{segs}");
+
+    // Empty search, empty files filter, missing text segment, and unindexed segments emit explicit hints.
+    let empty_search = run(&["search", "zzz_nonexistent_token_xyz", "--keyword-only"]);
+    assert!(empty_search["hits"].as_array().unwrap().is_empty());
+    assert!(empty_search["hint"].as_str().unwrap().contains("No matches (0)"), "{empty_search}");
+
+    let empty_files = run(&["files", "--kind", "video"]);
+    assert_eq!(empty_files["total"], 0);
+    assert!(empty_files["hint"].as_str().unwrap().contains("No indexed files match (0)"), "{empty_files}");
+
+    let missing_text = run(&["text", "999999"]);
+    assert!(missing_text["text"].is_null());
+    assert!(missing_text["hint"].as_str().unwrap().contains("Try: recall search"), "{missing_text}");
+
+    let missing_segs = run(&["segments", "/tmp/does-not-exist-recall.pdf"]);
+    assert_eq!(missing_segs["found"], false);
+    assert!(missing_segs["hint"].as_str().unwrap().contains("recall files"), "{missing_segs}");
+
+    // Reversible controls (`pause`/`resume`) and `--json` no-op on zero-arg commands.
+    let paused = run(&["pause", "--json"]);
+    assert_eq!(paused["paused"], true);
+    assert!(paused["hint"].as_str().unwrap().contains("recall resume"), "{paused}");
+    let resumed = run(&["resume", "--json"]);
+    assert_eq!(resumed["paused"], false);
+    assert!(resumed["hint"].as_str().unwrap().contains("recall pause"), "{resumed}");
+    assert!(run(&["status", "--json"]).get("roots").is_some());
+    assert!(run(&["config", "--json"]).get("roots").is_some());
+}

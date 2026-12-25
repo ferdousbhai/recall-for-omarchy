@@ -103,6 +103,7 @@ pub struct FileSegments {
     pub size: i64,
     pub info: Info,
     pub total: usize,
+    pub truncated: bool,
     pub segments: Vec<SegmentItem>,
 }
 
@@ -251,7 +252,7 @@ pub struct SearchHit {
 }
 
 /// Default and maximum page sizes for `recall files` (shared across CLI, daemon, and `serve`).
-pub const FILES_DEFAULT_LIMIT: usize = 50;
+pub const FILES_DEFAULT_LIMIT: usize = 20;
 pub const FILES_MAX_LIMIT: usize = 200;
 
 /// How much finding the query's words counts against meaning (`search`). Code's words count for less: they're
@@ -2063,7 +2064,7 @@ pub fn file_segments(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let total = all.len();
-    let segments: Vec<SegmentItem> = all
+    let mut segments: Vec<SegmentItem> = all
         .into_iter()
         .filter(|seg| {
             if let Some(min_loc) = from {
@@ -2078,9 +2079,10 @@ pub fn file_segments(
             }
             true
         })
-        .take(limit)
         .collect();
-    Ok(Some(FileSegments { path: stored_path, kind, modified, size, info, total, segments }))
+    let truncated = segments.len() > limit;
+    segments.truncate(limit);
+    Ok(Some(FileSegments { path: stored_path, kind, modified, size, info, total, truncated, segments }))
 }
 
 /// Lists indexed files with root/skip/extension scope, sort, and `LIMIT`/`OFFSET` pushed into SQL.
