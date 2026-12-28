@@ -129,7 +129,15 @@ pub(super) struct ZipArchive {
 
 impl ZipArchive {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        Self::new(File::open(path)?)
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(invalid("Office archive is not a regular file"));
+        }
+        Self::new(file)
     }
 
     pub(super) fn new(mut file: File) -> io::Result<Self> {

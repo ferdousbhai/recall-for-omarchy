@@ -162,7 +162,10 @@ struct FileStamp {
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
     Some(FileStamp {
         len: meta.len(),
         mtime_sec: meta.mtime(),
@@ -170,6 +173,52 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
         ino: meta.ino(),
         dev: meta.dev(),
     })
+}
+
+fn require_regular_file(path: &Path) -> std::result::Result<(), ExtractError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| ExtractError::Unreadable(error.to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(ExtractError::LeftOut("link or special file".into()));
+    }
+    Ok(())
+}
+
+/// Ensures `dir` exists as a private (mode 0700) real directory owned by this user, creating private ancestors
+/// below `$TMPDIR` without following symlinks or writing into another user's directory.
+fn create_private_scratch(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let uid = unsafe { libc::geteuid() };
+    let is_private_dir = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    let temp = std::env::temp_dir();
+    let mut ancestors = Vec::new();
+    let mut cur = dir;
+    while cur != temp {
+        ancestors.push(cur);
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    for folder in ancestors.into_iter().rev() {
+        match builder.create(folder) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !is_private_dir(folder) {
+                    return Err(std::io::Error::other(format!(
+                        "scratch directory {} is not a private directory owned by this user",
+                        folder.display()
+                    )));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 struct CachedDoc {
@@ -1422,6 +1471,7 @@ fn prepare_doc_one(
     doc_cache: &Mutex<DocChunkCache>,
 ) -> std::result::Result<ReadyDoc, ExtractError> {
     let path = Path::new(&file.path);
+    require_regular_file(path)?;
     let stamp = file_stamp(path);
     let cached = doc_cache
         .lock()
@@ -1496,7 +1546,7 @@ fn prepare(
     let kind = batch[0].kind;
     let read = (|| -> std::result::Result<Payload, ExtractError> {
         if let Some(dir) = &prepared.folder {
-            std::fs::create_dir_all(dir).map_err(|error| ExtractError::Unreadable(error.to_string()))?;
+            create_private_scratch(dir).map_err(|error| ExtractError::Unreadable(error.to_string()))?;
         }
         Ok(match kind {
             FileKind::Image | FileKind::Screenshot => {
@@ -1508,6 +1558,7 @@ fn prepare(
                 let results: Vec<PreparedImage> = pool.map(batch.clone(), move |file| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let path = Path::new(&file.path);
+                        require_regular_file(path)?;
                         let image = image::prepare(path, max_pixel, min_side, &folder, screenshot)?;
                         let ocr = if screenshot { ocr::text(path) } else { String::new() };
                         Ok((image, ocr))
@@ -1518,7 +1569,7 @@ fn prepare(
                 for (slot, item) in results.into_iter().enumerate() {
                     match item {
                         Ok((image, ocr)) => ready.push(ReadyImage { slot, image, ocr }),
-                        Err(error @ ExtractError::TooSmall(..)) => {
+                        Err(error @ (ExtractError::TooSmall(..) | ExtractError::LeftOut(_))) => {
                             prepared.outcomes.insert(slot, ("skipped".into(), Some(error.to_string())));
                         }
                         Err(error) => {
@@ -1530,6 +1581,7 @@ fn prepare(
             }
             FileKind::Pdf => {
                 let path = PathBuf::from(&batch[0].path);
+                require_regular_file(&path)?;
                 let folder = prepared.folder.as_ref().expect("pdf scratch folder");
                 // Long PDFs (books) get their first pages now and the rest after everything else.
                 let mut wanted = 0..0;
@@ -1576,12 +1628,14 @@ fn prepare(
             }
             FileKind::Audio => {
                 let path = PathBuf::from(&batch[0].path);
+                require_regular_file(&path)?;
                 let folder = prepared.folder.as_ref().expect("audio scratch folder");
                 let (pieces, duration) = media::audio_windows(&path, options.audio_window, options.audio_hop, folder)?;
                 Payload::Audio { pieces, duration }
             }
             FileKind::Video => {
                 let path = PathBuf::from(&batch[0].path);
+                require_regular_file(&path)?;
                 let folder = prepared.folder.as_ref().expect("video scratch folder");
                 let probe = media::Probe::of(&path)?;
                 let (keyframes, sound) = if probe.has_video && probe.has_audio {
@@ -1636,7 +1690,9 @@ fn prepare(
             }
             FileKind::Code => {
                 if batch.len() == 1 {
-                    let file = code::read(Path::new(&batch[0].path), options)?;
+                    let path = Path::new(&batch[0].path);
+                    require_regular_file(path)?;
+                    let file = code::read(path, options)?;
                     Payload::Codes(vec![ReadyCode { slot: 0, file }])
                 } else {
                     let items: Vec<(usize, FileRecord)> = batch.iter().cloned().enumerate().collect();
@@ -1644,7 +1700,9 @@ fn prepare(
                     let results: Vec<std::result::Result<ReadyCode, ExtractError>> =
                         pool.map(items, move |(slot, file)| {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let parsed = code::read(Path::new(&file.path), &opts)?;
+                                let path = Path::new(&file.path);
+                                require_regular_file(path)?;
+                                let parsed = code::read(path, &opts)?;
                                 Ok(ReadyCode { slot: *slot, file: parsed })
                             }))
                             .unwrap_or_else(|_| Err(ExtractError::Unreadable("reader crashed on this file".into())))
@@ -1695,5 +1753,39 @@ mod tests {
         let bounded = pdf_embed_input("giant", &giant);
         assert!(bounded.len() <= crate::shared::MAX_TEXT_BYTES);
         assert!(bounded.len() >= crate::shared::MAX_TEXT_BYTES - 16);
+    }
+
+    #[test]
+    fn scratch_directory_is_private_and_refuses_symlinks_and_world_readable_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = crate::paths::tempdir().unwrap();
+        let nested = base.path().join("parent/batch-1");
+        create_private_scratch(&nested).unwrap();
+        assert_eq!(std::fs::metadata(base.path().join("parent")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Pre-existing symlink or permissive directory is refused.
+        let target = base.path().join("real");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.path().join("symlink-scratch");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(create_private_scratch(&link.join("batch-1")).is_err());
+
+        let open = base.path().join("open-scratch");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(create_private_scratch(&open.join("batch-1")).is_err());
+    }
+
+    #[test]
+    fn require_regular_file_rejects_symlinks_swapped_after_crawl() {
+        let dir = crate::paths::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, "secret").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(require_regular_file(&real).is_ok());
+        assert!(matches!(require_regular_file(&link), Err(ExtractError::LeftOut(_))));
+        assert!(file_stamp(&link).is_none());
     }
 }

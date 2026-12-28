@@ -380,6 +380,12 @@ impl Service {
         if found.truncated {
             reply["truncated"] = json!(true);
         }
+        if serde_json::to_vec(&reply)?.len() + 1 > shared::MAX_RESPONSE_BYTES {
+            bail!(
+                "Response exceeds {} byte limit; use a smaller --limit or --from/--to range",
+                shared::MAX_RESPONSE_BYTES
+            );
+        }
         Ok(reply)
     }
 

@@ -107,7 +107,7 @@ impl Watcher {
         let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
             return;
         };
-        let mask = libc::IN_CLOSE_WRITE
+        let mut mask = libc::IN_CLOSE_WRITE
             | libc::IN_ATTRIB
             | libc::IN_MOVED_FROM
             | libc::IN_MOVED_TO
@@ -116,6 +116,9 @@ impl Watcher {
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF
             | libc::IN_ONLYDIR;
+        if !is_root {
+            mask |= libc::IN_DONT_FOLLOW;
+        }
         let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), name.as_ptr(), mask) };
         if wd < 0 {
             self.watch_incomplete = true;

@@ -69,9 +69,36 @@ fn split_long_line(line: &str, size: usize) -> Vec<String> {
 }
 
 pub fn read(path: &Path, options: &IndexOptions) -> Result<File> {
-    let data = std::fs::read(path).map_err(|error| ExtractError::Unreadable(error.to_string()))?;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let ext = rules::extension(path);
+    let byte_limit = if ext == "ipynb" {
+        options.max_notebook_bytes.max(0) as u64
+    } else {
+        options.max_code_bytes.max(0) as u64
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| ExtractError::Unreadable(error.to_string()))?;
+    if !file
+        .metadata()
+        .map_err(|error| ExtractError::Unreadable(error.to_string()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(ExtractError::LeftOut("link or special file".into()));
+    }
+    let mut data = Vec::new();
+    file.take(byte_limit.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|error| ExtractError::Unreadable(error.to_string()))?;
+    if data.len() as u64 > byte_limit {
+        return Err(ExtractError::LeftOut("too big to be written by hand".into()));
+    }
     let (repo, title) = place(&path.to_string_lossy());
-    if rules::extension(path) == "ipynb" {
+    if ext == "ipynb" {
         let cells = notebook_cells(&data)?;
         let text = cells.join("\n");
         // As for any code: more than this was written by a program (data pasted into a cell).
@@ -94,7 +121,7 @@ pub fn read(path: &Path, options: &IndexOptions) -> Result<File> {
         Ok(text) => text,
         Err(error) => error.into_bytes().iter().map(|byte| *byte as char).collect(),
     };
-    check(&text, rules::is_source_extension(&rules::extension(path)))?;
+    check(&text, rules::is_source_extension(&ext))?;
     Ok(File { pieces: lines(&text, options.code_stretch), title, repo, lines: line_count(&text), cells: None })
 }
 

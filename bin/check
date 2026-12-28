@@ -89,6 +89,7 @@ tests/release_security_test.py        none
 # Prose, pictures and what is run by hand: no check but tests/install_command_test.sh, which always runs, reads them.
 # (The package ships README.md, omarchy/README.md, LICENSE and THIRD_PARTY_NOTICES.md as they are.)
 README.md                             none
+AGENTS.md                             none
 LICENSE                               none
 THIRD_PARTY_NOTICES.md                none
 docs/*                                none

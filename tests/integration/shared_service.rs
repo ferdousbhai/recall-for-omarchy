@@ -190,6 +190,19 @@ fn protocol_errors_do_not_load_models_or_accept_ambiguous_records() {
     );
     assert!(f.rank("../escape", json!([]))["error"].is_string());
     assert!(f.rank("mail", json!([{"id":"a"},{"id":"a"}]))["error"].is_string());
+    // Reject non-regular media paths (e.g. directories) and NUL bytes without starting the worker.
+    assert!(
+        f.rank("photos", json!([{"id":"d","title":"dir","text":"","kind":"image","path":f.dir.path()}]))["error"]
+            .is_string()
+    );
+    assert!(
+        f.request(json!({"api":1,"op":"embed","kind":"image","inputs":[f.dir.path()]}))["error"]
+            .is_string()
+    );
+    assert!(
+        f.request(json!({"api":1,"op":"embed","kind":"audio","inputs":["relative.wav"]}))["error"]
+            .is_string()
+    );
     assert!(!f.dir.path().join("worker.log").exists());
     assert_eq!(f.rank("mail", json!([]))["hits"], json!([]));
 }

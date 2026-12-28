@@ -63,7 +63,7 @@ recall doctor
 recall skill install
 ```
 
-Commands print JSON on stdout (exit `0`) or `{"error": ..., "kind": "usage"|"unavailable"|"service"|"failed"}` on stderr (exit `1`). Audio hits return time intervals, not transcripts.
+Commands print JSON on stdout (exit `0`) or `{"error": ..., "kind": "usage"|"unavailable"|"service"|"failed", "hint": ...}` on stderr (exit `1`). Audio hits return time intervals, not transcripts.
 
 ## Codebase index
 

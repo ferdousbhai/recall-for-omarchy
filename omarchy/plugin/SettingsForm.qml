@@ -150,8 +150,6 @@ ScrollView {
     id: column
     width: form.availableWidth
     spacing: Style.space(10)
-    SectionTitle { text: strings.t("settings.title"); font.pixelSize: Style.font.heading }
-    Description { text: strings.t("settings.intro"); Layout.bottomMargin: Style.space(10) }
     SectionTitle { text: strings.t("settings.folders") }
     Description { text: strings.t("settings.foldersHelp") }
     PathInput { id: folders; placeholderText: "/home/you/Documents\n/home/you/Pictures" }

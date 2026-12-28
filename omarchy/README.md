@@ -15,7 +15,7 @@ recall ocr
 
 Gotchas:
 - Keep the checkout in a permanent path: launchers and the user service point directly to it. Re-running `recall setup` from either the package (`/usr/bin/recall`) or a checkout switches pointers cleanly without touching settings, indexes, or models.
-- Package installs live in `/usr/lib/recall-for-omarchy` + `/usr/bin/recall`. On `omarchy update`, post-upgrade restarts the user service for logged-in users, which updates each user's non-git panel copy and skill.
+- Package installs live in `/usr/lib/recall-for-omarchy` + `/usr/bin/recall`. On `omarchy update`, post-upgrade restarts the user service for logged-in users, which updates each user's non-git panel copy and opted-in skill.
 
 ## Runtime architecture and invariants
 
@@ -25,8 +25,8 @@ Gotchas:
 - **Paths**: Index at `$XDG_DATA_HOME/recall/index`, settings at `$XDG_CONFIG_HOME/recall/settings.json`, models in the Hugging Face cache ([details](../docs/shared-inference.md#model-files)). Logs: `journalctl --user -u recall-for-omarchy` plus worker logs inside the index directory.
 - **OCR**: Runs system `tesseract` in a fresh process per image (English first, 30 s timeout, 1 MiB output cap) so one corrupt image never stalls indexing. Restart indexing workers after installing new language packs.
 - **In-process Office parser caps (`src/docs/office.rs`)**: Rejects XML metadata > 8 MiB, XML scans > 64 MiB, rows/shared strings > 1 MiB, shared-string tables > 16 MiB or > 250,000 entries; worksheet extraction derives its grapheme budget from `IndexOptions::max_chunks` and reports truncation explicitly.
-- **CLI contract**: Stdout carries JSON only on exit `0` (empty hits still exit `0`). Errors write `{"error": message, "kind": "usage"|"unavailable"|"service"|"failed"}` to stderr and exit `1`. `recall client` keeps its stream open and replies on stdout with `error` + `kind`.
-- **`GHOST_SOURCES` (`src/sources.rs`)**: When `GHOST_SOURCES` points to a private regular file, `recall search` (`how: "listed"`) and `recall text` (`how: "read"`) append one JSON line per file (`app: "recall"`, `id: path`, `title`, `from`, `at`, `text`). Unset or unwritable paths are silently ignored. Any new command surfacing indexed files must emit lines here too.
+- **CLI contract**: Stdout carries JSON only on exit `0` (empty hits still exit `0`). Errors write `{"error": message, "kind": "usage"|"unavailable"|"service"|"failed", "hint": ...}` to stderr and exit `1`. `recall client` keeps its stream open and replies on stdout with `error` + `kind`.
+- **`GHOST_SOURCES` (`src/sources.rs`)**: When `GHOST_SOURCES` points to a private regular file, `recall search`, `recall files`, and `recall segments` (`how: "listed"`) plus `recall text` and `recall segments --text` (`how: "read"`) append one JSON line per file (`app: "recall"` or `"lastbook"`, `id`, `title`, `from`, `at`, `text`). Unset or unwritable paths are silently ignored. Any new command surfacing indexed files must emit lines here too.
 - **Embedded skill**: Compiled from `omarchy/skills/recall/SKILL.md`. `recall skill install` writes `~/.agents/skills/recall/SKILL.md` and symlinks Codex/Claude skill paths without clobbering custom directories.
 - **Dual plugin manifests**: `omarchy/plugin/manifest.json` (used by `recall setup` copy) and root `manifest.json` (used by `omarchy plugin add` / marketplace) must stay in sync (`cargo test --test plugin_catalog` enforces this and `en.json` catalog coverage). `bin/check-plugin` rejects symlinks anywhere in a git clone. A git-managed `~/.config/omarchy/plugins/ferdousbhai.recall` is never overwritten by `recall setup`.
 

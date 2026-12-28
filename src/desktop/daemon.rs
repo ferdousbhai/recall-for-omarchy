@@ -948,6 +948,12 @@ impl State {
                         if found.truncated {
                             reply["truncated"] = json!(true);
                         }
+                        if serde_json::to_vec(&reply)?.len() + 1 > recall::shared::MAX_RESPONSE_BYTES {
+                            bail!(
+                                "Response exceeds {} byte limit; use a smaller --limit or --from/--to range",
+                                recall::shared::MAX_RESPONSE_BYTES
+                            );
+                        }
                         Ok(reply)
                     }
                 }
@@ -1625,14 +1631,30 @@ pub(super) fn run() -> Result<i32> {
             background.wake.drain();
         }
     });
+    struct ConnectionGuard(Arc<State>);
+    impl Drop for ConnectionGuard {
+        fn drop(&mut self) {
+            self.0.connections.fetch_sub(1, Ordering::Release);
+        }
+    }
     for connection in listener.incoming() {
-        let stream = connection?;
+        let stream = match connection {
+            Ok(stream) => stream,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                eprintln!("Accept: {err}");
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+        };
         if state.connections.fetch_add(1, Ordering::AcqRel) >= 32 {
             state.connections.fetch_sub(1, Ordering::Release);
             continue;
         }
-        let state = Arc::clone(&state);
+        let guard = ConnectionGuard(Arc::clone(&state));
         thread::spawn(move || {
+            let _guard = guard;
+            let state = &_guard.0;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut reader = BufReader::new(stream);
@@ -1673,7 +1695,6 @@ pub(super) fn run() -> Result<i32> {
                     }
                 }
             }
-            state.connections.fetch_sub(1, Ordering::Release);
         });
     }
     drop(lock);

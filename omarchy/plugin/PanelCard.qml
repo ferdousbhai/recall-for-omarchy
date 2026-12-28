@@ -159,7 +159,6 @@ Rectangle {
     switch (card.backend.noticeKind) {
     case "saved": return strings.t("notice.saved")
     case "unreadable": return strings.t("notice.unreadable")
-    case "semantic": return strings.t("notice.semantic")
     case "warming": return strings.t("notice.warming")
     case "exactOnly": return strings.t("notice.exactOnly").arg(card.backend.noticeDetail)
     case "error": return card.backend.noticeDetail
@@ -329,7 +328,7 @@ Rectangle {
       }
     }
     RowLayout {
-      visible: !card.showSettings
+      visible: !card.showSettings && card.hasQuery
       Layout.fillWidth: true
       Layout.leftMargin: Style.space(22)
       Layout.rightMargin: Style.space(22)
@@ -339,8 +338,7 @@ Rectangle {
       Label {
         objectName: "recallCount"
         // Counted through the plural form, so "1 result" and languages with several plurals read correctly.
-        text: !card.hasQuery ? strings.t("search.tagline")
-          : card.backend.searching ? strings.t("search.searching")
+        text: card.backend.searching ? strings.t("search.searching")
           : strings.tn("search.results", card.backend.hits.length).arg(card.number(card.backend.hits.length))
         color: theme.dim(0.45)
         font.pixelSize: Style.font.caption
@@ -349,7 +347,6 @@ Rectangle {
         Layout.fillWidth: true
         elide: Text.ElideRight
       }
-      Label { text: strings.t("search.private"); color: theme.dim(0.45); font.pixelSize: Style.font.bodySmall }
     }
     SettingsForm {
       id: settingsForm
@@ -403,8 +400,8 @@ Rectangle {
               id: thumbnail
               anchors.fill: parent
               anchors.margins: Style.space(3)
-              // Only local pictures get a thumbnail, and "#" and "?" in a file name must not be read as URL syntax.
-              source: (!result.isLastbook && (result.modelData.kind === "image" || result.modelData.kind === "screenshot")) ? "file://" + encodeURI(result.modelData.path).replace(/#/g, "%23").replace(/\?/g, "%3F") : ""
+              // Only local pictures with absolute paths get a thumbnail, and "#"/"?" must not be read as URL syntax.
+              source: (!result.isLastbook && (result.modelData.kind === "image" || result.modelData.kind === "screenshot") && typeof result.modelData.path === "string" && result.modelData.path.startsWith("/")) ? "file://" + encodeURI(result.modelData.path).replace(/#/g, "%23").replace(/\?/g, "%3F") : ""
               sourceSize.width: 96
               sourceSize.height: 96
               fillMode: Image.PreserveAspectFit
@@ -445,14 +442,6 @@ Rectangle {
         width: Math.min(Style.space(460), parent.width - Style.space(32))
         visible: card.backend.hits.length === 0
         spacing: Style.space(14)
-        Rectangle {
-          Layout.alignment: Qt.AlignHCenter
-          Layout.preferredWidth: Style.space(58)
-          Layout.preferredHeight: Style.space(58)
-          radius: Style.cornerRadius
-          color: theme.tint(0.07)
-          RecallIcon { anchors.centerIn: parent; width: Style.space(26); height: Style.space(26); ink: theme.tint(0.8) }
-        }
         Label {
           objectName: "recallEmptyTitle"
           // A broken connection is said here, where the results would be, with what to do about it underneath.
@@ -470,7 +459,7 @@ Rectangle {
           visible: text.length > 0
           text: card.problemDetail.length > 0 ? card.problemDetail
             : card.backend.searching ? ""
-            : card.hasQuery ? strings.t("empty.noneHelp") : strings.t("empty.introHelp")
+            : card.hasQuery ? strings.t("empty.noneHelp") : ""
           color: theme.dim(0.5)
           Layout.fillWidth: true
           horizontalAlignment: Text.AlignHCenter

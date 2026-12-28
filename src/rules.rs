@@ -261,9 +261,24 @@ pub fn classify(path: &Path, options: &IndexOptions) -> Classification {
 }
 
 /// MPEG-TS packets start with 0x47 every 188 bytes (or every 192 with a 4-byte timecode, as in .m2ts / AVCHD .mts).
+/// Refuses symlinks and special files so classifying `.ts` files during crawl never blocks on a FIFO or follows links.
 pub fn is_mpeg_transport_stream(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(mut file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
     let mut bytes = [0u8; 600];
-    let Ok(mut file) = fs::File::open(path) else { return false };
     let mut read = 0;
     while read < bytes.len() {
         match file.read(&mut bytes[read..]) {
@@ -402,6 +417,13 @@ mod tests {
         assert_eq!(classify(&video, &IndexOptions::default()), Classification::Index(FileKind::Video));
         let with_code = IndexOptions { include_code: true, ..Default::default() };
         assert_eq!(classify(&dir.path().join("x.py"), &with_code), Classification::Index(FileKind::Doc));
+        // Symlinks and FIFOs named `.ts` are never followed or opened blocking during classification.
+        let link = dir.path().join("link.ts");
+        std::os::unix::fs::symlink(&video, &link).unwrap();
+        assert!(!is_mpeg_transport_stream(&link));
+        let fifo = dir.path().join("trap.ts");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(!is_mpeg_transport_stream(&fifo));
     }
 
     #[test]

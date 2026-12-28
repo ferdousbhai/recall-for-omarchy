@@ -531,20 +531,27 @@ fn read_commands(shared: Shared) {
     condition.notify_all();
 }
 
-/// Scratch folders ($TMPDIR/Recall-<pid>) of indexing processes that are gone (killed mid-batch).
+/// Scratch folders ($TMPDIR/Recall-<pid>) of this user's indexing processes that are gone (killed mid-batch).
 fn remove_stale_scratch_folders() {
+    use std::os::unix::fs::MetadataExt;
     let temp = std::env::temp_dir();
     let Ok(entries) = std::fs::read_dir(&temp) else { return };
     let me = std::process::id() as i32;
+    let uid = unsafe { libc::geteuid() };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(pid) = name.strip_prefix("Recall-").and_then(|pid| pid.parse::<i32>().ok()) else { continue };
-        if pid == me {
+        if pid <= 0 || pid == me {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_dir() || meta.uid() != uid {
             continue;
         }
         let gone = unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         if gone {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
 }

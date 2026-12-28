@@ -427,6 +427,14 @@ impl Owner {
                         .collect();
                     return Ok(format_embed_reply(request, &source, embeddings));
                 }
+                for path in &inputs {
+                    if !Path::new(path).is_absolute() || path.contains('\0') {
+                        bail!("Media paths must be absolute");
+                    }
+                    if fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+                        bail!("Media paths must be regular files");
+                    }
+                }
                 let worker = self.worker(config, true)?;
                 let embeddings = match kind {
                     "image" => worker.embed_images(
@@ -505,7 +513,7 @@ impl Owner {
                 if kind != "text"
                     && !record["path"]
                         .as_str()
-                        .is_some_and(|p| Path::new(p).is_absolute())
+                        .is_some_and(|p| Path::new(p).is_absolute() && !p.contains('\0'))
                 {
                     bail!("Media paths must be absolute");
                 }
@@ -534,6 +542,9 @@ impl Owner {
                 digest.update(serde_json::to_vec(record)?);
                 if kind != "text" {
                     let metadata = fs::metadata(record["path"].as_str().unwrap())?;
+                    if !metadata.is_file() {
+                        bail!("Media paths must be regular files");
+                    }
                     digest.update(metadata.len().to_le_bytes());
                     digest.update(metadata.mtime().to_le_bytes());
                     digest.update(metadata.mtime_nsec().to_le_bytes());

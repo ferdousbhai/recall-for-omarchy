@@ -43,44 +43,106 @@ pub fn text_of(path: &Path) -> Result<String> {
 pub fn extract_text(path: &Path, max_chunks: usize) -> Result<ExtractedText> {
     match rules::extension(path).as_str() {
         "xlsx" => spreadsheet(path, sheet_grapheme_budget(max_chunks)),
+        "docx" => Ok(ExtractedText {
+            text: office::text(Archive::open(path)?.member("word/document.xml")?, "w:p", "w:tab", "w:br", None, false)?,
+            truncated: false,
+        }),
+        "odt" => Ok(ExtractedText {
+            text: office::text(
+                Archive::open(path)?.member("content.xml")?,
+                "text:p|text:h",
+                "text:tab",
+                "text:line-break",
+                Some("text:s"),
+                false,
+            )?,
+            truncated: false,
+        }),
+        "rtf" => {
+            let (bytes, truncated) = read_bounded(path, office::MAX_TEXT)?;
+            Ok(ExtractedText { text: rtf(&bytes), truncated })
+        }
+        "pptx" => Ok(ExtractedText { text: slides(path)?, truncated: false }),
+        "doc" => Ok(ExtractedText { text: old_word(path)?, truncated: false }),
+        "html" | "htm" => {
+            let (text, truncated) = read_text_bounded(path, office::MAX_TEXT)?;
+            Ok(ExtractedText { text: plain_text_from_html(&text), truncated })
+        }
         _ => {
-            let text = match rules::extension(path).as_str() {
-                "docx" => office::text(Archive::open(path)?.member("word/document.xml")?, "w:p", "w:tab", "w:br", None, false)?,
-                "odt" => office::text(Archive::open(path)?.member("content.xml")?, "text:p|text:h", "text:tab", "text:line-break", Some("text:s"), false)?,
-                "rtf" => rtf(&std::fs::read(path).map_err(|e| ExtractError::Unreadable(e.to_string()))?),
-                "pptx" => slides(path)?,
-                "doc" => old_word(path)?,
-                "html" | "htm" => plain_text_from_html(&read_text(path)?),
-                _ => read_text(path)?,
-            };
-            Ok(ExtractedText { text, truncated: false })
+            let (text, truncated) = read_text_bounded(path, office::MAX_TEXT)?;
+            Ok(ExtractedText { text, truncated })
         }
     }
 }
 
-/// A text file in UTF-8 or UTF-16 (with its byte order mark), else Latin-1.
-pub fn read_text(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path).map_err(|error| ExtractError::Unreadable(error.to_string()))?;
+/// Reads a regular file without following symlinks or blocking on FIFOs, bounded to `limit` bytes.
+fn read_bounded(path: &Path, limit: usize) -> Result<(Vec<u8>, bool)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| ExtractError::Unreadable(error.to_string()))?;
+    if !file
+        .metadata()
+        .map_err(|error| ExtractError::Unreadable(error.to_string()))?
+        .file_type()
+        .is_file()
+    {
+        return Err(ExtractError::LeftOut("link or special file".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ExtractError::Unreadable(error.to_string()))?;
+    let truncated = bytes.len() > limit;
+    if truncated {
+        bytes.truncate(limit);
+    }
+    Ok((bytes, truncated))
+}
+
+fn read_text_bounded(path: &Path, limit: usize) -> Result<(String, bool)> {
+    let (mut bytes, truncated) = read_bounded(path, limit)?;
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return Ok(String::from_utf8_lossy(rest).into_owned());
+        return Ok((String::from_utf8_lossy(rest).into_owned(), truncated));
     }
     let utf16 = |rest: &[u8], little: bool| {
         let units: Vec<u16> = rest
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| if little { u16::from_le_bytes(*pair) } else { u16::from_be_bytes(*pair) })
             .collect();
         String::from_utf16_lossy(&units)
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return Ok(utf16(rest, true));
+        return Ok((utf16(rest, true), truncated));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return Ok(utf16(rest, false));
+        return Ok((utf16(rest, false), truncated));
     }
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(text),
-        Err(error) => Ok(error.into_bytes().iter().map(|byte| *byte as char).collect()),
+    if truncated {
+        // Trim any trailing incomplete UTF-8 sequence split at the byte cap.
+        let mut end = bytes.len();
+        while end > 0 && (bytes[end - 1] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        if end > 0 && bytes[end - 1] >= 0xC0 && std::str::from_utf8(&bytes[end - 1..]).is_err() {
+            bytes.truncate(end - 1);
+        }
     }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => error.into_bytes().iter().map(|byte| *byte as char).collect(),
+    };
+    Ok((text, truncated))
+}
+
+/// A text file in UTF-8 or UTF-16 (with its byte order mark), else Latin-1.
+pub fn read_text(path: &Path) -> Result<String> {
+    read_text_bounded(path, office::MAX_TEXT).map(|(text, _)| text)
 }
 
 fn old_word(path: &Path) -> Result<String> {
@@ -1126,6 +1188,14 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             assert_eq!(read_text(&path).unwrap(), "Hello বাংলা 😀");
         }
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_text(&link).is_err());
+        let plain = dir.path().join("cap.txt");
+        std::fs::write(&plain, "abবাংলা").unwrap();
+        let (cut, truncated) = read_text_bounded(&plain, 4).unwrap();
+        assert!(truncated);
+        assert_eq!(cut, "ab");
     }
 
     #[test]
