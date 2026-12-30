@@ -246,7 +246,7 @@ fn desktop_entry(exec: &str, catalogs: &Path) -> String {
             entry += &format!("Comment[{code}]={text}\n");
         }
     }
-    entry + &format!("Exec=\"{exec}\" toggle\nIcon=io.github.ferdousbhai.Recall\nCategories=Utility;\nTerminal=false\n")
+    entry + &format!("Exec=\"{exec}\" panel\nIcon=io.github.ferdousbhai.Recall\nCategories=Utility;\nTerminal=false\n")
 }
 fn desktop_file() -> PathBuf {
     paths::support().parent().unwrap().join("applications/io.github.ferdousbhai.Recall.desktop")
@@ -358,6 +358,58 @@ fn migrate_legacy_plugin() -> Result<bool> {
     let _ = migrate_shell_json(&config_home().join("omarchy/shell.json"))?;
     Ok(true)
 }
+const BINDINGS_START: &str = "-- recall-for-omarchy: start";
+const BINDINGS_END: &str = "-- recall-for-omarchy: end";
+
+/// Rewrite the legacy `"recall toggle"` command to `"recall panel"` strictly inside our marked block.
+fn rewrite_legacy_binding(text: &str) -> Option<String> {
+    let start = text.find(BINDINGS_START)?;
+    let end = start + text[start..].find(BINDINGS_END)? + BINDINGS_END.len();
+    let block = &text[start..end];
+    if !block.contains("\"recall toggle\"") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..start]);
+    out.push_str(&block.replace("\"recall toggle\"", "\"recall panel\""));
+    out.push_str(&text[end..]);
+    Some(out)
+}
+
+fn apply_bindings(bindings: &Path, original: &str, updated: &str, strict_reload: bool) -> Result<()> {
+    atomic_write(bindings, updated.as_bytes())?;
+    let reloaded = if strict_reload {
+        checked(Command::new("hyprctl").arg("reload"))?;
+        true
+    } else {
+        Command::new("hyprctl").arg("reload").status().is_ok_and(|s| s.success())
+    };
+    if reloaded {
+        // `hyprctl configerrors` exits 0 even when the config has errors; inspect its output instead.
+        let report = Command::new("hyprctl").arg("configerrors").output()?;
+        let errors = String::from_utf8_lossy(&report.stdout).trim().to_string();
+        if !report.status.success() || !(errors.is_empty() || errors.eq_ignore_ascii_case("no errors")) {
+            atomic_write(bindings, original.as_bytes())?;
+            let _ = Command::new("hyprctl").arg("reload").status();
+            bail!("Hyprland reported config errors after updating the Recall keybinding; restored bindings.lua: {errors}");
+        }
+    }
+    Ok(())
+}
+
+fn migrate_legacy_bindings() -> Result<bool> {
+    let bindings = config_home().join("hypr/bindings.lua");
+    if !fs::symlink_metadata(&bindings).is_ok_and(|m| m.is_file()) {
+        return Ok(false);
+    }
+    let original = fs::read_to_string(&bindings)?;
+    let Some(updated) = rewrite_legacy_binding(&original) else {
+        return Ok(false);
+    };
+    apply_bindings(&bindings, &original, &updated, false)?;
+    Ok(true)
+}
+
 /// When the service starts, bring what `setup` copied for this user up to this version: the panel and the skill.
 /// A package update replaces the binaries but cannot write into home folders; the restarted service does that.
 /// Nothing is created that setup did not create first, and a panel added with `omarchy plugin add` is not touched.
@@ -370,6 +422,7 @@ pub(super) fn refresh() -> Result<()> {
     if desktop_file().is_file() {
         install_desktop_entry()?;
     }
+    let _ = migrate_legacy_bindings();
     refresh_skill_in(&paths::home())?;
     Ok(())
 }
@@ -428,24 +481,16 @@ pub(super) fn desktop() -> Result<()> {
         .replace('"', "\\\"")
         .replace('%', "%%");
     atomic_write(&service, unit(&executable).as_bytes())?;
-    // Opt out with RECALL_NO_KEYBINDING=1. The block is marked so it can be removed cleanly.
+    // Opt out with RECALL_NO_KEYBINDING=1. The block is marked so it can be removed or updated cleanly.
     let bindings = config.join("hypr/bindings.lua");
-    let marker = "-- recall-for-omarchy: start";
     if bindings.exists() && std::env::var_os("RECALL_NO_KEYBINDING").is_none() {
         let original = fs::read_to_string(&bindings)?;
-        if !original.contains(marker) {
+        if !original.contains(BINDINGS_START) {
             backup(&bindings)?;
-            let text = format!("{original}\n{marker}\no.bind(\"SUPER + CTRL + SHIFT + F\", \"Recall semantic search\", \"recall toggle\")\n-- recall-for-omarchy: end\n");
-            atomic_write(&bindings, text.as_bytes())?;
-            checked(Command::new("hyprctl").arg("reload"))?;
-            // `hyprctl configerrors` exits 0 even when the config has errors; inspect its output instead.
-            let report = Command::new("hyprctl").arg("configerrors").output()?;
-            let errors = String::from_utf8_lossy(&report.stdout).trim().to_string();
-            if !report.status.success() || !(errors.is_empty() || errors.eq_ignore_ascii_case("no errors")) {
-                atomic_write(&bindings, original.as_bytes())?;
-                let _ = Command::new("hyprctl").arg("reload").status();
-                bail!("Hyprland reported config errors after adding the Recall keybinding; restored bindings.lua: {errors}");
-            }
+            let text = format!("{original}\n{BINDINGS_START}\no.bind(\"SUPER + CTRL + SHIFT + F\", \"Recall semantic search\", \"recall panel\")\n{BINDINGS_END}\n");
+            apply_bindings(&bindings, &original, &text, true)?;
+        } else if let Some(updated) = rewrite_legacy_binding(&original) {
+            apply_bindings(&bindings, &original, &updated, true)?;
         }
     }
     // Migrate from the upstream app ID used by releases up to v0.4.2.
@@ -490,7 +535,7 @@ pub(super) fn desktop() -> Result<()> {
     };
     println!(
         "{}",
-        json!({"installed":true,"shortcut":"Super+Ctrl+Shift+F","settings":"recall settings","panel":panel})
+        json!({"installed":true,"shortcut":"Super+Ctrl+Shift+F","settings":"recall panel settings","panel":panel})
     );
     Ok(())
 }
@@ -512,11 +557,11 @@ mod tests {
             entry,
             "[Desktop Entry]\nType=Application\nName=Recall\nName[ar]=ريكول\nComment=Search local files by meaning\n\
              Comment[ar]=ابحث في الملفات\nComment[da]=Søg i lokale filer efter mening\n\
-             Exec=\"/home/me/.local/bin/recall\" toggle\nIcon=io.github.ferdousbhai.Recall\nCategories=Utility;\nTerminal=false\n"
+             Exec=\"/home/me/.local/bin/recall\" panel\nIcon=io.github.ferdousbhai.Recall\nCategories=Utility;\nTerminal=false\n"
         );
         // Without catalogs the entry is still complete, in English.
         let bare = desktop_entry("recall", &catalogs.path().join("missing"));
-        assert!(bare.contains("Name=Recall\nComment=Search local files by meaning\nExec=\"recall\" toggle\n"));
+        assert!(bare.contains("Name=Recall\nComment=Search local files by meaning\nExec=\"recall\" panel\n"));
         // The shipped English catalog names the launcher entry.
         let shipped = desktop_entry("recall", &Path::new(env!("CARGO_MANIFEST_DIR")).join("omarchy/plugin/i18n"));
         assert!(shipped.contains("\nName=Recall\n") && shipped.contains("\nComment=Search local files by meaning\n"), "{shipped}");
@@ -566,6 +611,18 @@ mod tests {
         assert_eq!(after["plugins"], json!(["ferdousbhai.recall", "other.plugin"]));
         assert_eq!(after["disabledPlugins"], json!(["ferdousbhai.recall"]));
         assert!(!migrate_shell_json(&path).unwrap(), "second pass is a no-op");
+    }
+
+    #[test]
+    fn legacy_hyprland_binding_migrates_only_inside_marked_block() {
+        let before = "o.bind(\"SUPER + X\", \"Custom\", \"recall toggle\")\n-- recall-for-omarchy: start\no.bind(\"SUPER + F\", \"Recall semantic search\", \"recall toggle\")\n-- recall-for-omarchy: end\n";
+        let after = rewrite_legacy_binding(before).expect("migrated");
+        assert_eq!(
+            after,
+            "o.bind(\"SUPER + X\", \"Custom\", \"recall toggle\")\n-- recall-for-omarchy: start\no.bind(\"SUPER + F\", \"Recall semantic search\", \"recall panel\")\n-- recall-for-omarchy: end\n"
+        );
+        assert!(rewrite_legacy_binding(&after).is_none(), "second pass is a no-op");
+        assert!(rewrite_legacy_binding("-- recall-for-omarchy: start\no.bind(\"K\", \"R\", \"recall toggle\")\n").is_none());
     }
 
     #[test]

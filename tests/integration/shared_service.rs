@@ -227,7 +227,7 @@ fn rank_cli_chunks_records_without_starting_another_worker() {
         .map(|i| json!({"id":i.to_string(),"title":"alpha","text":"alpha"}))
         .collect();
     let mut child = Command::new(f.dir.path().join("recall"))
-        .args(["rank", "cli:test", "alpha"])
+        .args(["records", "rank", "cli:test", "alpha"])
         .env("HOME", f.dir.path())
         .env("XDG_RUNTIME_DIR", f.dir.path())
         .env("XDG_CONFIG_HOME", f.dir.path().join("config"))
@@ -313,8 +313,7 @@ fn rank_cli_returns_all_hits_by_default_and_honors_limit() {
         .collect();
     let run_rank = |extra: &[&str]| -> Value {
         let mut child = Command::new(f.dir.path().join("recall"))
-            .arg("rank")
-            .args(["cli:many", "alpha"])
+            .args(["records", "rank", "cli:many", "alpha"])
             .args(extra)
             .env("HOME", f.dir.path())
             .env("XDG_RUNTIME_DIR", f.dir.path())

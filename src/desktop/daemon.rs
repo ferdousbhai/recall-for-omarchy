@@ -550,9 +550,9 @@ impl State {
                     "ok": true,
                     "paused": paused,
                     "hint": if paused {
-                        "Indexing paused (reversible). Resume with: recall resume"
+                        "Indexing paused (reversible). Resume with: recall indexing resume"
                     } else {
-                        "Indexing resumed. Pause anytime with: recall pause"
+                        "Indexing resumed. Pause anytime with: recall indexing pause"
                     }
                 }))
             }

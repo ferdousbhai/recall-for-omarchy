@@ -265,7 +265,7 @@ pub fn report(error: &Error) -> i32 {
 }
 fn service_hint(message: &str) -> &'static str {
     if message.contains("collection") {
-        "Try: recall forget <collection>  (use only letters, digits, -, _, ., :)"
+        "Try: recall records forget <collection>  (use only letters, digits, -, _, ., :)"
     } else if message.contains("byte limit") {
         "Try: recall text <SEGMENT_ID> --context 1  (or: recall segments <PATH> --from 1 --to 5 --text)"
     } else if message.contains("models are not ready") {
@@ -286,10 +286,10 @@ fn output(reply: Value) -> Result<i32> {
     println!("{reply}");
     Ok(0)
 }
-const HELP: &str = "recall — local semantic + FTS5 search for media, binary docs, files, code, and Lastbook (JSON output)\n\nCommands:\n  search QUERY [--code] [--lastbook | --no-lastbook]\n               [--kind image|screenshot|pdf|doc|audio|video] [--folder DIR]\n               [--after DATE] [--before DATE] [--limit 1..100] [--per-file 1..20]\n               [--keyword-only | --fts]           (default --limit 10)\n  text SEGMENT_ID [--code] [--context N]\n  segments PATH [--code] [--from N] [--to N] [--limit 1..200] [--text]\n                                                  (default --limit 20, or 10 with --text)\n  files [--code] [--folder DIR] [--kind image|screenshot|pdf|doc|audio|video]\n        [--after DATE] [--before DATE] [--sort recent|oldest|path|size]\n        [--limit 1..200] [--offset N]             (default --limit 20)\n  status | doctor | pause | resume\n  capabilities                        shared API and model revision\n  rank COLLECTION QUERY [--limit N]   rank JSON records from stdin (32 MiB maximum)\n  forget COLLECTION                   delete that collection’s cached vectors\n  models [download]                   pinned model manifest with local paths; download the files now\n  settings | toggle\n  config [set KEY JSON_VALUE]\n  skill [install]\n  setup [--skip-ocr]\n  ocr                                 system OCR languages and availability\n\nExit status: 0 success (including no matches), 1 any failure. Results go to stdout; a failure is one JSON object\non stderr, {\"error\": message, \"kind\": \"usage\" | \"unavailable\" | \"service\" | \"failed\", \"hint\": \"Try: ...\"}.\nSearch requires recall-for-omarchy.service and automatically includes Lastbook when installed with a library. Settings opens the native Omarchy panel.";
+const HELP: &str = "recall — local semantic + FTS5 search for media, binary docs, files, code, and Lastbook (JSON output)\n\nCommands:\n  search QUERY [--code] [--lastbook | --no-lastbook]\n               [--kind image|screenshot|pdf|doc|audio|video] [--folder DIR]\n               [--after DATE] [--before DATE] [--limit 1..100] [--per-file 1..20]\n               [--keyword-only | --fts]           (default --limit 10)\n  text SEGMENT_ID [--code] [--context N]\n  segments PATH [--code] [--from N] [--to N] [--limit 1..200] [--text]\n                                                  (default --limit 20, or 10 with --text)\n  files [--code] [--folder DIR] [--kind image|screenshot|pdf|doc|audio|video]\n        [--after DATE] [--before DATE] [--sort recent|oldest|path|size]\n        [--limit 1..200] [--offset N]             (default --limit 20)\n  status | doctor\n  indexing pause | resume             pause or resume background indexing\n  capabilities                        shared API and model revision\n  records rank COLLECTION QUERY [--limit N]\n                                      rank JSON records from stdin (32 MiB maximum)\n  records forget COLLECTION           delete that collection’s cached vectors\n  models [download]                   pinned model manifest with local paths; download the files now\n  panel [settings]                    toggle native Omarchy search panel (or open Settings)\n  config [set KEY JSON_VALUE]\n  skill [install]\n  setup\n  ocr                                 system OCR languages and availability\n\nExit status: 0 success (including no matches), 1 any failure. Results go to stdout; a failure is one JSON object\non stderr, {\"error\": message, \"kind\": \"usage\" | \"unavailable\" | \"service\" | \"failed\", \"hint\": \"Try: ...\"}.\nSearch requires recall-for-omarchy.service and automatically includes Lastbook when installed with a library.";
 
 const CONFIG_KEYS_HINT: &str = "Try: recall config  (keys: roots, code_roots, excluded_folders, excluded_types, code_excluded, code_editor, index_on_battery, encoder_idle_seconds, index_directory, models_directory)";
-const RANK_HINT: &str = "Try: echo '[{\"id\":\"1\",\"text\":\"example\"}]' | recall rank my-collection \"<query>\" --limit 10";
+const RANK_HINT: &str = "Try: echo '[{\"id\":\"1\",\"text\":\"example\"}]' | recall records rank my-collection \"<query>\" --limit 10";
 
 fn wants_help(args: &[String]) -> bool {
     if args.first().is_some_and(|a| a == "help") {
@@ -341,9 +341,33 @@ fn unknown_command_error(command: &str) -> Error {
             format!("Unknown command '{command}'; use 'status' or 'doctor'"),
             "Try: recall status  (or: recall doctor)",
         ),
+        "pause" => (
+            "Unknown command 'pause'; use 'indexing pause' to pause background indexing".into(),
+            "Try: recall indexing pause",
+        ),
+        "resume" => (
+            "Unknown command 'resume'; use 'indexing resume' to resume background indexing".into(),
+            "Try: recall indexing resume",
+        ),
+        "toggle" => (
+            "Unknown command 'toggle'; use 'panel' to toggle the native Omarchy search panel".into(),
+            "Try: recall panel",
+        ),
+        "settings" => (
+            "Unknown command 'settings'; use 'panel settings' for the GUI or 'config' for CLI settings".into(),
+            "Try: recall panel settings  (or: recall config)",
+        ),
+        "rank" => (
+            "Unknown command 'rank'; use 'records rank' to rank external JSON records".into(),
+            RANK_HINT,
+        ),
+        "forget" => (
+            "Unknown command 'forget'; use 'records forget' to clear cached collection vectors".into(),
+            "Try: recall records forget <collection>",
+        ),
         "index" | "reindex" | "sync" => (
             format!("Unknown command '{command}'; indexing runs automatically via recall-for-omarchy.service (never run recall-engine index against the live index)"),
-            "Try: recall status  (or: recall resume)",
+            "Try: recall status  (or: recall indexing resume)",
         ),
         "start" | "restart" | "stop" => (
             format!("Unknown command '{command}'; manage the daemon via systemd"),
@@ -355,7 +379,7 @@ fn unknown_command_error(command: &str) -> Error {
         ),
         _ => (
             format!("Unknown command: {command}"),
-            "Try: recall --help  (commands: search, files, text, segments, status, doctor, config, ocr, pause, resume)",
+            "Try: recall --help  (commands: search, files, text, segments, status, doctor, config, ocr, indexing)",
         ),
     };
     usage_hint(msg, hint)
@@ -850,16 +874,147 @@ fn payload(args: &[String]) -> Result<Value> {
                 value["before"] = json!(raw);
             }
         }
-        "status" | "pause" | "resume" => {
+        "status" => {
             expect_no_args(command, args)?;
-            if command != "status" {
-                value = json!({"op":"pause","paused":command=="pause"});
+        }
+        "indexing" => {
+            let rest: Vec<&str> = args[1..].iter().map(String::as_str).filter(|a| *a != "--json").collect();
+            match rest.as_slice() {
+                ["pause"] => value = json!({"op":"pause","paused":true}),
+                ["resume"] => value = json!({"op":"pause","paused":false}),
+                _ => {
+                    return Err(usage_hint(
+                        "Usage: recall indexing pause|resume",
+                        "Try: recall indexing pause  (or: recall indexing resume)",
+                    ));
+                }
             }
         }
         _ => return Err(unknown_command_error(command)),
     }
     Ok(value)
 }
+fn run_records_rank(args: &[String]) -> Result<i32> {
+    let mut positional = Vec::new();
+    let mut limit: Option<usize> = None;
+    let mut at = 0;
+    let mut rest_positional = false;
+    while at < args.len() {
+        let arg = &args[at];
+        if rest_positional {
+            positional.push(arg.clone());
+        } else {
+            match arg.as_str() {
+                "--" => rest_positional = true,
+                "--json" => (),
+                "--limit" => {
+                    at += 1;
+                    let next = args
+                        .get(at)
+                        .ok_or_else(|| usage_hint("Option --limit needs a value", RANK_HINT))?;
+                    let parsed = next
+                        .parse::<usize>()
+                        .map_err(|_| usage_hint("Invalid --limit", RANK_HINT))?;
+                    if parsed == 0 {
+                        return Err(usage_hint("--limit must be at least 1", RANK_HINT));
+                    }
+                    limit = Some(parsed);
+                }
+                s if s.starts_with('-') => {
+                    return Err(usage_hint(format!("Unknown option: {s}"), RANK_HINT));
+                }
+                _ => positional.push(arg.clone()),
+            }
+        }
+        at += 1;
+    }
+    if positional.len() != 2 {
+        return Err(usage_hint("Usage: recall records rank COLLECTION QUERY [--limit N]", RANK_HINT));
+    }
+    if unsafe { libc::isatty(0) } != 0 {
+        return Err(usage_hint(
+            "recall records rank reads a JSON array of records from stdin (refusing to wait on interactive TTY)",
+            RANK_HINT,
+        ));
+    }
+    let collection = &positional[0];
+    let query = &positional[1];
+    let mut bytes = Vec::new();
+    const RECORD_LIMIT: usize = 32 * 1024 * 1024;
+    std::io::stdin()
+        .take(RECORD_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > RECORD_LIMIT {
+        return Err(usage_hint("Records exceed 32 MiB limit", RANK_HINT));
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(usage_hint("Empty stdin; supply a JSON array of records", RANK_HINT));
+    }
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| usage_hint(format!("Invalid JSON on stdin: {e}"), RANK_HINT))?;
+    let records = value
+        .as_array()
+        .ok_or_else(|| usage_hint("Supply a JSON array of records on stdin", RANK_HINT))?;
+    let record_sizes: Vec<usize> = records
+        .iter()
+        .map(|r| serde_json::to_vec(r).map(|v| v.len()))
+        .collect::<std::result::Result<_, _>>()?;
+    let indexed_records: Vec<(&Value, usize)> = records.iter().zip(record_sizes).collect();
+    let envelope = 128
+        + recall::shared::json_string_len(collection)
+        + recall::shared::json_string_len(query);
+    let payload_budget = recall::shared::MAX_REQUEST_BYTES.saturating_sub(envelope);
+    let mut hits = Vec::new();
+    for batch in recall::shared::byte_budgeted_batches(
+        &indexed_records,
+        recall::shared::BATCH,
+        payload_budget,
+        |&(_, size)| size,
+    ) {
+        let batch_records: Vec<&Value> = batch.iter().map(|&(r, _)| r).collect();
+        let batch_limit = batch_records.len();
+        let reply = request(&json!({
+            "api": recall::shared::API_VERSION,
+            "op": "records.search",
+            "collection": collection,
+            "query": query,
+            "records": batch_records,
+            "limit": batch_limit,
+        }))?;
+        if reply.get("error").is_some() {
+            return output(reply);
+        }
+        hits.extend(
+            reply["hits"]
+                .as_array()
+                .context("Invalid ranking response")?
+                .iter()
+                .cloned(),
+        );
+    }
+    hits.sort_by(|a, b| {
+        b["score"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .total_cmp(&a["score"].as_f64().unwrap_or(0.0))
+    });
+    let total = hits.len();
+    if let Some(limit) = limit {
+        hits.truncate(limit);
+    }
+    let mut reply = json!({"api":1,"meaning":true,"total":total,"hits":hits});
+    if total == 0 {
+        reply["hint"] = json!("No records supplied (0).");
+    } else if limit.is_some() && hits.len() < total {
+        reply["truncated"] = json!(true);
+        reply["hint"] = json!(format!(
+            "Showing {} of {total} ranked records; raise --limit N or omit --limit for all.",
+            hits.len()
+        ));
+    }
+    output(reply)
+}
+
 pub fn run(args: Vec<String>) -> Result<i32> {
     let command = args.first().map(String::as_str).unwrap_or("--help");
     if command == "--version" {
@@ -883,133 +1038,23 @@ pub fn run(args: Vec<String>) -> Result<i32> {
             expect_no_args("capabilities", &args)?;
             output(request(&json!({"api":1,"op":"capabilities"}))?)
         }
-        "rank" => {
-            let mut positional = Vec::new();
-            let mut limit: Option<usize> = None;
-            let mut at = 1;
-            let mut rest_positional = false;
-            while at < args.len() {
-                let arg = &args[at];
-                if rest_positional {
-                    positional.push(arg.clone());
-                } else {
-                    match arg.as_str() {
-                        "--" => rest_positional = true,
-                        "--json" => (),
-                        "--limit" => {
-                            at += 1;
-                            let next = args
-                                .get(at)
-                                .ok_or_else(|| usage_hint("Option --limit needs a value", RANK_HINT))?;
-                            let parsed = next
-                                .parse::<usize>()
-                                .map_err(|_| usage_hint("Invalid --limit", RANK_HINT))?;
-                            if parsed == 0 {
-                                return Err(usage_hint("--limit must be at least 1", RANK_HINT));
-                            }
-                            limit = Some(parsed);
-                        }
-                        s if s.starts_with('-') => {
-                            return Err(usage_hint(format!("Unknown option: {s}"), RANK_HINT));
-                        }
-                        _ => positional.push(arg.clone()),
-                    }
+        "records" => match args.get(1).map(String::as_str) {
+            Some("rank") => run_records_rank(&args[2..]),
+            Some("forget") => {
+                let rest: Vec<&str> = args[2..].iter().map(String::as_str).filter(|a| *a != "--json").collect();
+                if rest.len() != 1 || rest[0].starts_with('-') {
+                    return Err(usage_hint(
+                        "Usage: recall records forget COLLECTION",
+                        "Try: recall records forget <collection>",
+                    ));
                 }
-                at += 1;
+                output(request(&json!({"api":1,"op":"records.forget","collection":rest[0]}))?)
             }
-            if positional.len() != 2 {
-                return Err(usage_hint("Usage: recall rank COLLECTION QUERY [--limit N]", RANK_HINT));
-            }
-            if unsafe { libc::isatty(0) } != 0 {
-                return Err(usage_hint(
-                    "recall rank reads a JSON array of records from stdin (refusing to wait on interactive TTY)",
-                    RANK_HINT,
-                ));
-            }
-            let collection = &positional[0];
-            let query = &positional[1];
-            let mut bytes = Vec::new();
-            const RECORD_LIMIT: usize = 32 * 1024 * 1024;
-            std::io::stdin()
-                .take(RECORD_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > RECORD_LIMIT {
-                return Err(usage_hint("Records exceed 32 MiB limit", RANK_HINT));
-            }
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                return Err(usage_hint("Empty stdin; supply a JSON array of records", RANK_HINT));
-            }
-            let value: Value = serde_json::from_slice(&bytes)
-                .map_err(|e| usage_hint(format!("Invalid JSON on stdin: {e}"), RANK_HINT))?;
-            let records = value
-                .as_array()
-                .ok_or_else(|| usage_hint("Supply a JSON array of records on stdin", RANK_HINT))?;
-            let record_sizes: Vec<usize> = records
-                .iter()
-                .map(|r| serde_json::to_vec(r).map(|v| v.len()))
-                .collect::<std::result::Result<_, _>>()?;
-            let indexed_records: Vec<(&Value, usize)> = records.iter().zip(record_sizes).collect();
-            let envelope = 128
-                + recall::shared::json_string_len(collection)
-                + recall::shared::json_string_len(query);
-            let payload_budget = recall::shared::MAX_REQUEST_BYTES.saturating_sub(envelope);
-            let mut hits = Vec::new();
-            for batch in recall::shared::byte_budgeted_batches(
-                &indexed_records,
-                recall::shared::BATCH,
-                payload_budget,
-                |&(_, size)| size,
-            ) {
-                let batch_records: Vec<&Value> = batch.iter().map(|&(r, _)| r).collect();
-                let batch_limit = batch_records.len();
-                let reply = request(&json!({
-                    "api": recall::shared::API_VERSION,
-                    "op": "records.search",
-                    "collection": collection,
-                    "query": query,
-                    "records": batch_records,
-                    "limit": batch_limit,
-                }))?;
-                if reply.get("error").is_some() {
-                    return output(reply);
-                }
-                hits.extend(
-                    reply["hits"]
-                        .as_array()
-                        .context("Invalid ranking response")?
-                        .iter()
-                        .cloned(),
-                );
-            }
-            hits.sort_by(|a, b| {
-                b["score"]
-                    .as_f64()
-                    .unwrap_or(0.0)
-                    .total_cmp(&a["score"].as_f64().unwrap_or(0.0))
-            });
-            let total = hits.len();
-            if let Some(limit) = limit {
-                hits.truncate(limit);
-            }
-            let mut reply = json!({"api":1,"meaning":true,"total":total,"hits":hits});
-            if total == 0 {
-                reply["hint"] = json!("No records supplied (0).");
-            } else if limit.is_some() && hits.len() < total {
-                reply["truncated"] = json!(true);
-                reply["hint"] = json!(format!(
-                    "Showing {} of {total} ranked records; raise --limit N or omit --limit for all.",
-                    hits.len()
-                ));
-            }
-            output(reply)
-        }
-        "forget" => {
-            let rest: Vec<&str> = args[1..].iter().map(String::as_str).filter(|a| *a != "--json").collect();
-            if rest.len() != 1 || rest[0].starts_with('-') {
-                return Err(usage_hint("Usage: recall forget COLLECTION", "Try: recall forget <collection>"));
-            }
-            output(request(&json!({"api":1,"op":"records.forget","collection":rest[0]}))?)
-        }
+            _ => Err(usage_hint(
+                "Usage: recall records rank COLLECTION QUERY [--limit N] | recall records forget COLLECTION",
+                "Try: recall records rank my-collection \"<query>\" --limit 10  (or: recall records forget <collection>)",
+            )),
+        },
         "models" => {
             let rest: Vec<&str> = args[1..].iter().map(String::as_str).filter(|a| *a != "--json").collect();
             if rest.is_empty() {
@@ -1063,12 +1108,11 @@ pub fn run(args: Vec<String>) -> Result<i32> {
             }
         }
         "setup" => {
-            if args.len() == 1 || args == ["setup", "--skip-ocr"] {
-                // Retain --skip-ocr for older installation commands; OCR uses system packages now.
+            if args.len() == 1 {
                 install::desktop()?;
                 Ok(0)
             } else {
-                Err(usage_hint("Usage: recall setup [--skip-ocr]", "Try: recall setup"))
+                Err(usage_hint("Usage: recall setup", "Try: recall setup"))
             }
         }
         "ocr" => {
@@ -1099,15 +1143,19 @@ pub fn run(args: Vec<String>) -> Result<i32> {
             }
             output(json!({"engine":"tesseract", "languages":languages}))
         }
-        "settings" | "toggle" => {
-            if args.len() != 1 {
-                return Err(usage_hint(
-                    format!("Usage: recall {command} (opens native GUI panel)"),
-                    "Try: recall config  (for headless CLI inspection)",
-                ));
+        "panel" => {
+            if args.len() == 1 {
+                toggle(false)?;
+                Ok(0)
+            } else if args == ["panel", "settings"] {
+                toggle(true)?;
+                Ok(0)
+            } else {
+                Err(usage_hint(
+                    "Usage: recall panel [settings] (opens native GUI panel)",
+                    "Try: recall panel  (or: recall panel settings; CLI config: recall config)",
+                ))
             }
-            toggle(command == "settings")?;
-            Ok(0)
         }
         "config" => {
             if args.len() == 1 || args == ["config", "--json"] {
@@ -1806,6 +1854,16 @@ mod tests {
         assert!(payload(&args(&["files", "--offset", "-1"])).is_err());
         assert!(payload(&args(&["files", "--sort", "invalid"])).is_err());
         assert!(payload(&args(&["files", "--code", "--kind", "pdf"])).is_err());
+        assert_eq!(
+            payload(&args(&["indexing", "pause"])).unwrap(),
+            json!({"op":"pause","paused":true})
+        );
+        assert_eq!(
+            payload(&args(&["indexing", "resume", "--json"])).unwrap(),
+            json!({"op":"pause","paused":false})
+        );
+        assert!(payload(&args(&["indexing"])).is_err());
+        assert!(payload(&args(&["indexing", "bogus"])).is_err());
     }
     #[test]
     fn validates_settings_without_discarding_unknown_legacy_fields() {
@@ -1855,6 +1913,13 @@ mod tests {
         assert!(hint_of(&["show", "12"]).contains("Try: recall text"));
         assert!(hint_of(&["read", "12"]).contains("Try: recall text"));
         assert!(hint_of(&["index", "/tmp"]).contains("Try: recall status"));
+        assert!(hint_of(&["pause"]).contains("Try: recall indexing pause"));
+        assert!(hint_of(&["resume"]).contains("Try: recall indexing resume"));
+        assert!(hint_of(&["toggle"]).contains("Try: recall panel"));
+        assert!(hint_of(&["settings"]).contains("Try: recall panel settings"));
+        assert!(hint_of(&["rank", "c", "q"]).contains("recall records rank"));
+        assert!(hint_of(&["forget", "c"]).contains("Try: recall records forget"));
+        assert!(hint_of(&["indexing"]).contains("Try: recall indexing pause"));
         assert!(hint_of(&["bogus"]).contains("Try: recall --help"));
         assert!(hint_of(&["search", "burn", "-n", "5"]).contains("--limit"));
         assert!(hint_of(&["search", "burn", "--kind", "bad"]).contains("Try: recall search"));

@@ -668,7 +668,7 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
     .unwrap();
     let bindings = home.join("config/hypr/bindings.lua");
     fs::create_dir_all(bindings.parent().unwrap()).unwrap();
-    let keys = "-- recall-for-omarchy: start\no.bind(\"SUPER + CTRL + SHIFT + F\", \"Recall semantic search\", \"recall toggle\")\n-- recall-for-omarchy: end\n";
+    let keys = "-- recall-for-omarchy: start\no.bind(\"SUPER + CTRL + SHIFT + F\", \"Recall semantic search\", \"recall panel\")\n-- recall-for-omarchy: end\n";
     fs::write(&bindings, keys).unwrap();
     let settings = home.join("config/recall/settings.json");
     let before = fs::read(&settings).unwrap();
@@ -721,7 +721,9 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
     assert!(!commands.contains("hyprctl"), "the existing keybinding is kept: {commands}");
 
     // A package update replaces the files; the restarted service refreshes the user's copies and migrates legacy
-    // ferdous.recall folders and shell.json entries without requiring `recall setup` to be re-run.
+    // ferdous.recall folders, shell.json entries, and marked bindings.lua entries without requiring `recall setup`.
+    let legacy_keys = "-- recall-for-omarchy: start\no.bind(\"SUPER + CTRL + SHIFT + F\", \"Recall semantic search\", \"recall toggle\")\n-- recall-for-omarchy: end\n";
+    fs::write(&bindings, legacy_keys).unwrap();
     fs::remove_dir_all(&plugin).unwrap();
     fs::create_dir_all(&legacy_plugin).unwrap();
     fs::write(legacy_plugin.join("manifest.json"), json!({"id":"ferdous.recall"}).to_string()).unwrap();
@@ -757,6 +759,7 @@ fn setup_takes_over_a_tarball_install_and_keeps_settings_and_index() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!legacy_plugin.exists(), "service refresh removes legacy ferdous.recall copy");
+    assert_eq!(text(&bindings), keys, "service refresh migrates legacy marked binding to recall panel");
     let migrated_shell: Value = serde_json::from_slice(&fs::read(&shell_json).unwrap()).unwrap();
     assert_eq!(migrated_shell["bar"]["layout"]["right"][1]["id"], "ferdousbhai.recall");
     while !marker.is_file() {
@@ -918,7 +921,7 @@ fn a_failure_is_one_json_object_on_stderr_with_a_stable_kind_and_exit_status_1()
     }
     // The service answers, and its answer is an error.
     f.start();
-    let out = f.command().args(["forget", "no spaces allowed"]).output().unwrap();
+    let out = f.command().args(["records", "forget", "no spaces allowed"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert_eq!(serde_json::from_slice::<Value>(&out.stderr).unwrap()["kind"], "service");
@@ -1852,7 +1855,16 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
     let mut f = Fixture::new();
 
     // 1. Help works across `help`, `--help`, `-h`, and `<cmd> --help` without ANSI escapes.
-    for help_args in [&["--help"][..], &["help"][..], &["search", "--help"][..], &["files", "-h"][..]] {
+    for help_args in [
+        &["--help"][..],
+        &["help"][..],
+        &["search", "--help"][..],
+        &["files", "-h"][..],
+        &["indexing", "--help"][..],
+        &["records", "--help"][..],
+        &["panel", "--help"][..],
+        &["setup", "--help"][..],
+    ] {
         let out = f.command().args(help_args).output().unwrap();
         assert!(out.status.success(), "{help_args:?}: {}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8(out.stdout).unwrap();
@@ -1884,6 +1896,16 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
     expect_err(&["config", "set", "bogus_key", "true"], "usage", "Try: recall config");
     expect_err(&["config", "set", "roots", "not-json"], "usage", "Try: recall config set roots");
     expect_err(&["doctor", "extra"], "usage", "Try: recall doctor");
+    expect_err(&["pause"], "usage", "Try: recall indexing pause");
+    expect_err(&["resume"], "usage", "Try: recall indexing resume");
+    expect_err(&["toggle"], "usage", "Try: recall panel");
+    expect_err(&["settings"], "usage", "Try: recall panel settings");
+    expect_err(&["rank", "c", "q"], "usage", "recall records rank");
+    expect_err(&["forget", "c"], "usage", "Try: recall records forget");
+    expect_err(&["setup", "--skip-ocr"], "usage", "Try: recall setup");
+    expect_err(&["indexing"], "usage", "Try: recall indexing pause");
+    expect_err(&["records"], "usage", "Try: recall records rank");
+    expect_err(&["panel", "bogus"], "usage", "Try: recall panel");
 
     // 3. Seed 25 files (first file with 15 pages) to verify default bounded limits, truncation & empty states.
     let root = fs::canonicalize(f.dir.path()).unwrap().join("docs");
@@ -1973,13 +1995,13 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
     assert_eq!(missing_segs["found"], false);
     assert!(missing_segs["hint"].as_str().unwrap().contains("recall files"), "{missing_segs}");
 
-    // Reversible controls (`pause`/`resume`) and `--json` no-op on zero-arg commands.
-    let paused = run(&["pause", "--json"]);
+    // Reversible controls (`indexing pause|resume`) and `--json` no-op on zero-arg commands.
+    let paused = run(&["indexing", "pause", "--json"]);
     assert_eq!(paused["paused"], true);
-    assert!(paused["hint"].as_str().unwrap().contains("recall resume"), "{paused}");
-    let resumed = run(&["resume", "--json"]);
+    assert!(paused["hint"].as_str().unwrap().contains("recall indexing resume"), "{paused}");
+    let resumed = run(&["indexing", "resume", "--json"]);
     assert_eq!(resumed["paused"], false);
-    assert!(resumed["hint"].as_str().unwrap().contains("recall pause"), "{resumed}");
+    assert!(resumed["hint"].as_str().unwrap().contains("recall indexing pause"), "{resumed}");
     assert!(run(&["status", "--json"]).get("roots").is_some());
     assert!(run(&["config", "--json"]).get("roots").is_some());
 }

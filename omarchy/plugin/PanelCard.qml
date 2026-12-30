@@ -21,7 +21,7 @@ Rectangle {
   // Emitted once the panel may really go away (never while the discard question is still open).
   signal closeRequested()
 
-  // The panel has just been summoned, with the options the caller passed (`recall settings`, a preset query).
+  // The panel has just been summoned, with the options the caller passed (`recall panel settings`, a preset query).
   function present(options: var) {
     if (options && options.query !== undefined) query.text = String(options.query).slice(0, 4096)
     // Settings left unsaved the last time are still in the form; show them rather than a search box hiding them.

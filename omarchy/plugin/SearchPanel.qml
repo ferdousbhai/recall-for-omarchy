@@ -4,7 +4,7 @@ import QtQuick
 import qs.Commons
 
 // The plugin's panel entry point. The shell loads it once (keepLoaded) with no bar and no widget to hang from, and
-// calls open() and close() for the hotkey, `recall toggle` and `recall settings`. It owns the daemon connection and
+// calls open() and close() for the hotkey, `recall panel` and `recall panel settings`. It owns the daemon connection and
 // a full-screen layer-shell window; what is drawn inside is PanelCard.
 Item {
   id: root
