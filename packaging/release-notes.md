@@ -1,8 +1,9 @@
-Recall for Omarchy v0.10.0 consolidates the CLI surface, hardens file and IPC boundaries, and updates Arch package dependencies.
+Recall for Omarchy v0.11.0 counts what it could not read, and says when a search was incomplete.
 
-- Consolidated CLI commands: moved `pause`/`resume` under `recall indexing`, `rank`/`forget` under `recall records`, and `settings`/`toggle` under `recall panel [settings]` (migrating managed Hyprland bindings on `recall setup` and refresh), dropped the unused `setup --skip-ocr` flag, and added `Try:` hints for removed forms.
-- Tightened CLI error hints, bounded output, and bundled `SKILL.md` for local agents.
-- Hardened file, IPC, and scratch boundaries, tightened search panel copy, upgraded Rust dependencies (`rusqlite` 0.44), and switched Arch dependencies from `gcc-libs` to `libgcc` and `libstdc++`.
+- A file whose words or pages could not be read (an OCR timeout, a page that could not be drawn) counts as failed, with the reason, and is read again when the tools change. What was read stays searchable.
+- A Lastbook that timed out or is damaged, and an index made with another model, are now said in the answer, the command line and the panel. They used to read as "no matches".
+- **Removed:** the `files`, `text`, `segments` and `config set` commands. Read `index.sqlite` with `sqlite3 -readonly` instead.
+- **Removed:** support for Lastbook 1.5.4 and older.
 - Install command (`install.sh` is unchanged since `v0.8.12`):
 
   ```
