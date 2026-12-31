@@ -267,7 +267,7 @@ fn service_hint(message: &str) -> &'static str {
     if message.contains("collection") {
         "Try: recall records forget <collection>  (use only letters, digits, -, _, ., :)"
     } else if message.contains("byte limit") {
-        "Try: recall text <SEGMENT_ID> --context 1  (or: recall segments <PATH> --from 1 --to 5 --text)"
+        "Try: recall search \"<query>\" --limit 10  (or query segments directly via sqlite3 -readonly -json)"
     } else if message.contains("models are not ready") {
         "Try: recall status  (or retry with --keyword-only / --fts)"
     } else if message.contains("timed out") {
@@ -286,9 +286,12 @@ fn output(reply: Value) -> Result<i32> {
     println!("{reply}");
     Ok(0)
 }
-const HELP: &str = "recall — local semantic + FTS5 search for media, binary docs, files, code, and Lastbook (JSON output)\n\nCommands:\n  search QUERY [--code] [--lastbook | --no-lastbook]\n               [--kind image|screenshot|pdf|doc|audio|video] [--folder DIR]\n               [--after DATE] [--before DATE] [--limit 1..100] [--per-file 1..20]\n               [--keyword-only | --fts]           (default --limit 10)\n  text SEGMENT_ID [--code] [--context N]\n  segments PATH [--code] [--from N] [--to N] [--limit 1..200] [--text]\n                                                  (default --limit 20, or 10 with --text)\n  files [--code] [--folder DIR] [--kind image|screenshot|pdf|doc|audio|video]\n        [--after DATE] [--before DATE] [--sort recent|oldest|path|size]\n        [--limit 1..200] [--offset N]             (default --limit 20)\n  status | doctor\n  indexing pause | resume             pause or resume background indexing\n  capabilities                        shared API and model revision\n  records rank COLLECTION QUERY [--limit N]\n                                      rank JSON records from stdin (32 MiB maximum)\n  records forget COLLECTION           delete that collection’s cached vectors\n  models [download]                   pinned model manifest with local paths; download the files now\n  panel [settings]                    toggle native Omarchy search panel (or open Settings)\n  config [set KEY JSON_VALUE]\n  skill [install]\n  setup\n  ocr                                 system OCR languages and availability\n\nExit status: 0 success (including no matches), 1 any failure. Results go to stdout; a failure is one JSON object\non stderr, {\"error\": message, \"kind\": \"usage\" | \"unavailable\" | \"service\" | \"failed\", \"hint\": \"Try: ...\"}.\nSearch requires recall-for-omarchy.service and automatically includes Lastbook when installed with a library.";
+const HELP: &str = "recall — local semantic + FTS5 search for media, binary docs, files, code, and Lastbook (JSON output)\n\nCommands:\n  search QUERY [--code] [--lastbook | --no-lastbook]\n               [--kind image|screenshot|pdf|doc|audio|video] [--folder DIR]\n               [--after DATE] [--before DATE] [--limit 1..100] [--per-file 1..20]\n               [--keyword-only | --fts]           (default --limit 10)\n  status | doctor\n  indexing pause | resume             pause or resume background indexing\n  capabilities                        shared API and model revision\n  records rank COLLECTION QUERY [--limit N]\n                                      rank JSON records from stdin (32 MiB maximum)\n  records forget COLLECTION           delete that collection’s cached vectors\n  models [download]                   pinned model manifest with local paths; download the files now\n  panel [settings]                    toggle native Omarchy search panel (or open Settings)\n  config                              effective settings and resolved paths\n  skill [install]\n  setup\n  ocr                                 system OCR languages and availability\n\nExit status: 0 success (including no matches), 1 any failure. Results go to stdout; a failure is one JSON object\non stderr, {\"error\": message, \"kind\": \"usage\" | \"unavailable\" | \"service\" | \"failed\", \"hint\": \"Try: ...\"}.\nSearch requires recall-for-omarchy.service and automatically includes Lastbook when installed with a library.";
 
-const CONFIG_KEYS_HINT: &str = "Try: recall config  (keys: roots, code_roots, excluded_folders, excluded_types, code_excluded, code_editor, index_on_battery, encoder_idle_seconds, index_directory, models_directory)";
+const CONFIG_EDIT_HINT: &str = "Try: edit ~/.config/recall/settings.json  (inspect effective settings: recall config)";
+const SQLITE_FILES_HINT: &str = "Try: sqlite3 -readonly -json ~/.local/share/recall/index/index.sqlite \"SELECT path, kind, size, datetime(mtime,'unixepoch') AS modified, state FROM files ORDER BY mtime DESC LIMIT 20\"";
+const SQLITE_TEXT_HINT: &str = "Try: sqlite3 -readonly -json ~/.local/share/recall/index/index.sqlite \"SELECT s.id AS segment_id, f.path, s.kind, s.loc, s.loc_end, coalesce(fts.original, fts.body) AS text FROM segments s JOIN files f ON f.id = s.file LEFT JOIN fts ON fts.rowid = s.id WHERE s.id = <SEGMENT_ID>\"";
+const SQLITE_SEGMENTS_HINT: &str = "Try: sqlite3 -readonly -json ~/.local/share/recall/index/index.sqlite \"SELECT s.id AS segment_id, s.kind, s.loc, s.loc_end, coalesce(fts.original, fts.body) AS text FROM segments s JOIN files f ON f.id = s.file LEFT JOIN fts ON fts.rowid = s.id WHERE f.path = '/abs/path.pdf' AND s.kind != 'name' AND s.loc BETWEEN 1 AND 5 ORDER BY s.loc LIMIT 20\"";
 const RANK_HINT: &str = "Try: echo '[{\"id\":\"1\",\"text\":\"example\"}]' | recall records rank my-collection \"<query>\" --limit 10";
 
 fn wants_help(args: &[String]) -> bool {
@@ -321,21 +324,21 @@ fn expect_no_args(command: &str, args: &[String]) -> Result<()> {
 
 fn unknown_command_error(command: &str) -> Error {
     let (msg, hint) = match command {
-        "list" | "ls" | "browse" => (
-            format!("Unknown command '{command}'; use 'files' to list indexed files"),
-            "Try: recall files --limit 20",
+        "files" | "list" | "ls" | "browse" => (
+            format!("Unknown command '{command}'; query indexed files directly in SQLite"),
+            SQLITE_FILES_HINT,
         ),
         "find" | "query" | "grep" | "lookup" => (
             format!("Unknown command '{command}'; use 'search' to query the index"),
             "Try: recall search \"<query>\" --limit 10",
         ),
-        "show" | "read" | "get" | "cat" | "passage" => (
-            format!("Unknown command '{command}'; use 'text' for a hit's segment_id or 'segments' for file pages"),
-            "Try: recall text <SEGMENT_ID> --context 1  (or: recall segments <PATH> --from 1 --to 5 --text)",
+        "text" | "show" | "read" | "get" | "cat" | "passage" => (
+            format!("Unknown command '{command}'; query segment text directly in SQLite"),
+            SQLITE_TEXT_HINT,
         ),
-        "pages" | "chunks" => (
-            format!("Unknown command '{command}'; use 'segments' to inspect a file's pages or chunks"),
-            "Try: recall segments <PATH> --from 1 --to 5 --text",
+        "segments" | "pages" | "chunks" => (
+            format!("Unknown command '{command}'; query file segments directly in SQLite"),
+            SQLITE_SEGMENTS_HINT,
         ),
         "info" | "health" | "check" | "stats" => (
             format!("Unknown command '{command}'; use 'status' or 'doctor'"),
@@ -373,13 +376,17 @@ fn unknown_command_error(command: &str) -> Error {
             format!("Unknown command '{command}'; manage the daemon via systemd"),
             "Try: systemctl --user start recall-for-omarchy && recall status",
         ),
-        "set" | "get-config" => (
-            format!("Unknown command '{command}'; use 'config' or 'config set'"),
-            "Try: recall config  (or: recall config set KEY JSON_VALUE)",
+        "set" => (
+            "Unknown command 'set'; edit ~/.config/recall/settings.json directly (the daemon reloads on save)".into(),
+            CONFIG_EDIT_HINT,
+        ),
+        "get-config" => (
+            "Unknown command 'get-config'; use 'config' to inspect effective settings".into(),
+            "Try: recall config",
         ),
         _ => (
             format!("Unknown command: {command}"),
-            "Try: recall --help  (commands: search, files, text, segments, status, doctor, config, ocr, indexing)",
+            "Try: recall --help  (commands: search, status, doctor, indexing, capabilities, records, models, panel, config, skill, setup, ocr)",
         ),
     };
     usage_hint(msg, hint)
@@ -394,24 +401,6 @@ fn unknown_search_option(opt: &str) -> Error {
         "--since" | "--from" => "Use --after instead. Try: recall search \"<query>\" --after 2026-01-01",
         "--until" | "--to" => "Use --before instead. Try: recall search \"<query>\" --before 2026-12-31",
         _ => "Try: recall search \"<query>\" [--code] [--kind image|screenshot|pdf|doc|audio|video] [--folder DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--limit 1..100] [--keyword-only|--fts]",
-    };
-    usage_hint(format!("Unknown option: {opt}"), hint)
-}
-
-fn unknown_files_option(opt: &str) -> Error {
-    if !opt.starts_with('-') {
-        return usage_hint(
-            format!("Unexpected positional argument '{opt}'; pass folders with --folder"),
-            format!("Try: recall files --folder {opt} --limit 20"),
-        );
-    }
-    let hint = match opt {
-        "-n" | "--top" | "--max" => "Use --limit instead. Try: recall files --limit 20",
-        "--type" | "-k" => "Use --kind instead. Try: recall files --kind pdf --limit 20",
-        "--dir" | "--path" | "--root" => "Use --folder instead. Try: recall files --folder ~/Documents --limit 20",
-        "--since" | "--from" => "Use --after instead. Try: recall files --after 2026-01-01 --limit 20",
-        "--until" | "--to" => "Use --before instead. Try: recall files --before 2026-12-31 --limit 20",
-        _ => "Try: recall files [--code] [--kind image|screenshot|pdf|doc|audio|video] [--folder DIR] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--sort recent|oldest|path|size] [--limit 1..200] [--offset N]",
     };
     usage_hint(format!("Unknown option: {opt}"), hint)
 }
@@ -610,268 +599,6 @@ fn payload(args: &[String]) -> Result<Value> {
             }
             if per_file > 1 {
                 value["per_file"] = json!(per_file);
-            }
-        }
-        "text" => {
-            const TEXT_HINT: &str = "Try: recall text <SEGMENT_ID> --context 1  (get segment_id from: recall search \"<query>\")";
-            let mut id: Option<u64> = None;
-            let mut code = false;
-            let mut context = 0u64;
-            let mut at = 1;
-            while at < args.len() {
-                match args[at].as_str() {
-                    "--code" => code = true,
-                    "--json" => (),
-                    "--context" => {
-                        at += 1;
-                        let Some(next) = args.get(at) else {
-                            return Err(usage_hint("Option --context needs a value", "Try: recall text <SEGMENT_ID> --context 1"));
-                        };
-                        context = next.parse::<u64>().map_err(|_| {
-                            usage_hint(
-                                format!("Invalid --context '{next}'; must be a non-negative integer"),
-                                "Try: recall text <SEGMENT_ID> --context 1",
-                            )
-                        })?;
-                    }
-                    s if s.starts_with('-') => {
-                        return Err(usage_hint(format!("Unknown option: {s}"), TEXT_HINT));
-                    }
-                    raw => {
-                        if id.is_some() {
-                            return Err(usage_hint("Usage: recall text ID [--code] [--context N]", TEXT_HINT));
-                        }
-                        let parsed = raw.parse::<u64>().map_err(|_| {
-                            usage_hint(format!("Invalid segment ID '{raw}'"), TEXT_HINT)
-                        })?;
-                        if parsed == 0 {
-                            return Err(usage_hint("Segment must be positive", TEXT_HINT));
-                        }
-                        id = Some(parsed);
-                    }
-                }
-                at += 1;
-            }
-            let Some(id) = id else {
-                return Err(usage_hint("Usage: recall text ID [--code] [--context N]", TEXT_HINT));
-            };
-            value = json!({"op":"text", "segment":id, "code":code});
-            if context > 0 {
-                value["context"] = json!(context);
-            }
-        }
-        "segments" => {
-            const SEG_HINT: &str = "Try: recall segments /abs/path/file.pdf --from 1 --to 5 --text";
-            let mut path: Option<String> = None;
-            let mut code = false;
-            let mut from: Option<f64> = None;
-            let mut to: Option<f64> = None;
-            let mut limit: Option<u64> = None;
-            let mut include_text = false;
-            let mut at = 1;
-            let mut positional = false;
-            while at < args.len() {
-                let arg = &args[at];
-                if positional {
-                    if path.is_some() {
-                        return Err(usage_hint("Usage: recall segments PATH [--code] [--from N] [--to N] [--limit 1..200] [--text]", SEG_HINT));
-                    }
-                    path = Some(cli_path(arg, "path", SEG_HINT)?);
-                } else {
-                    match arg.as_str() {
-                        "--" => positional = true,
-                        "--code" => code = true,
-                        "--text" => include_text = true,
-                        "--json" => (),
-                        "--from" | "--to" | "--limit" => {
-                            at += 1;
-                            let Some(next) = args.get(at) else {
-                                return Err(usage_hint(format!("Option {arg} needs a value"), SEG_HINT));
-                            };
-                            match arg.as_str() {
-                                "--from" => {
-                                    let n: f64 = next.parse().map_err(|_| {
-                                        usage_hint(format!("Invalid --from value '{next}'"), SEG_HINT)
-                                    })?;
-                                    if !n.is_finite() {
-                                        return Err(usage_hint("Invalid --from value", SEG_HINT));
-                                    }
-                                    from = Some(n);
-                                }
-                                "--to" => {
-                                    let n: f64 = next.parse().map_err(|_| {
-                                        usage_hint(format!("Invalid --to value '{next}'"), SEG_HINT)
-                                    })?;
-                                    if !n.is_finite() {
-                                        return Err(usage_hint("Invalid --to value", SEG_HINT));
-                                    }
-                                    to = Some(n);
-                                }
-                                "--limit" => {
-                                    limit = Some(next.parse::<u64>().map_err(|_| {
-                                        usage_hint(format!("Invalid --limit '{next}'; must be 1..200"), SEG_HINT)
-                                    })?);
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        s if s.starts_with('-') => {
-                            let hint = if s == "--pages" || s == "--page" {
-                                "Use --from N --to M instead. Try: recall segments /abs/path/file.pdf --from 1 --to 5 --text"
-                            } else {
-                                SEG_HINT
-                            };
-                            return Err(usage_hint(format!("Unknown option: {s}"), hint));
-                        }
-                        raw => {
-                            if path.is_some() {
-                                return Err(usage_hint("Usage: recall segments PATH [--code] [--from N] [--to N] [--limit 1..200] [--text]", SEG_HINT));
-                            }
-                            path = Some(cli_path(raw, "path", SEG_HINT)?);
-                        }
-                    }
-                }
-                at += 1;
-            }
-            let Some(path) = path else {
-                return Err(usage_hint("Usage: recall segments PATH [--code] [--from N] [--to N] [--limit 1..200] [--text]", SEG_HINT));
-            };
-            let limit = limit.unwrap_or(if include_text { 10 } else { 20 });
-            if !(1..=200).contains(&limit) {
-                return Err(usage_hint("--limit must be between 1 and 200", SEG_HINT));
-            }
-            if let (Some(a), Some(b)) = (from, to) {
-                if a > b {
-                    return Err(usage_hint("--from must not exceed --to", SEG_HINT));
-                }
-            }
-            value = json!({"op":"segments", "path":path, "code":code, "limit":limit, "include_text":include_text});
-            if let Some(a) = from {
-                value["from"] = json!(a);
-            }
-            if let Some(b) = to {
-                value["to"] = json!(b);
-            }
-        }
-        "files" => {
-            let mut code = false;
-            let mut kinds = Vec::new();
-            let mut folder: Option<String> = None;
-            let mut after: Option<(String, f64)> = None;
-            let mut before: Option<(String, f64)> = None;
-            let mut sort = "recent".to_string();
-            let mut limit = recall::searcher::FILES_DEFAULT_LIMIT as u64;
-            let mut offset = 0u64;
-            let mut at = 1;
-            while at < args.len() {
-                match args[at].as_str() {
-                    "--code" => code = true,
-                    "--json" => (),
-                    "--kind" | "--folder" | "--after" | "--before" | "--sort" | "--limit" | "--offset" => {
-                        let flag = args[at].as_str();
-                        at += 1;
-                        let Some(next) = args.get(at) else {
-                            return Err(usage_hint(
-                                format!("Option {flag} needs a value"),
-                                "Try: recall files --limit 20",
-                            ));
-                        };
-                        match flag {
-                            "--kind" => {
-                                if !SEARCH_KINDS.contains(&next.as_str()) {
-                                    return Err(usage_hint(
-                                        format!("Invalid kind '{next}'; valid kinds: {}", SEARCH_KINDS.join(", ")),
-                                        "Try: recall files --kind pdf --limit 20",
-                                    ));
-                                }
-                                kinds.push(next.clone());
-                            }
-                            "--folder" => {
-                                folder = Some(cli_path(
-                                    next,
-                                    "folder",
-                                    "Try: recall files --folder ~/Documents --limit 20",
-                                )?);
-                            }
-                            "--after" => {
-                                let ts = recall::searcher::parse_timestamp(next, false).map_err(|e| {
-                                    usage_hint(e.to_string(), "Try: recall files --after 2026-01-01 --limit 20")
-                                })?;
-                                after = Some((next.clone(), ts));
-                            }
-                            "--before" => {
-                                let ts = recall::searcher::parse_timestamp(next, true).map_err(|e| {
-                                    usage_hint(e.to_string(), "Try: recall files --before 2026-12-31 --limit 20")
-                                })?;
-                                before = Some((next.clone(), ts));
-                            }
-                            "--sort" => {
-                                if recall::searcher::FileSort::parse(next).is_none() {
-                                    return Err(usage_hint(
-                                        "--sort must be recent, oldest, path, or size",
-                                        "Try: recall files --sort recent --limit 20",
-                                    ));
-                                }
-                                sort = next.clone();
-                            }
-                            "--limit" => {
-                                limit = next.parse::<u64>().map_err(|_| {
-                                    usage_hint(
-                                        format!("Invalid --limit '{next}'; must be 1..{}", recall::searcher::FILES_MAX_LIMIT),
-                                        "Try: recall files --limit 20",
-                                    )
-                                })?;
-                            }
-                            "--offset" => {
-                                offset = next.parse::<u64>().map_err(|_| {
-                                    usage_hint(
-                                        format!("Invalid --offset '{next}'; must be a non-negative integer"),
-                                        "Try: recall files --limit 20 --offset 0",
-                                    )
-                                })?;
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
-                    other => return Err(unknown_files_option(other)),
-                }
-                at += 1;
-            }
-            if !(1..=recall::searcher::FILES_MAX_LIMIT as u64).contains(&limit) {
-                return Err(usage_hint(
-                    format!("--limit must be between 1 and {} (got {limit})", recall::searcher::FILES_MAX_LIMIT),
-                    "Try: recall files --limit 20",
-                ));
-            }
-            if code && !kinds.is_empty() {
-                return Err(usage_hint(
-                    "Cannot combine --code with --kind",
-                    "Try: recall files --code --limit 20",
-                ));
-            }
-            if let (Some((_, a)), Some((_, b))) = (&after, &before) {
-                if a > b {
-                    return Err(usage_hint(
-                        "--after must not be later than --before",
-                        "Try: recall files --after 2026-01-01 --before 2026-12-31 --limit 20",
-                    ));
-                }
-            }
-            value = json!({"op":"files", "code":code, "sort":sort, "limit":limit});
-            if offset > 0 {
-                value["offset"] = json!(offset);
-            }
-            if !kinds.is_empty() {
-                value["kinds"] = json!(kinds);
-            }
-            if let Some(dir) = folder {
-                value["folder"] = json!(dir);
-            }
-            if let Some((raw, _)) = after {
-                value["after"] = json!(raw);
-            }
-            if let Some((raw, _)) = before {
-                value["before"] = json!(raw);
             }
         }
         "status" => {
@@ -1161,38 +888,10 @@ pub fn run(args: Vec<String>) -> Result<i32> {
             if args.len() == 1 || args == ["config", "--json"] {
                 return output(load_config()?);
             }
-            if args.len() != 4 || args[1] != "set" {
-                return Err(usage_hint(
-                    "Usage: recall config set KEY JSON_VALUE (replaces the whole value; nothing was changed)",
-                    CONFIG_KEYS_HINT,
-                ));
-            }
-            if !defaults().as_object().unwrap().contains_key(&args[2]) {
-                return Err(usage_hint(
-                    format!("Unknown config key '{}'; nothing was changed", args[2]),
-                    CONFIG_KEYS_HINT,
-                ));
-            }
-            let mut config = load_config()?;
-            let value = match serde_json::from_str(&args[3]) {
-                Ok(value) => value,
-                Err(error) => {
-                    return Err(usage_hint(
-                        format!("Invalid JSON value ({error}); nothing was changed"),
-                        format!("Try: recall config set {} '<valid-json>'  (inspect current values: recall config)", args[2]),
-                    ));
-                }
-            };
-            config[&args[2]] = value;
-            settle_models(&mut config);
-            if let Err(error) = validate_config(&config) {
-                return Err(usage_hint(
-                    format!("{error}; nothing was changed"),
-                    CONFIG_KEYS_HINT,
-                ));
-            }
-            save_config(&config)?;
-            output(config)
+            Err(usage_hint(
+                "recall config is read-only; edit ~/.config/recall/settings.json directly (nothing was changed)",
+                CONFIG_EDIT_HINT,
+            ))
         }
         _ => {
             let payload = payload(&args)?;
@@ -1202,7 +901,7 @@ pub fn run(args: Vec<String>) -> Result<i32> {
             {
                 reply["warning"] = json!(format!("Semantic encoding failed; results may contain only keyword matches: {}", reply["encoder_error"]));
             }
-            say_sources(&payload, &mut reply);
+            say_sources(&payload, &reply);
             enrich_reply(&payload, &mut reply);
             output(reply)
         }
@@ -1213,179 +912,65 @@ fn enrich_reply(payload: &Value, reply: &mut Value) {
     if reply.get("error").is_some() || reply["skipped"] == true {
         return;
     }
-    match payload["op"].as_str() {
-        Some("search") => {
-            let hits = reply["hits"].as_array().map_or(0, Vec::len);
-            let limit = payload["limit"].as_u64().unwrap_or(10) as usize;
-            let query = payload["query"].as_str().unwrap_or("");
-            if hits == 0 {
-                let hint = if reply["code"] == true || recall::model::code_query::text(query).is_some() {
-                    "No code matches (0). Check code_roots with: recall status  (or list files: recall files --code --limit 20)"
-                } else if recall::model::lastbook_query::text(query).is_some() {
-                    "No Lastbook matches (0). Try broader terms or: lastbook search \"<query>\" --read"
-                } else {
-                    "No matches (0). Check indexed roots with: recall status  (or retry with --keyword-only, broader terms, or recall files --limit 20)"
-                };
-                reply["hint"] = json!(hint);
-            } else if hits >= limit {
-                reply["truncated"] = json!(true);
-                reply["hint"] = json!(format!(
-                    "Showing {hits} hits (limit {limit} reached); raise --limit N or narrow with --kind, --folder, or --after"
-                ));
-            }
-        }
-        Some("files") => {
-            let total = reply["total"].as_u64().unwrap_or(0);
-            let offset = reply["offset"].as_u64().unwrap_or(0);
-            let shown = reply["files"].as_array().map_or(0, Vec::len) as u64;
-            let limit = payload["limit"].as_u64().unwrap_or(recall::searcher::FILES_DEFAULT_LIMIT as u64);
-            let code_flag = if payload["code"] == true { " --code" } else { "" };
-            if total == 0 {
-                reply["hint"] = json!("No indexed files match (0). Check configured roots with: recall status");
-            } else if shown == 0 && offset >= total {
-                reply["hint"] = json!(format!(
-                    "Offset {offset} is past {total} matching files. Try: recall files{code_flag} --limit {limit} --offset 0"
-                ));
-            } else if offset + shown < total {
-                let next = offset + shown;
-                reply["truncated"] = json!(true);
-                reply["next_offset"] = json!(next);
-                reply["hint"] = json!(format!(
-                    "Showing {shown} of {total} files (offset {offset}); next page: recall files{code_flag} --limit {limit} --offset {next}"
-                ));
-            }
-        }
-        Some("segments") => {
-            let code_flag = if payload["code"] == true { " --code" } else { "" };
-            let text_flag = if payload["include_text"] == true { " --text" } else { "" };
-            let path = reply["path"].as_str().or_else(|| payload["path"].as_str()).unwrap_or("<PATH>");
-            if reply["found"] != true {
-                reply["hint"] = json!(format!(
-                    "File not indexed or outside configured roots (0 segments). Check indexed paths with: recall files{code_flag} --limit 20"
-                ));
+    if payload["op"].as_str() == Some("search") {
+        let hits = reply["hits"].as_array().map_or(0, Vec::len);
+        let limit = payload["limit"].as_u64().unwrap_or(10) as usize;
+        let query = payload["query"].as_str().unwrap_or("");
+        if hits == 0 {
+            let hint = if reply["code"] == true || recall::model::code_query::text(query).is_some() {
+                "No code matches (0). Check code_roots with: recall status  (or query code.sqlite via sqlite3 -readonly -json)"
+            } else if recall::model::lastbook_query::text(query).is_some() {
+                "No Lastbook matches (0). Try broader terms or: lastbook search \"<query>\" --read"
             } else {
-                let total = reply["total"].as_u64().unwrap_or(0);
-                let segs = reply["segments"].as_array();
-                let shown = segs.map_or(0, Vec::len);
-                if shown == 0 {
-                    reply["hint"] = json!(format!(
-                        "No segments in requested range (0 of {total} total). Try: recall segments {path}{code_flag} --limit 20"
-                    ));
-                } else if reply["truncated"] == true {
-                    let next_loc = segs
-                        .and_then(|s| s.last())
-                        .and_then(|last| last["loc"].as_f64())
-                        .filter(|v| v.is_finite())
-                        .map(|v| (v as u64) + 1);
-                    let limit = payload["limit"].as_u64().unwrap_or(10);
-                    let next_cmd = if let Some(start) = next_loc {
-                        let end = start + limit.saturating_sub(1);
-                        format!("recall segments {path}{code_flag} --from {start} --to {end}{text_flag}")
-                    } else {
-                        format!("recall segments {path}{code_flag} --limit {}{text_flag}", (limit * 2).min(200))
-                    };
-                    reply["hint"] = json!(format!(
-                        "Showing {shown} of {total} segments; continue with: {next_cmd}"
-                    ));
-                }
-            }
+                "No matches (0). Check indexed roots with: recall status  (or retry with --keyword-only or broader terms)"
+            };
+            reply["hint"] = json!(hint);
+        } else if hits >= limit {
+            reply["truncated"] = json!(true);
+            reply["hint"] = json!(format!(
+                "Showing {hits} hits (limit {limit} reached); raise --limit N or narrow with --kind, --folder, or --after"
+            ));
         }
-        Some("text") if reply["text"].is_null() => {
-            reply["hint"] = json!(
-                "Segment not found or outside indexed roots (segment IDs change after reindexing). Try: recall search \"<query>\" --limit 10"
-            );
-        }
-        _ => (),
     }
 }
-/// Say what a search/files/segments listed or `text`/`segments --text` read to a harness that asked (`recall::sources`).
-/// For plain `text` without `--context`, the passage's `path` is taken out so stdout keeps its original shape.
-fn say_sources(payload: &Value, reply: &mut Value) {
-    let keep_text_path = payload["op"] == "text" && payload["context"].as_u64().unwrap_or(0) > 0;
-    let path = if payload["op"] == "text" && !keep_text_path {
-        reply.as_object_mut().and_then(|reply| reply.remove("path"))
-    } else {
-        reply.get("path").cloned()
-    };
-    if reply.get("error").is_some() {
+/// Say what a search listed to a harness that asked (`recall::sources`).
+fn say_sources(payload: &Value, reply: &Value) {
+    if reply.get("error").is_some() || payload["op"] != "search" {
         return;
     }
     let shown = |value: &Value| value.as_str().filter(|text| !text.trim().is_empty()).map(String::from);
-    if payload["op"] == "search" {
-        let hits = reply["hits"].as_array().into_iter().flatten();
-        sources::say_records(sources::How::Listed, hits.filter_map(|hit| {
-            let text = shown(&hit["excerpt"]).or_else(|| shown(&hit["location"])).unwrap_or_default();
-            if hit["source"].as_str() == Some("lastbook") {
-                let doc_id = hit["doc_id"].as_str()?;
-                let name = hit["name"].as_str()?;
-                let lb_kind = hit["lastbook_kind"].as_str().unwrap_or("");
-                let (id, title) = if lb_kind == "pdf" {
-                    if let Some(page) = hit["loc"].as_f64().filter(|v| v.is_finite() && *v >= 1.0).map(|v| v as u64) {
-                        (format!("read:{doc_id}:{page}"), format!("{name}, p. {page}"))
-                    } else {
-                        (doc_id.to_string(), name.to_string())
-                    }
-                } else if lb_kind == "video" {
-                    if let Some(t) = hit["loc"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64) {
-                        (format!("watch:{doc_id}:{t}"), format!("{name} ({}:{:02})", t / 60, t % 60))
-                    } else {
-                        (doc_id.to_string(), name.to_string())
-                    }
+    let hits = reply["hits"].as_array().into_iter().flatten();
+    sources::say_records(sources::How::Listed, hits.filter_map(|hit| {
+        let text = shown(&hit["excerpt"]).or_else(|| shown(&hit["location"])).unwrap_or_default();
+        if hit["source"].as_str() == Some("lastbook") {
+            let doc_id = hit["doc_id"].as_str()?;
+            let name = hit["name"].as_str()?;
+            let lb_kind = hit["lastbook_kind"].as_str().unwrap_or("");
+            let (id, title) = if lb_kind == "pdf" {
+                if let Some(page) = hit["loc"].as_f64().filter(|v| v.is_finite() && *v >= 1.0).map(|v| v as u64) {
+                    (format!("read:{doc_id}:{page}"), format!("{name}, p. {page}"))
                 } else {
                     (doc_id.to_string(), name.to_string())
-                };
-                let from = shown(&hit["encyclopedia"]).or_else(|| shown(&hit["publisher"]));
-                return Some(sources::Record { app: "lastbook", id, title, from, at: None, text });
-            }
-            sources::Item {
-                path: hit["path"].as_str()?.to_string(),
-                modified: hit["modified"].as_f64(),
-                text,
-            }
-            .into_record()
-        }));
-    } else if payload["op"] == "files" {
-        let files = reply["files"].as_array().into_iter().flatten();
-        sources::say(
-            sources::How::Listed,
-            files.filter_map(|file| {
-                Some(sources::Item {
-                    path: file["path"].as_str()?.to_string(),
-                    modified: file["modified"].as_f64(),
-                    text: file["kind"].as_str().unwrap_or("").to_string(),
-                })
-            }),
-        );
-    } else if payload["op"] == "segments" && reply["found"] == true {
-        if let Some(file_path) = path.as_ref().and_then(Value::as_str) {
-            let include_text = payload["include_text"].as_bool().unwrap_or(false);
-            let how = if include_text { sources::How::Read } else { sources::How::Listed };
-            let text = reply["segments"]
-                .as_array()
-                .and_then(|segs| {
-                    segs.iter().find_map(|s| {
-                        shown(&s["text"]).or_else(|| shown(&s["excerpt"])).or_else(|| shown(&s["location"]))
-                    })
-                })
-                .unwrap_or_default();
-            sources::say(
-                how,
-                std::iter::once(sources::Item {
-                    path: file_path.to_string(),
-                    modified: reply["modified"].as_f64(),
-                    text,
-                }),
-            );
+                }
+            } else if lb_kind == "video" {
+                if let Some(t) = hit["loc"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64) {
+                    (format!("watch:{doc_id}:{t}"), format!("{name} ({}:{:02})", t / 60, t % 60))
+                } else {
+                    (doc_id.to_string(), name.to_string())
+                }
+            } else {
+                (doc_id.to_string(), name.to_string())
+            };
+            let from = shown(&hit["encyclopedia"]).or_else(|| shown(&hit["publisher"]));
+            return Some(sources::Record { app: "lastbook", id, title, from, at: None, text });
         }
-    } else if let (Some(path), Some(text)) = (path.as_ref().and_then(Value::as_str), shown(&reply["text"])) {
-        sources::say(sources::How::Read, std::iter::once_with(|| sources::Item {
-            path: path.to_string(),
-            modified: fs::metadata(path).and_then(|file| file.modified()).ok().and_then(|modified| {
-                modified.duration_since(std::time::UNIX_EPOCH).ok().map(|since| since.as_secs_f64())
-            }),
+        sources::Item {
+            path: hit["path"].as_str()?.to_string(),
+            modified: hit["modified"].as_f64(),
             text,
-        }));
-    }
+        }
+        .into_record()
+    }));
 }
 pub(super) fn toggle(settings: bool) -> Result<()> {
     checked(
@@ -1816,7 +1401,7 @@ mod tests {
         assert!(payload(&args(&["search", "burns", "--code", "--lastbook"])).is_err());
         assert!(payload(&args(&["search", "lastbook: burns", "--no-lastbook"])).is_err());
         assert!(payload(&args(&["search", "lastbook: burns", "--code"])).is_err());
-        // Closed-loop search filters, FTS5 mode, context reading, segments, and files listing.
+        // Closed-loop search filters, FTS5 mode, and indexing controls.
         let filtered = payload(&args(&[
             "search", "\"early termination\" AND indemnity", "--fts", "--folder", "/tmp/tax",
             "--after", "2026-01-01", "--before", "2026-03-31", "--per-file", "3", "--kind", "pdf",
@@ -1829,31 +1414,9 @@ mod tests {
         assert!(payload(&args(&["search", "burns", "--lastbook", "--fts"])).is_err());
         assert!(payload(&args(&["search", "burns", "--after", "2026-04-01", "--before", "2026-03-01"])).is_err());
         assert!(payload(&args(&["search", "burns", "--per-file", "21"])).is_err());
-        assert_eq!(
-            payload(&args(&["text", "42", "--context", "2"])).unwrap(),
-            json!({"op":"text","segment":42,"code":false,"context":2})
-        );
-        assert_eq!(
-            payload(&args(&["text", "42", "--context", "25"])).unwrap(),
-            json!({"op":"text","segment":42,"code":false,"context":25})
-        );
-        assert!(payload(&args(&["text", "42", "--context", "-1"])).is_err());
-        assert_eq!(
-            payload(&args(&["segments", "/tmp/a.pdf", "--from", "2", "--to", "5", "--text", "--limit", "10"])).unwrap(),
-            json!({"op":"segments","path":"/tmp/a.pdf","code":false,"from":2.0,"to":5.0,"limit":10,"include_text":true})
-        );
-        assert!(payload(&args(&["segments", "/tmp/a.pdf", "--from", "5", "--to", "2"])).is_err());
-        assert_eq!(
-            payload(&args(&["files", "--folder", "/tmp/tax", "--kind", "pdf", "--after", "2026-01-01", "--sort", "oldest", "--limit", "25"])).unwrap(),
-            json!({"op":"files","code":false,"folder":"/tmp/tax","kinds":["pdf"],"after":"2026-01-01","sort":"oldest","limit":25})
-        );
-        assert_eq!(
-            payload(&args(&["files", "--limit", "25", "--offset", "50"])).unwrap(),
-            json!({"op":"files","code":false,"sort":"recent","limit":25,"offset":50})
-        );
-        assert!(payload(&args(&["files", "--offset", "-1"])).is_err());
-        assert!(payload(&args(&["files", "--sort", "invalid"])).is_err());
-        assert!(payload(&args(&["files", "--code", "--kind", "pdf"])).is_err());
+        assert!(payload(&args(&["text", "42"])).is_err());
+        assert!(payload(&args(&["segments", "/tmp/a.pdf"])).is_err());
+        assert!(payload(&args(&["files", "--limit", "25"])).is_err());
         assert_eq!(
             payload(&args(&["indexing", "pause"])).unwrap(),
             json!({"op":"pause","paused":true})
@@ -1907,11 +1470,16 @@ mod tests {
             assert_eq!(f.kind, "usage", "{raw:?}");
             f.hint.clone().expect("hint")
         };
-        assert!(hint_of(&["list"]).contains("Try: recall files --limit 20"));
+        assert!(hint_of(&["files"]).contains("Try: sqlite3 -readonly -json"));
+        assert!(hint_of(&["list"]).contains("Try: sqlite3 -readonly -json"));
         assert!(hint_of(&["find", "burn"]).contains("Try: recall search"));
         assert!(hint_of(&["query", "burn"]).contains("Try: recall search"));
-        assert!(hint_of(&["show", "12"]).contains("Try: recall text"));
-        assert!(hint_of(&["read", "12"]).contains("Try: recall text"));
+        assert!(hint_of(&["text", "12"]).contains("Try: sqlite3 -readonly -json"));
+        assert!(hint_of(&["show", "12"]).contains("Try: sqlite3 -readonly -json"));
+        assert!(hint_of(&["read", "12"]).contains("Try: sqlite3 -readonly -json"));
+        assert!(hint_of(&["segments", "/tmp/a.pdf"]).contains("Try: sqlite3 -readonly -json"));
+        assert!(hint_of(&["pages", "/tmp/a.pdf"]).contains("Try: sqlite3 -readonly -json"));
+        assert!(hint_of(&["set"]).contains("~/.config/recall/settings.json"));
         assert!(hint_of(&["index", "/tmp"]).contains("Try: recall status"));
         assert!(hint_of(&["pause"]).contains("Try: recall indexing pause"));
         assert!(hint_of(&["resume"]).contains("Try: recall indexing resume"));
@@ -1923,16 +1491,10 @@ mod tests {
         assert!(hint_of(&["bogus"]).contains("Try: recall --help"));
         assert!(hint_of(&["search", "burn", "-n", "5"]).contains("--limit"));
         assert!(hint_of(&["search", "burn", "--kind", "bad"]).contains("Try: recall search"));
-        assert!(hint_of(&["files", "/tmp/pics"]).contains("Try: recall files --folder /tmp/pics --limit 20"));
-        assert!(hint_of(&["segments", "/tmp/a.pdf", "--pages", "1-3"]).contains("--from"));
-        // Bounded defaults: files=20, segments=20 metadata / 10 with --text.
-        assert_eq!(payload(&args(&["files"])).unwrap()["limit"], 20);
-        assert_eq!(payload(&args(&["segments", "/tmp/a.pdf"])).unwrap()["limit"], 20);
-        assert_eq!(payload(&args(&["segments", "/tmp/a.pdf", "--text"])).unwrap()["limit"], 10);
         // Help detection works on `help`, `--help`, `-h`, and `<cmd> --help`, and stops at `--`.
         assert!(wants_help(&args(&["help"])));
         assert!(wants_help(&args(&["search", "--help"])));
-        assert!(wants_help(&args(&["files", "-h"])));
+        assert!(wants_help(&args(&["status", "-h"])));
         assert!(!wants_help(&args(&["search", "--", "--help"])));
     }
     #[test]
@@ -1940,20 +1502,12 @@ mod tests {
         let mut empty_search = json!({"hits":[],"strong":0,"meaning":false,"code":false});
         enrich_reply(&json!({"op":"search","query":"missing","limit":10}), &mut empty_search);
         assert!(empty_search["hint"].as_str().unwrap().contains("No matches (0)"));
+        assert!(!empty_search["hint"].as_str().unwrap().contains("recall files"));
 
-        let mut paged_files = json!({"total":25,"offset":0,"code":false,"files":[{"name":"a"},{"name":"b"}]});
-        enrich_reply(&json!({"op":"files","code":false,"limit":2}), &mut paged_files);
-        assert_eq!(paged_files["truncated"], true);
-        assert_eq!(paged_files["next_offset"], 2);
-        assert!(paged_files["hint"].as_str().unwrap().contains("--offset 2"));
-
-        let mut trunc_segs = json!({"found":true,"path":"/tmp/a.pdf","total":30,"truncated":true,"segments":[{"loc":10.0}]});
-        enrich_reply(&json!({"op":"segments","path":"/tmp/a.pdf","code":false,"limit":10,"include_text":true}), &mut trunc_segs);
-        assert!(trunc_segs["hint"].as_str().unwrap().contains("--from 11 --to 20 --text"));
-
-        let mut missing_text = json!({"text":null});
-        enrich_reply(&json!({"op":"text","segment":99}), &mut missing_text);
-        assert!(missing_text["hint"].as_str().unwrap().contains("Try: recall search"));
+        let mut full_search = json!({"hits":[{"path":"/tmp/a.pdf"},{"path":"/tmp/b.pdf"}],"strong":2,"meaning":true,"code":false});
+        enrich_reply(&json!({"op":"search","query":"found","limit":2}), &mut full_search);
+        assert_eq!(full_search["truncated"], true);
+        assert!(full_search["hint"].as_str().unwrap().contains("Showing 2 hits (limit 2 reached)"));
     }
 }
 

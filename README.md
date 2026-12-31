@@ -52,15 +52,14 @@ Gotchas:
 | `Esc` | Close panel (prompts on unsaved settings; second `Esc` keeps editing) |
 
 ```bash
-recall files --kind screenshot --after 2026-03-01 --limit 20
 recall search "payment error" --kind screenshot --folder ~/Pictures --limit 5
 recall search '"early termination" AND indemnity' --fts --kind pdf --per-file 3
 recall search "retry with exponential backoff" --code
-recall text 123 --context 1
-recall segments ~/Documents/contract.pdf --from 12 --to 15 --text
 recall status
 recall doctor
 recall skill install
+sqlite3 -readonly -json ~/.local/share/recall/index/index.sqlite \
+  "SELECT path, kind, size, datetime(mtime,'unixepoch') AS modified, state FROM files ORDER BY mtime DESC LIMIT 20"
 ```
 
 Commands print JSON on stdout (exit `0`) or `{"error": ..., "kind": "usage"|"unavailable"|"service"|"failed", "hint": ...}` on stderr (exit `1`). Audio hits return time intervals, not transcripts.

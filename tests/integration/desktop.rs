@@ -467,25 +467,22 @@ fn a_search_and_a_passage_say_their_files_to_a_harness_that_asked() {
         std::thread::sleep(Duration::from_millis(50));
         found = run(&search, false);
     }
-    let passage = run(&["text", &segment.to_string()], false);
     assert!(!said.exists());
     assert_eq!(run(&search, true)["hits"], found["hits"]);
-    assert_eq!(run(&["text", &segment.to_string()], true), passage);
+    let passage = fixture.rpc(json!({"op":"text","segment":segment}));
     assert_eq!(passage["text"], "two tickets for the ferry");
-    assert!(passage.get("path").is_none(), "{passage}");
     let lines: Vec<Value> =
         fs::read_to_string(&said).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    for (line, how) in lines.iter().zip(["listed", "read"]) {
-        assert_eq!(
-            (line["app"].as_str(), line["id"].as_str(), line["how"].as_str(), line["title"].as_str()),
-            (Some("recall"), file.to_str(), Some(how), Some("tickets.txt")),
-            "{line}"
-        );
-        assert_eq!(line["from"], "~/documents");
-        assert!(line["at"].as_i64().is_some_and(|at| at > 0), "{line}");
-        assert!(line["text"].as_str().is_some_and(|text| text.contains("ferry")), "{line}");
-    }
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(
+        (line["app"].as_str(), line["id"].as_str(), line["how"].as_str(), line["title"].as_str()),
+        (Some("recall"), file.to_str(), Some("listed"), Some("tickets.txt")),
+        "{line}"
+    );
+    assert_eq!(line["from"], "~/documents");
+    assert!(line["at"].as_i64().is_some_and(|at| at > 0), "{line}");
+    assert!(line["text"].as_str().is_some_and(|text| text.contains("ferry")), "{line}");
 }
 
 /// Copies the CLI and engine into an installation laid out like the package (`<root>/target/release`, `<root>/omarchy`).
@@ -822,7 +819,7 @@ fn the_default_model_folder_is_the_pinned_snapshot_in_the_hub_cache() {
 
 #[test]
 fn saved_model_folders_follow_the_pin_unless_customized() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     let home = f.dir.path().display().to_string();
     // What an earlier version saved, and this owner's frozen snapshot of an older revision: both mean the default.
     f.save_models_directory(Some(&format!("{home}/data/recall/Models")));
@@ -834,33 +831,48 @@ fn saved_model_folders_follow_the_pin_unless_customized() {
     // A snapshot in a hub cache elsewhere stays there, at the pinned revision.
     f.save_models_directory(Some(&format!("/mnt/models/hub/{SNAPSHOT}/0000000")));
     assert_eq!(f.models_directory(&mut f.command()), format!("/mnt/models/hub/{SNAPSHOT}/{}", recall::model_files::REVISION));
-    // A customized folder is honoured, and survives saving other settings.
+    // A customized folder is honoured, and survives saving other settings through the panel's `configure` RPC.
     f.save_models_directory(Some("/mnt/models/mine"));
     assert_eq!(f.models_directory(&mut f.command()), "/mnt/models/mine");
-    let set = f.command().args(["config", "set", "index_on_battery", "false"]).output().unwrap();
-    assert!(set.status.success());
+    f.start();
+    assert_eq!(
+        f.rpc(json!({"op":"configure","config":{"index_on_battery":false}}))["ok"],
+        true
+    );
     assert_eq!(f.saved()["models_directory"], "/mnt/models/mine");
 }
 
 #[test]
 fn the_default_is_never_frozen_into_settings_and_there_is_a_way_back_to_it() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     f.save_models_directory(Some(&f.pinned()));
-    assert!(f.command().args(["config", "set", "index_on_battery", "false"]).output().unwrap().status.success());
+    f.start();
+    assert_eq!(
+        f.rpc(json!({"op":"configure","config":{"index_on_battery":false}}))["ok"],
+        true
+    );
     assert!(f.saved().get("models_directory").is_none(), "{}", f.saved());
     assert_eq!(f.saved()["index_on_battery"], false);
 
-    assert!(f.command().args(["config", "set", "models_directory", "\"/mnt/mine\""]).output().unwrap().status.success());
+    assert_eq!(
+        f.rpc(json!({"op":"configure","config":{"models_directory":"/mnt/mine"}}))["ok"],
+        true
+    );
     assert_eq!(f.saved()["models_directory"], "/mnt/mine");
-    let reset = f.command().args(["config", "set", "models_directory", "null"]).output().unwrap();
-    assert!(reset.status.success());
+    assert_eq!(
+        f.rpc(json!({"op":"configure","config":{"models_directory":null}}))["ok"],
+        true
+    );
     assert!(f.saved().get("models_directory").is_none());
     assert_eq!(f.models_directory(&mut f.command()), f.pinned());
 
-    // Still refused, and the settings are untouched.
-    let relative = f.command().args(["config", "set", "models_directory", "\"relative\""]).output().unwrap();
-    assert_eq!(relative.status.code(), Some(1));
-    assert_eq!(serde_json::from_slice::<Value>(&relative.stderr).unwrap()["kind"], "usage");
+    // Relative paths are refused by `configure`, and `recall config set` is rejected as read-only.
+    let relative = f.rpc(json!({"op":"configure","config":{"models_directory":"relative"}}));
+    assert!(relative["error"].is_string(), "{relative}");
+    assert!(f.saved().get("models_directory").is_none());
+    let set_cli = f.command().args(["config", "set", "models_directory", "\"/mnt/mine\""]).output().unwrap();
+    assert_eq!(set_cli.status.code(), Some(1));
+    assert_eq!(serde_json::from_slice::<Value>(&set_cli.stderr).unwrap()["kind"], "usage");
     assert!(f.saved().get("models_directory").is_none());
 }
 
@@ -976,8 +988,11 @@ fn saved_settings_reach_a_running_daemon_by_event_not_by_a_timer() {
     // file's own event each takes a few milliseconds.
     let started = Instant::now();
     for seconds in 31..37 {
-        let set = f.command().args(["config", "set", "encoder_idle_seconds", &seconds.to_string()]).output().unwrap();
-        assert!(set.status.success());
+        let mut cfg = f.saved();
+        cfg["encoder_idle_seconds"] = json!(seconds);
+        let tmp = f.settings_path().with_extension(format!("{seconds}.tmp"));
+        fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        fs::rename(&tmp, f.settings_path()).unwrap();
         while f.rpc(json!({"op":"config"}))["config"]["encoder_idle_seconds"] != seconds {
             assert!(started.elapsed() < Duration::from_secs(20), "the daemon never applied the saved settings");
             std::thread::sleep(Duration::from_millis(5));
@@ -1641,59 +1656,95 @@ fn closed_loop_cli_filters_fts_segments_files_and_scope_isolation() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
-    // 1. `recall files` scopes to folder/date and never leaks out-of-scope files.
+    // 1. Daemon `files` RPC scopes to folder/date and never leaks out-of-scope files.
     let sources_file = f.dir.path().join("sources.jsonl");
-    let files = run(
-        &["files", "--folder", tax.to_str().unwrap(), "--after", "2026-02-01", "--sort", "recent"],
-        Some(&sources_file),
-    );
+    let files = f.rpc(json!({
+        "op": "files",
+        "folder": tax.to_str().unwrap(),
+        "after": "2026-02-01",
+        "sort": "recent",
+        "limit": 20,
+    }));
     assert_eq!(files["total"], 1, "{files}");
     assert_eq!(files["files"][0]["name"], "contract.pdf");
-    let all_files = run(&["files", "--limit", "20"], None);
+    let all_files = f.rpc(json!({"op": "files", "limit": 20}));
     assert_eq!(all_files["total"], 3, "{all_files}");
     assert!(all_files["files"].as_array().unwrap().iter().all(|v| v["name"] != "secret.txt"));
 
-    // 2. `recall search --fts --folder --per-file` returns exact multi-page matches inside scope only.
+    // 2. `recall search --fts --folder --per-file` returns exact multi-page matches inside scope only and records GHOST_SOURCES.
     let fts = run(
         &[
             "search", "\"early termination\"", "--fts",
             "--folder", tax.to_str().unwrap(),
             "--after", "2026-03-01", "--per-file", "3",
         ],
-        None,
+        Some(&sources_file),
     );
     let hits = fts["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 2, "{fts}");
     assert_eq!(fts["meaning"], false);
     assert!(hits.iter().all(|h| h["name"] == "contract.pdf"));
 
-    // 3. `recall text <ID> --context 1` returns target + surrounding pages; out-of-scope returns null.
-    let ctx = run(&["text", &p2.to_string(), "--context", "1"], Some(&sources_file));
+    // 3. Daemon `text` RPC + direct read-only SQLite queries return target + surrounding pages; out-of-scope returns null.
+    let ctx = f.rpc(json!({"op": "text", "segment": p2, "context": 1}));
     assert_eq!(ctx["segment_id"], p2);
     assert_eq!(ctx["before"][0]["segment_id"], p1);
     assert_eq!(ctx["after"][0]["segment_id"], p3);
     assert!(ctx["after"][0]["text"].as_str().unwrap().contains("appendix"));
-    let leaked_text = run(&["text", &secret_seg.to_string(), "--context", "1"], None);
+    let leaked_text = f.rpc(json!({"op": "text", "segment": secret_seg, "context": 1}));
     assert!(leaked_text["text"].is_null(), "{leaked_text}");
     assert!(leaked_text["before"].as_array().unwrap().is_empty());
 
-    // 4. `recall segments <PATH> --from 2 --to 3 --text` reads page slice; out-of-scope returns found: false.
-    let segs = run(
-        &["segments", contract.to_str().unwrap(), "--from", "2", "--to", "3", "--text"],
-        Some(&sources_file),
-    );
+    // Direct read-only SQLite query (as documented in SKILL.md) reads full text + neighbors.
+    let ro = match recall::store::Store::open_readonly(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap() {
+        recall::store::ReadOpen::Ready(s) => s,
+        _ => panic!("expected ready store"),
+    };
+    let sql_texts: Vec<(i64, String)> = ro
+        .db
+        .prepare(
+            "SELECT s.id, coalesce(fts.original, fts.body) FROM segments s \
+             JOIN files f ON f.id = s.file LEFT JOIN fts ON fts.rowid = s.id \
+             WHERE s.file = (SELECT file FROM segments WHERE id = ?1) AND s.kind != 'name' \
+             AND ABS(COALESCE(s.loc,0) - COALESCE((SELECT loc FROM segments WHERE id = ?1),0)) <= 1 \
+             ORDER BY s.loc, s.id LIMIT 5",
+        )
+        .unwrap()
+        .query_map([p2], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(sql_texts.len(), 3);
+    assert_eq!(sql_texts[0].0, p1);
+    assert_eq!(sql_texts[1].0, p2);
+    assert_eq!(sql_texts[2].0, p3);
+    assert!(sql_texts[2].1.contains("appendix"));
+
+    // 4. Daemon `segments` RPC reads page slice; out-of-scope returns found: false.
+    let segs = f.rpc(json!({
+        "op": "segments",
+        "path": contract.to_str().unwrap(),
+        "from": 2.0,
+        "to": 3.0,
+        "limit": 10,
+        "include_text": true,
+    }));
     assert_eq!(segs["found"], true, "{segs}");
     assert_eq!(segs["total"], 3);
     assert_eq!(segs["segments"].as_array().unwrap().len(), 2);
     assert!(segs["segments"][0]["text"].as_str().unwrap().contains("indemnity"));
-    let leaked_segs = run(&["segments", secret.to_str().unwrap(), "--text"], None);
+    let leaked_segs = f.rpc(json!({
+        "op": "segments",
+        "path": secret.to_str().unwrap(),
+        "limit": 10,
+        "include_text": true,
+    }));
     assert_eq!(leaked_segs["found"], false, "{leaked_segs}");
     assert!(leaked_segs["segments"].as_array().unwrap().is_empty());
 
-    // 5. GHOST_SOURCES recorded listed files and read passages.
+    // 5. GHOST_SOURCES recorded listed search hits.
     let logged = fs::read_to_string(&sources_file).unwrap();
     assert!(logged.contains("\"how\":\"listed\""), "{logged}");
-    assert!(logged.contains("\"how\":\"read\""), "{logged}");
 }
 
 #[test]
@@ -1774,16 +1825,10 @@ fn files_pagination_excludes_symlink_escapes_and_text_context_exceeds_10() {
 
     f.start();
 
-    let run = |args: &[&str]| -> Value {
-        let out = f.command().args(args).output().unwrap();
-        assert!(out.status.success(), "args={args:?} stderr={}", String::from_utf8_lossy(&out.stderr));
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
-
     // Paginate 5 in-scope files in pages of 2; symlink escape must be excluded BEFORE total & slicing.
-    let p0 = run(&["files", "--sort", "path", "--limit", "2", "--offset", "0"]);
-    let p1 = run(&["files", "--sort", "path", "--limit", "2", "--offset", "2"]);
-    let p2 = run(&["files", "--sort", "path", "--limit", "2", "--offset", "4"]);
+    let p0 = f.rpc(json!({"op": "files", "sort": "path", "limit": 2, "offset": 0}));
+    let p1 = f.rpc(json!({"op": "files", "sort": "path", "limit": 2, "offset": 2}));
+    let p2 = f.rpc(json!({"op": "files", "sort": "path", "limit": 2, "offset": 4}));
     assert_eq!(p0["total"], 5, "{p0}");
     assert_eq!(p0["offset"], 0);
     assert_eq!(p0["files"].as_array().unwrap().len(), 2, "symlink escape must not steal a page slot: {p0}");
@@ -1801,9 +1846,9 @@ fn files_pagination_excludes_symlink_escapes_and_text_context_exceeds_10() {
         .collect();
     assert_eq!(names, ["doc_00.txt", "doc_01.txt", "doc_02.txt", "doc_03.txt", "doc_04.txt"]);
 
-    // `recall text --context 12` works past the old arbitrary ceiling of 10.
+    // `text` context=12 works past the old arbitrary ceiling of 10.
     let mid = page_ids[12];
-    let ctx = run(&["text", &mid.to_string(), "--context", "12"]);
+    let ctx = f.rpc(json!({"op": "text", "segment": mid, "context": 12}));
     assert_eq!(ctx["before"].as_array().unwrap().len(), 12);
     assert_eq!(ctx["after"].as_array().unwrap().len(), 12);
 
@@ -1812,12 +1857,12 @@ fn files_pagination_excludes_symlink_escapes_and_text_context_exceeds_10() {
     {
         let writer = recall::store::Store::open(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap();
         writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let locked_files = run(&["files", "--sort", "path", "--limit", "5"]);
+        let locked_files = f.rpc(json!({"op": "files", "sort": "path", "limit": 5}));
         assert_eq!(locked_files["total"], 5, "{locked_files}");
-        let locked_segs = run(&["segments", valid_paths[0].to_str().unwrap(), "--limit", "5"]);
+        let locked_segs = f.rpc(json!({"op": "segments", "path": valid_paths[0].to_str().unwrap(), "limit": 5}));
         assert_eq!(locked_segs["found"], true, "{locked_segs}");
         assert_eq!(locked_segs["total"], 25);
-        let locked_text = run(&["text", &mid.to_string()]);
+        let locked_text = f.rpc(json!({"op": "text", "segment": mid}));
         assert_eq!(locked_text["text"], "chapter page 13");
         writer.db.execute_batch("ROLLBACK").unwrap();
     }
@@ -1859,7 +1904,7 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
         &["--help"][..],
         &["help"][..],
         &["search", "--help"][..],
-        &["files", "-h"][..],
+        &["status", "-h"][..],
         &["indexing", "--help"][..],
         &["records", "--help"][..],
         &["panel", "--help"][..],
@@ -1869,6 +1914,7 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
         assert!(out.status.success(), "{help_args:?}: {}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("Commands:") && !text.contains('\x1b'), "{help_args:?}: {text}");
+        assert!(!text.contains("  files ") && !text.contains("  text ") && !text.contains("  segments ") && !text.contains("config [set"), "{text}");
         assert!(out.stderr.is_empty());
     }
 
@@ -1885,16 +1931,16 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
         assert!(hint.contains(needle), "args={args:?} hint={hint:?} err={err}");
     };
     expect_err(&["status"], "unavailable", "Try: systemctl --user start recall-for-omarchy");
-    expect_err(&["list"], "usage", "Try: recall files --limit 20");
+    expect_err(&["files"], "usage", "Try: sqlite3 -readonly -json");
+    expect_err(&["list"], "usage", "Try: sqlite3 -readonly -json");
     expect_err(&["find", "invoice"], "usage", "Try: recall search");
-    expect_err(&["show", "12"], "usage", "Try: recall text");
-    expect_err(&["read", "12"], "usage", "Try: recall text");
+    expect_err(&["text", "12"], "usage", "Try: sqlite3 -readonly -json");
+    expect_err(&["show", "12"], "usage", "Try: sqlite3 -readonly -json");
+    expect_err(&["read", "12"], "usage", "Try: sqlite3 -readonly -json");
+    expect_err(&["segments", "/tmp/a.pdf"], "usage", "Try: sqlite3 -readonly -json");
     expect_err(&["query", "invoice"], "usage", "Try: recall search");
     expect_err(&["search", "invoice", "-n", "5"], "usage", "--limit");
-    expect_err(&["files", "/tmp"], "usage", "Try: recall files --folder /tmp --limit 20");
-    expect_err(&["segments", "/tmp/a.pdf", "--pages", "1-3"], "usage", "--from");
-    expect_err(&["config", "set", "bogus_key", "true"], "usage", "Try: recall config");
-    expect_err(&["config", "set", "roots", "not-json"], "usage", "Try: recall config set roots");
+    expect_err(&["config", "set", "roots", "[]"], "usage", "~/.config/recall/settings.json");
     expect_err(&["doctor", "extra"], "usage", "Try: recall doctor");
     expect_err(&["pause"], "usage", "Try: recall indexing pause");
     expect_err(&["resume"], "usage", "Try: recall indexing resume");
@@ -1907,7 +1953,7 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
     expect_err(&["records"], "usage", "Try: recall records rank");
     expect_err(&["panel", "bogus"], "usage", "Try: recall panel");
 
-    // 3. Seed 25 files (first file with 15 pages) to verify default bounded limits, truncation & empty states.
+    // 3. Seed 15 files to verify search limit truncation, empty states, and clean non-TTY JSON output.
     let root = fs::canonicalize(f.dir.path()).unwrap().join("docs");
     fs::create_dir_all(&root).unwrap();
     let mut config: Value = serde_json::from_slice(&fs::read(f.settings_path()).unwrap()).unwrap();
@@ -1915,13 +1961,9 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
     fs::write(f.settings_path(), config.to_string()).unwrap();
 
     let store = recall::store::Store::open(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap();
-    let mut first_path = std::path::PathBuf::new();
-    for i in 0..25 {
+    for i in 0..15 {
         let p = root.join(format!("doc_{i:02}.txt"));
-        fs::write(&p, format!("document number {i}")).unwrap();
-        if i == 0 {
-            first_path = p.clone();
-        }
+        fs::write(&p, format!("sharedphrase document number {i}")).unwrap();
         let meta = fs::metadata(&p).unwrap();
         let id = store
             .insert(&recall::crawler::Candidate {
@@ -1933,22 +1975,18 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
                 device: meta.dev(),
             })
             .unwrap();
-        if i == 0 {
-            for page in 1..=15 {
-                store
-                    .add_segment(
-                        id,
-                        recall::model::SegmentKind::Page,
-                        recall::model::Modality::Text,
-                        Some(page as f64),
-                        None,
-                        None,
-                        Some(&format!("page body {page}")),
-                        None,
-                    )
-                    .unwrap();
-            }
-        }
+        store
+            .add_segment(
+                id,
+                recall::model::SegmentKind::Chunk,
+                recall::model::Modality::Text,
+                Some(1.0),
+                None,
+                Some("sharedphrase"),
+                Some(&format!("sharedphrase document number {i}")),
+                None,
+            )
+            .unwrap();
         store.finish(id, "done", None, &recall::store::Info::new()).unwrap();
     }
     drop(store);
@@ -1963,37 +2001,17 @@ fn cli_empathy_self_healing_errors_bounded_defaults_empty_states_and_clean_non_t
         serde_json::from_str(&stdout).unwrap()
     };
 
-    // Default `recall files` bounds to 20 of 25 with explicit pagination cue.
-    let files = run(&["files", "--sort", "path"]);
-    assert_eq!(files["total"], 25);
-    assert_eq!(files["files"].as_array().unwrap().len(), 20);
-    assert_eq!(files["truncated"], true);
-    assert_eq!(files["next_offset"], 20);
-    assert!(files["hint"].as_str().unwrap().contains("--offset 20"), "{files}");
+    // Default `recall search` bounds to 10 of 15 hits with explicit truncation hint.
+    let capped_search = run(&["search", "sharedphrase", "--keyword-only"]);
+    assert_eq!(capped_search["hits"].as_array().unwrap().len(), 10);
+    assert_eq!(capped_search["truncated"], true);
+    assert!(capped_search["hint"].as_str().unwrap().contains("Showing 10 hits (limit 10 reached)"), "{capped_search}");
 
-    // Default `recall segments --text` bounds to 10 of 15 with next page-range hint.
-    let segs = run(&["segments", first_path.to_str().unwrap(), "--text"]);
-    assert_eq!(segs["total"], 15);
-    assert_eq!(segs["segments"].as_array().unwrap().len(), 10);
-    assert_eq!(segs["truncated"], true);
-    assert!(segs["hint"].as_str().unwrap().contains("--from 11 --to 20 --text"), "{segs}");
-
-    // Empty search, empty files filter, missing text segment, and unindexed segments emit explicit hints.
+    // Empty search emits explicit hint without referencing removed commands.
     let empty_search = run(&["search", "zzz_nonexistent_token_xyz", "--keyword-only"]);
     assert!(empty_search["hits"].as_array().unwrap().is_empty());
     assert!(empty_search["hint"].as_str().unwrap().contains("No matches (0)"), "{empty_search}");
-
-    let empty_files = run(&["files", "--kind", "video"]);
-    assert_eq!(empty_files["total"], 0);
-    assert!(empty_files["hint"].as_str().unwrap().contains("No indexed files match (0)"), "{empty_files}");
-
-    let missing_text = run(&["text", "999999"]);
-    assert!(missing_text["text"].is_null());
-    assert!(missing_text["hint"].as_str().unwrap().contains("Try: recall search"), "{missing_text}");
-
-    let missing_segs = run(&["segments", "/tmp/does-not-exist-recall.pdf"]);
-    assert_eq!(missing_segs["found"], false);
-    assert!(missing_segs["hint"].as_str().unwrap().contains("recall files"), "{missing_segs}");
+    assert!(!empty_search["hint"].as_str().unwrap().contains("recall files"), "{empty_search}");
 
     // Reversible controls (`indexing pause|resume`) and `--json` no-op on zero-arg commands.
     let paused = run(&["indexing", "pause", "--json"]);
