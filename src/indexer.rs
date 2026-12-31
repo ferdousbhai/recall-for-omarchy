@@ -107,10 +107,13 @@ struct Job {
     step: Option<Range<usize>>,
 }
 
+/// What's written on a picture, or why that couldn't be read.
+type OcrText = std::result::Result<String, String>;
+
 struct ReadyImage {
     slot: usize,
     image: image::Prepared,
-    ocr: String,
+    ocr: OcrText,
 }
 
 struct ReadyDoc {
@@ -131,7 +134,7 @@ enum Payload {
     Nothing,
     Images { screenshot: bool, ready: Vec<ReadyImage> },
     /// `read`: the pages read (from 0) of the PDF's `total`.
-    Pdf { pages: Vec<pdf::Page>, read: Range<usize>, total: usize, title: Option<String> },
+    Pdf { pages: Vec<pdf::Page>, read: Range<usize>, total: usize, title: Option<String>, problem: Option<String> },
     /// One or more extracted documents (a batch of small docs, or one step of a long doc).
     Docs(Vec<ReadyDoc>),
     Audio { pieces: Vec<Piece>, duration: f64 },
@@ -950,8 +953,8 @@ impl Indexer {
         let outcome = match payload {
             Payload::Nothing => Ok(()),
             Payload::Images { screenshot, ready } => self.images(&batch, screenshot, ready, &mut results),
-            Payload::Pdf { pages, read, total, title } => {
-                self.pdf(&batch[0], &pages, read, total, title, later).map(|result| results[0] = result)
+            Payload::Pdf { pages, read, total, title, problem } => {
+                self.pdf(&batch[0], &pages, read, total, title, problem, later).map(|result| results[0] = result)
             }
             Payload::Docs(ready) => self.docs_batch(&batch, ready, later, &mut results),
             Payload::Audio { pieces, duration } => self.audio(&batch[0], &pieces, duration).map(|r| results[0] = r),
@@ -1014,9 +1017,10 @@ impl Indexer {
                 store.add_segment(file.id, SegmentKind::Image, Modality::Image, None, None, None, None, Some(vector))?;
                 // The words on screen are for keyword search: codes, names and errors typed exactly. Meaning comes from
                 // the picture alone; a vector of the words made screenshots outrank better matches.
-                if !item.ocr.is_empty() {
+                let words = item.ocr.as_deref().unwrap_or("");
+                if !words.is_empty() {
                     store.add_segment(file.id, SegmentKind::Ocr, Modality::Text, None, None,
-                                      Some(&excerpt(&item.ocr, 240)), Some(&item.ocr), None)?;
+                                      Some(&excerpt(words, 240)), Some(words), None)?;
                 }
                 let mut info = Info::new();
                 info.insert("width".into(), item.image.width.to_string());
@@ -1024,7 +1028,13 @@ impl Indexer {
                 if let Some(taken) = &item.image.taken {
                     info.insert("taken".into(), taken.clone());
                 }
-                let characters = text::length_chars(&item.ocr);
+                let characters = text::length_chars(words);
+                // Found by its picture all the same, but its words are missing: it counts as failed, to be read again.
+                if let Err(why) = &item.ocr {
+                    store.finish(file.id, "failed", Some(why), &info)?;
+                    results[item.slot] = ("failed".into(), Some(why.clone()));
+                    continue;
+                }
                 if screenshot {
                     info.insert("ocr_chars".into(), characters.to_string());
                 }
@@ -1037,11 +1047,12 @@ impl Indexer {
 
     /// Pages `read` of a PDF (all of a short one, a step of a long one). A long one stays `partial` with `read_to` and
     /// `read_end` (pages, from 0) in its info until its last step.
+    #[allow(clippy::too_many_arguments)]
     fn pdf(&mut self, file: &FileRecord, pages: &[pdf::Page], read: Range<usize>, total: usize, title: Option<String>,
-           later: bool) -> Result<Outcome> {
+           problem: Option<String>, later: bool) -> Result<Outcome> {
         let end = total.min(self.options.max_pages);
         let unread = read.end < end;
-        if pages.is_empty() && !later && !unread {
+        if pages.is_empty() && !later && !unread && problem.is_none() {
             self.store.finish(file.id, "skipped", Some("no pages"), &Info::new())?;
             return Ok(("skipped".into(), Some("no pages".into())));
         }
@@ -1072,7 +1083,7 @@ impl Indexer {
             garbled_vectors = worker.embed_texts(&inputs)?;
         }
         let store = &self.store;
-        store.transaction(|| {
+        let state = store.transaction(|| {
             // Meaning only: the garbled words are never shown or matched against what you type.
             for (page, vector) in garbled_pages.iter().zip(&garbled_vectors) {
                 store.add_segment(file.id, SegmentKind::Page, Modality::Text, Some(page.number as f64), None, None,
@@ -1099,14 +1110,24 @@ impl Indexer {
                 info.remove("read_to");
                 info.remove("read_end");
             }
-            let detail = if unread {
+            // A page that couldn't be read in an earlier step still counts at the last one. What was read stays
+            // searchable, but the file counts as failed, to be read again.
+            if let Some(why) = problem {
+                info.entry("problem".into()).or_insert(why);
+            }
+            let problem = if unread { None } else { info.remove("problem") };
+            let state = if unread { "partial" } else if problem.is_some() { "failed" } else { "done" };
+            let detail = if problem.is_some() {
+                problem
+            } else if unread {
                 Some(format!("read to page {} of {total}", read.end))
             } else if end < total {
                 Some(format!("the first {end} of {total} pages"))
             } else {
                 None
             };
-            store.finish(file.id, if unread { "partial" } else { "done" }, detail.as_deref(), &info)
+            store.finish(file.id, state, detail.as_deref(), &info)?;
+            Ok(state)
         })?;
         let ocr = pages.iter().filter(|page| page.ocr).count();
         let span = if later {
@@ -1116,7 +1137,7 @@ impl Indexer {
         };
         let note = format!("{span}, {} as images", image_pages.len())
             + &if ocr > 0 { format!(", {ocr} read by OCR") } else { String::new() };
-        Ok((if unread { "partial" } else { "done" }.into(), Some(note)))
+        Ok((state.into(), Some(note)))
     }
 
     /// Embeds `pending` prompts in batches of up to `shared::BATCH` (32) and inserts the resulting vectors into
@@ -1554,13 +1575,13 @@ fn prepare(
                 let max_pixel = if screenshot { 1536 } else { 1024 };
                 let folder = prepared.folder.clone().expect("image scratch folder");
                 let min_side = options.min_image_side;
-                type PreparedImage = std::result::Result<(image::Prepared, String), ExtractError>;
+                type PreparedImage = std::result::Result<(image::Prepared, OcrText), ExtractError>;
                 let results: Vec<PreparedImage> = pool.map(batch.clone(), move |file| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let path = Path::new(&file.path);
                         require_regular_file(path)?;
                         let image = image::prepare(path, max_pixel, min_side, &folder, screenshot)?;
-                        let ocr = if screenshot { ocr::text(path) } else { String::new() };
+                        let ocr = if screenshot { ocr::text(path) } else { Ok(String::new()) };
                         Ok((image, ocr))
                     }))
                     .unwrap_or_else(|_| Err(ExtractError::Unreadable("reader crashed on this file".into())))
@@ -1594,7 +1615,7 @@ fn prepare(
                     wanted = clamped(range, total.min(options.max_pages));
                     wanted.clone()
                 }, options.min_page_text, 1400, folder)?;
-                Payload::Pdf { pages: read.pages, read: wanted, total: read.total, title: read.title }
+                Payload::Pdf { pages: read.pages, read: wanted, total: read.total, title: read.title, problem: read.problem }
             }
             FileKind::Doc => {
                 if batch.len() == 1 {
@@ -1787,5 +1808,64 @@ mod tests {
         assert!(require_regular_file(&real).is_ok());
         assert!(matches!(require_regular_file(&link), Err(ExtractError::LeftOut(_))));
         assert!(file_stamp(&link).is_none());
+    }
+
+    struct Fake(crate::embed::WorkerInfo);
+    impl Embedder for Fake {
+        fn info(&self) -> &crate::embed::WorkerInfo {
+            &self.0
+        }
+        fn embed_texts(&mut self, _: &[String]) -> std::result::Result<Vec<Vec<f32>>, WorkerError> {
+            unreachable!()
+        }
+        fn embed_images(&mut self, paths: &[String], _: u32) -> std::result::Result<Vec<Embedding>, WorkerError> {
+            let mut vector = vec![0.0; crate::vectors::DIMENSION];
+            vector[0] = 1.0;
+            Ok(paths.iter().map(|_| Embedding { vector: Some(vector.clone()), error: None }).collect())
+        }
+        fn embed_audio(&mut self, _: &[String]) -> std::result::Result<Vec<Embedding>, WorkerError> {
+            unreachable!()
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn what_ocr_or_poppler_could_not_read_is_kept_but_counts_as_failed_until_read_again() {
+        let dir = crate::paths::tempdir().unwrap();
+        let store = Store::open(dir.path(), crate::store::MAIN_FILE).unwrap();
+        for (inode, (path, kind)) in [("/d/shot.png", FileKind::Screenshot), ("/d/scan.pdf", FileKind::Pdf)].into_iter().enumerate() {
+            store.insert(&crate::crawler::Candidate { path: path.into(), kind, size: 1, mtime: 1.0, inode: inode as u64, device: 1 })
+                .unwrap();
+        }
+        let files = store.pending(None, None).unwrap();
+        let file = |kind| files.iter().find(|file| file.kind == kind).unwrap();
+        let (shot, scan) = (file(FileKind::Screenshot), file(FileKind::Pdf));
+        let mut indexer = Indexer::new(store, IndexOptions::default(), Box::new(|| {
+            Ok(Box::new(Fake(crate::llama::model_info())) as Box<dyn Embedder>)
+        }))
+        .unwrap();
+
+        let image = image::Prepared { path: "/scratch/shot.png".into(), width: 800, height: 600, taken: None };
+        let ready = vec![ReadyImage { slot: 0, image, ocr: Err("OCR timed out".into()) }];
+        let mut results = vec![(String::new(), None)];
+        indexer.images(std::slice::from_ref(shot), true, ready, &mut results).unwrap();
+        assert_eq!(results[0], ("failed".into(), Some("OCR timed out".into())));
+
+        // A page of the first step fails; the last step reads fine, and the file still says so.
+        let first = indexer.pdf(scan, &[], 0..30, 60, None, Some("can't draw page 3".into()), false).unwrap();
+        assert_eq!(first.0, "partial");
+        let last = indexer.pdf(scan, &[], 30..60, 60, None, None, true).unwrap();
+        assert_eq!(last.0, "failed");
+        let detail = |indexer: &Indexer, id: i64| -> (String, Option<String>) {
+            indexer.store.db.query_row("SELECT state, detail FROM files WHERE id = ?", [id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+        };
+        assert_eq!(detail(&indexer, scan.id), ("failed".into(), Some("can't draw page 3".into())));
+
+        // The picture is still found, and both are read again once the tools change.
+        let vectors = "SELECT COUNT(*) FROM segments WHERE vec IS NOT NULL";
+        assert_eq!(indexer.store.db.query_row(vectors, [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(indexer.store.retry_failed("other tools").unwrap(), 2);
+        assert_eq!(detail(&indexer, shot.id), ("pending".into(), None));
     }
 }

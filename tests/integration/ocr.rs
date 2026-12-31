@@ -13,14 +13,14 @@ fn system_ocr_recovers_after_invalid_image_and_handles_path_spaces() {
     let folder = recall::paths::tempdir().unwrap();
     let invalid = folder.path().join("invalid.png");
     std::fs::write(&invalid, "not an image").unwrap();
-    assert!(recall::ocr::text(&invalid).is_empty());
+    assert!(recall::ocr::text(&invalid).is_err());
     let image = folder.path().join("image with spaces.png");
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference/ocr.png"),
         &image,
     )
     .unwrap();
-    let text = recall::ocr::text(&image);
+    let text = recall::ocr::text(&image).unwrap();
     assert_eq!(text, "Recall for Omarchy\nPayment declined: retry with exponential backoff.\nRelease deadline: 14 October 2026.");
 }
 

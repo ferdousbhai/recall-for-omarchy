@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,8 @@ const LIMIT: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Separate invocations recover naturally after an image fails. Bound time and both output pipes,
-/// and always reap the child, including on timeout or an OS error.
-fn run(executable: &Path, arguments: &[&OsStr], timeout: Duration) -> Option<String> {
+/// and always reap the child, including on timeout or an OS error. An error says why there is no text.
+fn run(executable: &Path, arguments: &[&OsStr], timeout: Duration) -> Result<String, String> {
     let mut child = Command::new(executable)
         .args(arguments)
         .env("OMP_THREAD_LIMIT", "2")
@@ -22,7 +22,7 @@ fn run(executable: &Path, arguments: &[&OsStr], timeout: Duration) -> Option<Str
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .ok()?;
+        .map_err(|error| format!("OCR couldn't start: {error}"))?;
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let out = thread::spawn(move || {
@@ -42,9 +42,10 @@ fn run(executable: &Path, arguments: &[&OsStr], timeout: Duration) -> Option<Str
             && bytes.len() <= LIMIT
     });
     let started = Instant::now();
-    let success = loop {
+    let ended = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(status)) => break Err(format!("OCR failed: {status}")),
             Ok(None) if started.elapsed() < timeout => {
                 let elapsed = started.elapsed();
                 let wait = if elapsed < Duration::from_millis(20) {
@@ -59,70 +60,62 @@ fn run(executable: &Path, arguments: &[&OsStr], timeout: Duration) -> Option<Str
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break false;
+                break Err("OCR timed out".to_string());
             }
         }
     };
     let bytes = out.join().ok().flatten();
     let errors_ok = err.join().unwrap_or(false);
-    if success && errors_ok {
-        bytes.map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-    } else {
-        None
+    ended?;
+    match bytes {
+        Some(bytes) if errors_ok => Ok(String::from_utf8_lossy(&bytes).trim().to_string()),
+        _ => Err("OCR printed too much".into()),
     }
 }
 
-static LANGUAGES: LazyLock<Vec<String>> = LazyLock::new(|| {
-    tools::path("tesseract")
-        .and_then(|exe| run(&exe, &[OsStr::new("--list-langs")], TIMEOUT))
-        .map(|text| {
-            text.lines()
-                .skip(1)
-                .map(str::to_owned)
-                .filter(|lang| lang != "osd")
-                .collect()
-        })
-        .unwrap_or_default()
-});
+fn executable() -> Result<std::path::PathBuf, String> {
+    tools::path("tesseract").ok_or_else(|| "OCR needs tesseract, which isn't installed".into())
+}
 
-static LANGUAGES_ARG: LazyLock<Option<String>> = LazyLock::new(|| {
-    if LANGUAGES.is_empty() {
-        return None;
+/// The installed languages. Only an answer is remembered: one failed look must not switch OCR off for good.
+fn languages() -> Result<&'static [String], String> {
+    static LANGUAGES: OnceLock<Vec<String>> = OnceLock::new();
+    if let Some(languages) = LANGUAGES.get() {
+        return Ok(languages);
     }
-    let mut languages = LANGUAGES.clone();
+    let mut languages: Vec<String> = run(&executable()?, &[OsStr::new("--list-langs")], TIMEOUT)?
+        .lines()
+        .skip(1)
+        .filter(|language| *language != "osd")
+        .map(str::to_owned)
+        .collect();
+    if languages.is_empty() {
+        return Err("OCR has no language pack installed".into());
+    }
     languages.sort_by_key(|language| language != "eng");
-    Some(languages.join("+"))
-});
+    Ok(LANGUAGES.get_or_init(|| languages))
+}
 
 /// Recognize all installed languages, English first when available. Additional system language
 /// packs work without a Recall-specific configuration or download step.
-pub fn text(image: &Path) -> String {
-    let Some(executable) = tools::path("tesseract") else {
-        return String::new();
-    };
-    let Some(languages) = LANGUAGES_ARG.as_deref() else {
-        return String::new();
-    };
-    let result = run(
-        &executable,
+pub fn text(image: &Path) -> Result<String, String> {
+    let languages = languages()?.join("+");
+    run(
+        &executable()?,
         &[
             image.as_os_str(),
             OsStr::new("stdout"),
             OsStr::new("-l"),
-            OsStr::new(languages),
+            OsStr::new(&languages),
         ],
         TIMEOUT,
-    );
-    if result.is_none() {
-        eprintln!("OCR failed or timed out: {}", image.display());
-    }
-    result.unwrap_or_default()
+    )
 }
 
-pub fn reads_arabic() -> bool {
-    LANGUAGES
+pub fn reads_arabic() -> Result<bool, String> {
+    Ok(languages()?
         .iter()
-        .any(|language| language == "ara" || language == "script/Arabic")
+        .any(|language| language == "ara" || language == "script/Arabic"))
 }
 
 #[cfg(test)]
@@ -142,19 +135,19 @@ mod tests {
     fn bounds_runtime_and_recovers() {
         let (_slow_dir, slow) = script("exec sleep 5");
         let started = Instant::now();
-        assert!(run(&slow, &[], Duration::from_millis(50)).is_none());
+        assert!(run(&slow, &[], Duration::from_millis(50)).unwrap_err().contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(2));
         let (_good_dir, good) = script("printf 'recognized text\\n'");
-        assert_eq!(run(&good, &[], TIMEOUT).as_deref(), Some("recognized text"));
+        assert_eq!(run(&good, &[], TIMEOUT).as_deref(), Ok("recognized text"));
     }
 
     #[test]
     fn rejects_failure_and_excessive_output() {
         let (_bad_dir, bad) = script("printf partial; exit 1");
-        assert!(run(&bad, &[], TIMEOUT).is_none());
+        assert!(run(&bad, &[], TIMEOUT).is_err());
         let (_large_dir, large) = script("exec head -c 2097152 /dev/zero");
-        assert!(run(&large, &[], TIMEOUT).is_none());
+        assert!(run(&large, &[], TIMEOUT).is_err());
         let (_errors_dir, errors) = script("head -c 2097152 /dev/zero >&2");
-        assert!(run(&errors, &[], TIMEOUT).is_none());
+        assert!(run(&errors, &[], TIMEOUT).is_err());
     }
 }

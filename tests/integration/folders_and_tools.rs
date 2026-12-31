@@ -168,8 +168,8 @@ fn poppler_reads_pages_and_title() {
     let mut file = PdfFile::open(&path).unwrap();
     assert_eq!(file.page_count, 2);
     assert_eq!(file.title.as_deref(), Some("Field notes"));
-    assert!(file.text(1).contains("quokka"));
-    assert!(!file.text(0).contains("quokka"));
+    assert!(file.text(1).unwrap().contains("quokka"));
+    assert!(!file.text(0).unwrap().contains("quokka"));
     assert_eq!(pdf::page_count(&path), Some(2));
     let page = file.render(0, 400, &base).expect("rendered");
     assert!(page.exists());

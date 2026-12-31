@@ -19,7 +19,7 @@ Adds the signed pacman repo (pinned signing key in `install.sh`), installs `reca
 Non-obvious setup facts:
 - First setup selects `~/Documents`, `~/Downloads`, `~/Pictures` and `~/Videos` when present; code repositories are never indexed until explicitly added.
 - Models (~865 MB: 310 MB text + 555 MB media) download once from a pinned revision into the standard Hugging Face cache with SHA-256 checks ([details](docs/shared-inference.md#model-files)). Set `RECALL_OFFLINE=1` to block downloads.
-- OCR uses system `tesseract` + installed language packs (`recall ocr` lists them; restart indexing workers after adding packs). Images still get visual semantic search without OCR.
+- OCR uses system `tesseract` + installed language packs (`recall ocr` lists them; restart indexing workers after adding packs). Images still get visual semantic search without OCR; a screenshot or scan whose words could not be read counts as `failed` and is read again when the tools change.
 
 ## Omarchy plugin
 

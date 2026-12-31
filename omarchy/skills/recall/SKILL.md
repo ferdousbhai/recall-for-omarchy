@@ -25,7 +25,7 @@ Queries the owner's local SQLite FTS5 + multimodal vector index via `recall` (JS
 Query `~/.local/share/recall/index/index.sqlite` (or `code.sqlite` when `code_roots` is configured; check `index_directory` via `recall config` if customized) directly with `sqlite3 -readonly -json`.
 
 Schema:
-- `files(id, path, kind, size, mtime, inode, device, state, detail, info, indexed_at)` — `kind`: `image`, `screenshot`, `pdf`, `doc`, `audio`, `video` (`code` in `code.sqlite`); `state`: `pending`, `done`, `partial`, `skipped`, `failed`; `mtime`: Unix epoch seconds; `info`: JSON (`pages`, `duration`, `pixels`, `taken`).
+- `files(id, path, kind, size, mtime, inode, device, state, detail, info, indexed_at)` — `kind`: `image`, `screenshot`, `pdf`, `doc`, `audio`, `video` (`code` in `code.sqlite`); `state`: `pending`, `done`, `partial`, `skipped`, `failed` (`detail` says why; a scan or screenshot whose words could not be read is `failed` but still found by its picture); `mtime`: Unix epoch seconds; `info`: JSON (`pages`, `duration`, `pixels`, `taken`).
 - `segments(id, file, kind, modality, loc, loc_end, excerpt, vec)` — `file` references `files.id`; filter `s.kind != 'name'` to skip synthetic filename rows; `loc`/`loc_end` hold page, chunk, second, or line numbers.
 - `fts(name, body, original)` — FTS5 table keyed by `fts.rowid = segments.id`; passage text as written is `coalesce(fts.original, fts.body)`.
 

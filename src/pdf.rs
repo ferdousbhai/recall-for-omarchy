@@ -55,9 +55,9 @@ impl PdfFile {
     }
 
     /// Page `index`'s text (from 0).
-    pub fn text(&mut self, index: usize) -> String {
+    pub fn text(&mut self, index: usize) -> Result<String> {
         if let Some(text) = self.texts.get(&index) {
-            return text.clone();
+            return Ok(text.clone());
         }
         let (first, last) = (index, (index + TEXT_STEP).min(self.page_count).saturating_sub(1));
         self.texts.clear(); // only the stretch being read is kept
@@ -65,30 +65,33 @@ impl PdfFile {
             "pdftotext",
             &["-enc", "UTF-8", "-f", &(first + 1).to_string(), "-l", &(last + 1).to_string(),
               &self.path.to_string_lossy(), "-"],
-        );
-        if let Some(read) = read.ok().filter(|read| read.ok()) {
-            // A form feed ends each page.
-            for (offset, page) in read.text().split('\u{0C}').enumerate() {
-                if first + offset <= last {
-                    self.texts.insert(first + offset, page.to_string());
-                }
+        )?;
+        if !read.ok() {
+            return Err(ExtractError::Unreadable(format!("can't read the PDF's text: {}", read.complaint())));
+        }
+        // A form feed ends each page.
+        for (offset, page) in read.text().split('\u{0C}').enumerate() {
+            if first + offset <= last {
+                self.texts.insert(first + offset, page.to_string());
             }
         }
-        self.texts.get(&index).cloned().unwrap_or_default()
+        Ok(self.texts.get(&index).cloned().unwrap_or_default())
     }
 
     /// Page `index` as a PNG in `folder`, fitted into a square of `pixels`.
-    pub fn render(&self, index: usize, pixels: u32, folder: &Path) -> Option<PathBuf> {
+    pub fn render(&self, index: usize, pixels: u32, folder: &Path) -> Result<PathBuf> {
         let base = folder.join(crate::paths::unique_name());
         let page = (index + 1).to_string();
         let made = tools::run(
             "pdftoppm",
             &["-f", &page, "-l", &page, "-png", "-scale-to", &pixels.to_string(), "-singlefile",
               &self.path.to_string_lossy(), &base.to_string_lossy()],
-        )
-        .ok()?;
+        )?;
         let out = base.with_extension("png");
-        (made.ok() && out.exists()).then_some(out)
+        if !made.ok() || !out.exists() {
+            return Err(ExtractError::Unreadable(format!("can't draw page {page}: {}", made.complaint())));
+        }
+        Ok(out)
     }
 }
 
@@ -111,6 +114,8 @@ pub struct Read {
     pub pages: Vec<Page>,
     pub total: usize,
     pub title: Option<String>,
+    /// The first thing that went wrong with a page, when some of what's in the file couldn't be read.
+    pub problem: Option<String>,
 }
 
 enum PageTask {
@@ -123,44 +128,59 @@ enum PageTask {
     },
 }
 
-fn render_page_task(document: &PdfFile, task: PageTask, min_text: usize, render_pixels: u32, folder: &Path) -> Option<Page> {
+/// The page as far as it could be read, and what went wrong if that isn't all of it.
+fn render_page_task(document: &PdfFile, task: PageTask, min_text: usize, render_pixels: u32, folder: &Path)
+    -> (Option<Page>, Option<String>) {
+    let mut problem = None;
     let (index, mut page_text, garbled, try_arabic_ocr) = match task {
-        PageTask::Ready(page) => return Some(page),
+        PageTask::Ready(page) => return (Some(page), None),
         PageTask::Render { index, page_text, garbled, try_arabic_ocr } => (index, page_text, garbled, try_arabic_ocr),
     };
     if try_arabic_ocr {
-        if let Some(image) = document.render(index, 2000, folder) {
-            let read = ocr::text(&image).trim().to_string();
+        let read = document.render(index, 2000, folder).map_err(|error| error.to_string()).and_then(|image| {
+            let read = ocr::text(&image);
             let _ = std::fs::remove_file(&image);
-            if text::length_chars(&read) >= min_text
+            read
+        });
+        match read {
+            Ok(read) if text::length_chars(&read) >= min_text
                 && PageTextProblem::check(&read).is_none()
-                && read.chars().any(|ch| ARABIC.contains(&(ch as u32)))
+                && read.chars().any(|ch| ARABIC.contains(&(ch as u32))) =>
             {
-                return Some(Page { number: index + 1, text: read, image_path: None, ocr: true, garbled: None });
+                return (Some(Page { number: index + 1, text: read, image_path: None, ocr: true, garbled: None }), None);
             }
+            Ok(_) => {}
+            Err(why) => problem = Some(why),
         }
         if text::length_chars(&page_text) >= min_text {
-            return Some(Page { number: index + 1, text: page_text, image_path: None, ocr: false, garbled: None });
+            return (Some(Page { number: index + 1, text: page_text, image_path: None, ocr: false, garbled: None }), problem);
         }
     }
-    let image = document.render(index, render_pixels, folder)?;
+    let image = match document.render(index, render_pixels, folder) {
+        Ok(image) => image,
+        Err(error) => return (None, Some(error.to_string())),
+    };
     // A scan or a slide: its picture has the meaning, and what's written on it comes from OCR, for search by
     // words as in screenshots. Not for glyph-order pages: OCR can't read them.
     let mut read = false;
     if garbled.is_none() {
-        let found = ocr::text(&image).trim().to_string();
-        if text::length_chars(&found) > text::length_chars(&page_text) {
-            page_text = found;
-            read = true;
+        match ocr::text(&image) {
+            Ok(found) if text::length_chars(&found) > text::length_chars(&page_text) => {
+                page_text = found;
+                read = true;
+            }
+            Ok(_) => {}
+            Err(why) => problem = Some(why),
         }
     }
-    Some(Page {
+    let page = Page {
         number: index + 1,
         text: page_text,
         image_path: Some(image.to_string_lossy().into_owned()),
         ocr: read,
         garbled,
-    })
+    };
+    (Some(page), problem)
 }
 
 /// Reads the pages in `range(page_count)` (from 0). Pages with real text become text; scans and slides are rendered,
@@ -175,11 +195,22 @@ pub fn pages(path: &Path, range: impl FnOnce(usize) -> Range<usize>, min_text: u
     let wanted = wanted.start.min(total)..wanted.end.min(total);
     let mut tasks = Vec::with_capacity(wanted.len());
     let mut render_count = 0usize;
+    let mut problem = None;
     let reads_arabic = ocr::reads_arabic();
     for index in wanted {
-        let mut page_text = document.text(index).trim().to_string();
-        match PageTextProblem::check(&page_text) {
-            Some(PageTextProblem::LostLetters) if reads_arabic => {
+        let mut page_text = match document.text(index) {
+            Ok(text) => text.trim().to_string(),
+            Err(error) => {
+                problem.get_or_insert(error.to_string());
+                String::new() // read from its picture instead
+            }
+        };
+        let garbling = PageTextProblem::check(&page_text);
+        if let (Some(PageTextProblem::LostLetters), Err(why)) = (&garbling, &reads_arabic) {
+            problem.get_or_insert(why.clone());
+        }
+        match garbling {
+            Some(PageTextProblem::LostLetters) if matches!(reads_arabic, Ok(true)) => {
                 render_count += 1;
                 tasks.push(PageTask::Render { index, page_text, garbled: None, try_arabic_ocr: true });
             }
@@ -202,15 +233,16 @@ pub fn pages(path: &Path, range: impl FnOnce(usize) -> Range<usize>, min_text: u
         .unwrap_or(1)
         .min(4)
         .min(render_count);
-    let pages: Vec<Page> = if workers <= 1 {
+    let read: Vec<(Option<Page>, Option<String>)> = if workers <= 1 {
         tasks
             .into_iter()
-            .filter_map(|task| render_page_task(&document, task, min_text, render_pixels, folder))
+            .map(|task| render_page_task(&document, task, min_text, render_pixels, folder))
             .collect()
     } else {
         let next = AtomicUsize::new(0);
         let tasks_ref: Vec<Mutex<Option<PageTask>>> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
-        let results: Vec<Mutex<Option<Page>>> = (0..tasks_ref.len()).map(|_| Mutex::new(None)).collect();
+        let results: Vec<Mutex<(Option<Page>, Option<String>)>> =
+            (0..tasks_ref.len()).map(|_| Mutex::new((None, None))).collect();
         let document_ref = &document;
         std::thread::scope(|scope| {
             let run = || loop {
@@ -227,7 +259,12 @@ pub fn pages(path: &Path, range: impl FnOnce(usize) -> Range<usize>, min_text: u
             }
             run();
         });
-        results.into_iter().filter_map(|slot| slot.into_inner().unwrap()).collect()
+        results.into_iter().map(|slot| slot.into_inner().unwrap()).collect()
     };
-    Ok(Read { pages, total, title: document.title })
+    let mut pages = Vec::with_capacity(read.len());
+    for (page, why) in read {
+        pages.extend(page);
+        problem = problem.or(why);
+    }
+    Ok(Read { pages, total, title: document.title, problem })
 }
