@@ -1,15 +1,37 @@
 name: CI
 on:
-  # Every push to any branch, so a change is checked before it is proposed, and pull requests, which is how changes
-  # from forks arrive. A push to main runs only what its files can affect: each job asks bin/check --changed, whose
-  # rules are in bin/check, and passes over its steps when told `skip`, saying so in its summary. Other branches, pull
-  # requests, each night on main and a run started by hand run everything, so a rule that is wrong is found within
-  # a day, and bin/release runs bin/check whole before it tags.
+  # Every push to any branch (not tags: bin/release runs bin/check whole before tagging and dispatches packages.yml),
+  # and pull requests, which is how changes from forks arrive. A push to main runs only what its files can affect:
+  # each job asks bin/check --changed, whose rules are in bin/check, and passes over its steps when told `skip`, saying
+  # so in its summary. Other branches, pull requests, every Sunday on main and a run started by hand run everything, so
+  # a rule that is wrong is found each week, and bin/release runs bin/check whole before it tags.
   push:
+    branches: ['**']
+    paths-ignore:
+      - 'AGENTS.md'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'preview.png'
+      - 'evals/**'
+      - '.agents/**'
+      - '.claude/**'
+      - '.github/FUNDING.yml'
   pull_request:
+    paths-ignore:
+      - 'AGENTS.md'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'preview.png'
+      - 'evals/**'
+      - '.agents/**'
+      - '.claude/**'
+      - '.github/FUNDING.yml'
   schedule:
-    - cron: "23 5 * * *"
+    - cron: "23 5 * * 0"
   workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' || '' }}
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
@@ -21,6 +43,9 @@ jobs:
       matrix:
         toolchain: [stable, "1.89"] # 1.89 is the MSRV in Cargo.toml (rusqlite in Cargo.lock needs it)
     runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       # The whole history, because the commit main was at before the push has to be here to be compared with; when
       # it is not, or the event names none, bin/check says everything.
