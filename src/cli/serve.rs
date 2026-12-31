@@ -250,11 +250,15 @@ impl Service {
         }
         let fts = request["fts"].as_bool().unwrap_or(false);
         let mut vector = None;
+        let mut encoder_error = self.encoder_failed.clone();
         let wants_meaning = !fts && request["meaning"].as_bool().unwrap_or(true);
         let searcher = self.searcher_for(code);
         if wants_meaning && (searcher.vector_count() > 0 || !searcher.vectors_loaded) {
             let prompted = if code { prompts::code_query(&query) } else { prompts::query(&query) };
-            vector = self.query_vector(&prompted, code).ok().flatten();
+            (vector, encoder_error) = match self.query_vector(&prompted, code) {
+                Ok(vector) => (vector, self.encoder_failed.clone()),
+                Err(error) => (None, Some(error.to_string())),
+            };
         }
         let kinds: Option<HashSet<FileKind>> = request["kinds"]
             .as_array()
@@ -294,7 +298,7 @@ impl Service {
             "strong": searcher::strong_count(&hits, 0.5),
             "meaning": vector.is_some(),
             "code": code,
-            "encoder_error": self.encoder_failed,
+            "encoder_error": encoder_error,
         });
         if let Some((offset, std)) = text_scale {
             reply["text_scale"] = json!([offset, std]);
@@ -477,8 +481,8 @@ impl Service {
         Ok(json!({"scores": scores}))
     }
 
-    /// The query's vector: from the cache, else the encoder. None when the encoder can't run or makes vectors from a
-    /// different model than the index's (then the search is by words only).
+    /// The query's vector: from the cache, else the encoder. None when the encoder can't run, an error when it makes
+    /// vectors from a different model than the index's (then the search is by words only).
     fn query_vector(&mut self, prompted: &str, code: bool) -> Result<Option<Vec<f32>>> {
         let indexed = self.searcher_for(code).vector_source.clone();
         if let Some(indexed) = &indexed {
@@ -494,7 +498,7 @@ impl Service {
         let Some(encoder) = self.query_encoder()? else { return Ok(None) };
         let source = encoder.info().vector_source();
         if indexed.is_some_and(|indexed| indexed != source) {
-            return Ok(None);
+            bail!("the index was made with another model and is rebuilt when indexing next runs");
         }
         let vectors = match encoder.embed_texts(&[prompted.to_string()]) {
             Ok(vectors) => vectors,
@@ -623,6 +627,57 @@ mod tests {
     use recall::model::{Modality, SegmentKind};
     use recall::vectors::DIMENSION;
 
+    fn service(index: &Path, searcher: Searcher) -> Service {
+        Service {
+            index_folder: index.to_path_buf(),
+            idle_seconds: 60.0,
+            searcher: Some(searcher),
+            code_searcher: None,
+            encoder: None,
+            encoder_failed: None,
+            want_encoder: false,
+            last_use: Instant::now(),
+            cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+            cache_source: None,
+            roots: Vec::new(),
+            skipped: Vec::new(),
+            types: HashSet::new(),
+            code_roots: Vec::new(),
+            code_skipped: Vec::new(),
+            inbox: Arc::new((Mutex::new(Inbox::default()), Condvar::new())),
+        }
+    }
+
+    struct OtherModel(recall::embed::WorkerInfo);
+    impl Embedder for OtherModel {
+        fn info(&self) -> &recall::embed::WorkerInfo {
+            &self.0
+        }
+        fn embed_texts(&mut self, _: &[String]) -> Result<Vec<Vec<f32>>, recall::embed::WorkerError> {
+            panic!("its vectors don't belong in this index")
+        }
+        fn embed_images(&mut self, _: &[String], _: u32) -> Result<Vec<recall::embed::Embedding>, recall::embed::WorkerError> {
+            unreachable!()
+        }
+        fn embed_audio(&mut self, _: &[String]) -> Result<Vec<recall::embed::Embedding>, recall::embed::WorkerError> {
+            unreachable!()
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn an_index_from_another_model_is_reported_not_searched_by_words_in_silence() {
+        let dir = recall::paths::tempdir().unwrap();
+        let store = Store::open(dir.path(), store::MAIN_FILE).unwrap();
+        store.set_meta("vector_source", Some("old-model")).unwrap();
+        let mut service = service(dir.path(), Searcher::new(store, false).unwrap());
+        service.encoder = Some(Box::new(OtherModel(recall::llama::model_info())));
+        let reply = service.search(&json!({"query": "zebra", "meaning": true})).unwrap();
+        assert_eq!(reply["meaning"], false);
+        assert!(reply["encoder_error"].as_str().unwrap().contains("another model"), "{reply}");
+    }
+
     #[test]
     fn idle_timeout_releases_loaded_vectors_without_an_encoder() {
         let dir = recall::paths::tempdir().unwrap();
@@ -643,27 +698,9 @@ mod tests {
         let searcher = Searcher::new(store, true).unwrap();
         assert!(searcher.vectors_loaded);
 
-        let inbox: Shared = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
-        let mut service = Service {
-            index_folder: dir.path().to_path_buf(),
-            idle_seconds: 0.15,
-            searcher: Some(searcher),
-            code_searcher: None,
-            encoder: None,
-            encoder_failed: None,
-            want_encoder: false,
-            last_use: Instant::now(),
-            cache: HashMap::new(),
-            cache_order: VecDeque::new(),
-            cache_source: None,
-            roots: Vec::new(),
-            skipped: Vec::new(),
-            types: HashSet::new(),
-            code_roots: Vec::new(),
-            code_skipped: Vec::new(),
-            inbox: inbox.clone(),
-        };
-        let pusher = inbox.clone();
+        let mut service = service(dir.path(), searcher);
+        service.idle_seconds = 0.15;
+        let pusher = service.inbox.clone();
         let sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             let (lock, cond) = &*pusher;

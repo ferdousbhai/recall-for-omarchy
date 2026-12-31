@@ -1418,10 +1418,11 @@ fn lastbook_is_federated_when_installed_and_opens_directly() {
 
     let open_log = f.dir.path().join("lastbook-open.log");
     let spawn_log = f.dir.path().join("lastbook-spawns.log");
+    let broken = f.dir.path().join("lastbook-broken");
     let fake_lb = f.dir.path().join("fake-lastbook");
     let script = format!(
         r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 args = sys.argv[1:]
 if args and args[0] == "open":
@@ -1431,11 +1432,16 @@ if args and args[0] == "open":
 
 if "--serve" in args:
     kw = "--keyword-only" in args
+    if os.path.exists({broken:?}):
+        sys.exit(1)
     with open({spawn_log:?}, "a") as out:
         out.write(("keyword" if kw else "meaning") + "\n")
     print(json.dumps({{"serving": "search", "version": "1.5.5", "limit": 20, "kind": "any", "idle": 120, "scores": "--scores" in args, "keyword_only": kw}}), flush=True)
     for line in sys.stdin:
         q = line.rstrip("\r\n")
+        if "damaged" in q:
+            print(json.dumps({{"query": q, "error": "The library is damaged."}}), flush=True)
+            continue
         if "burn" in q:
             res = [
                 {{"doc_id": "clinical-burn", "title": "Where There Is No Doctor — First aid", "publisher": "Hesperian Health Guides", "kind": "pdf", "page": 22, "excerpt": "Cool a burn with clean water.", "score": 36.2, "cosine": 0.82, "z": 5.6, "word_coverage": 1.0, "found_by": {{"keyword": 1, "meaning": 1}}}},
@@ -1521,6 +1527,21 @@ sys.exit(1)
     assert!(excluded["hits"].as_array().unwrap().is_empty(), "{excluded}");
     let shots = f.rpc(json!({"op":"search","query":"treat a burn","kinds":["screenshot"]}));
     assert!(shots["hits"].as_array().unwrap().is_empty(), "{shots}");
+
+    // A search Lastbook can't answer says so: an error when it was asked alone, a note beside the local hits otherwise.
+    let failed = f.rpc(json!({"op":"search","query":"lastbook: damaged"}));
+    assert!(failed["error"].as_str().unwrap().contains("The library is damaged."), "{failed}");
+    let blended = f.rpc(json!({"op":"search","query":"damaged receipt"}));
+    assert!(blended["lastbook_error"].as_str().unwrap().contains("The library is damaged."), "{blended}");
+    assert_eq!(f.rpc(json!({"op":"search","query":"receipt"}))["lastbook_error"], Value::Null);
+
+    // One failed start is reported and does not turn keyword search off for good.
+    fs::write(&broken, "").unwrap();
+    let down = f.rpc(json!({"op":"search","query":"lastbook: burn","meaning":false}));
+    assert!(down["error"].as_str().unwrap().contains("did not start"), "{down}");
+    fs::remove_file(&broken).unwrap();
+    let up = f.rpc(json!({"op":"search","query":"lastbook: burn","meaning":false}));
+    assert_eq!(up["hits"].as_array().unwrap().len(), 2, "{up}");
 
     // Repeated keyword-only searches reuse one `lastbook search --serve --keyword-only` process.
     let kw1 = f.rpc(json!({"op":"search","query":"burn","meaning":false}));

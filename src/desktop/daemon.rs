@@ -606,7 +606,7 @@ impl State {
                     {
                         return Ok(json!({"hits":[],"strong":0,"meaning":false,"code":false}));
                     }
-                    let Some(raw) = self.lastbook.search(super::lastbook::Query {
+                    let answer = self.lastbook.search(super::lastbook::Query {
                         query: lb_query.clone(),
                         limit: limit as usize,
                         kinds: kinds.clone(),
@@ -614,8 +614,9 @@ impl State {
                         explicit: true,
                         idle_seconds: idle,
                         timeout: super::lastbook::EXPLICIT_TIMEOUT,
-                    }) else {
-                        return Ok(json!({"hits":[],"strong":0,"meaning":false,"code":false}));
+                    });
+                    let Some(raw) = answer.map_err(|why| recall::format_err!("{why}"))? else {
+                        return Ok(json!({"skipped": true}));
                     };
                     let hits = super::lastbook::format_hits(
                         &raw,
@@ -655,8 +656,7 @@ impl State {
                             idle_seconds: idle,
                             timeout: super::lastbook::BLENDED_TIMEOUT,
                         })
-                    })
-                    .flatten();
+                    });
                 let mut engine_req = value.clone();
                 if let Some(obj) = engine_req.as_object_mut() {
                     obj.insert("meaning".into(), json!(meaning));
@@ -690,6 +690,7 @@ impl State {
                 let code = reply["code"].as_bool().unwrap_or(false);
                 let scope = self.scope_snapshot(code);
                 let mut lb_meaning = false;
+                let mut lb_error = None;
                 if let Some(hits) = reply["hits"].as_array_mut() {
                     hits.retain(|hit| {
                         hit["path"]
@@ -729,7 +730,10 @@ impl State {
                         let remaining = super::lastbook::BLENDED_TIMEOUT
                             .saturating_sub(started.elapsed())
                             .max(Duration::from_millis(50));
-                        rx.recv_timeout(remaining).ok().flatten()
+                        super::lastbook::answer(&rx, remaining).unwrap_or_else(|why| {
+                            lb_error = Some(why);
+                            None
+                        })
                     });
                     if let Some(raw) = lb_raw {
                         lb_meaning = raw.has_meaning;
@@ -755,6 +759,9 @@ impl State {
                     }
                     let strong = strong_hits(hits);
                     reply["strong"] = strong.into();
+                }
+                if let Some(why) = lb_error {
+                    reply["lastbook_error"] = why.into();
                 }
                 if !has_roots && lb_meaning {
                     reply["meaning"] = json!(true);

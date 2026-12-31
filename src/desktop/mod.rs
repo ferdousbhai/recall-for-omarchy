@@ -901,6 +901,13 @@ pub fn run(args: Vec<String>) -> Result<i32> {
             {
                 reply["warning"] = json!(format!("Semantic encoding failed; results may contain only keyword matches: {}", reply["encoder_error"]));
             }
+            if let Some(why) = reply["lastbook_error"].as_str() {
+                let missing = format!("Results leave out Lastbook: {why}");
+                reply["warning"] = json!(match reply["warning"].as_str() {
+                    Some(earlier) => format!("{earlier}. {missing}"),
+                    None => missing,
+                });
+            }
             say_sources(&payload, &reply);
             enrich_reply(&payload, &mut reply);
             output(reply)

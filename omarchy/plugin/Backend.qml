@@ -139,6 +139,7 @@ Item {
       hits = Array.isArray(reply.hits) ? reply.hits : []
       searching = false
       if (reply.encoder_error) setNotice("exactOnly", String(reply.encoder_error))
+      else if (reply.lastbook_error) setNotice("error", String(reply.lastbook_error))
       else setNotice(reply.meaning ? "semantic" : "warming", "")
     }
   }

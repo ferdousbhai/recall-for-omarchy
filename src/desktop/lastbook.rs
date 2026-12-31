@@ -31,6 +31,7 @@ pub(super) const BLENDED_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const EXPLICIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Cooldown after `lastbook search --serve` fails to start (e.g. disconnected disk or no library).
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
+const MISSING: &str = "Lastbook is not installed or has no library. Try: lastbook status";
 /// Floor cosine for Lastbook semantic hits in blended mode (matches Lastbook's own `FLOOR`).
 const SEMANTIC_FLOOR: f64 = 0.60;
 /// Recall's meaning z-score gate.
@@ -183,8 +184,10 @@ pub(super) fn open_hit(hit: &Value) -> Result<()> {
 pub(super) struct RawReply {
     pub results: Vec<Value>,
     pub has_meaning: bool,
-    pub has_scores: bool,
 }
+
+/// A search's outcome: `Ok(None)` when a newer search overtook it, an error when Lastbook could not answer.
+pub(super) type Answer = std::result::Result<Option<RawReply>, String>;
 
 /// Parameters for one federated Lastbook search.
 pub(super) struct Query {
@@ -204,7 +207,7 @@ enum Job {
     Release,
     Search {
         req: Query,
-        reply: mpsc::Sender<Option<RawReply>>,
+        reply: mpsc::Sender<Answer>,
     },
 }
 
@@ -250,15 +253,11 @@ struct ServeChild {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    has_scores: bool,
 }
 impl ServeChild {
-    fn spawn(prog: &OsString, idle_seconds: u64, with_scores: bool, keyword_only: bool) -> Option<Self> {
+    fn spawn(prog: &OsString, idle_seconds: u64, keyword_only: bool) -> std::result::Result<Self, String> {
         let mut cmd = Command::new(prog);
-        cmd.args(["search", "--serve"]);
-        if with_scores {
-            cmd.arg("--scores");
-        }
+        cmd.args(["search", "--serve", "--scores"]);
         if keyword_only {
             cmd.arg("--keyword-only");
         }
@@ -285,32 +284,27 @@ impl ServeChild {
                 Ok(())
             });
         }
-        let mut child = cmd.spawn().ok()?;
-        let input = child.stdin.take()?;
-        let mut output = BufReader::new(child.stdout.take()?);
-        let ready = read_line_timeout(&mut output, Duration::from_secs(5))?;
-        if ready["serving"].as_str() != Some("search")
-            || (keyword_only && ready["keyword_only"].as_bool() != Some(true))
-        {
+        let mut child = cmd.spawn().map_err(|e| format!("Lastbook could not be started: {e}"))?;
+        let input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let ready = read_line_timeout(&mut output, Duration::from_secs(5));
+        if !ready.is_some_and(|ready| {
+            ready["serving"] == "search" && ready["scores"] == true && (!keyword_only || ready["keyword_only"] == true)
+        }) {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Err("Lastbook did not start its search. Try: lastbook status".into());
         }
-        let has_scores = ready["scores"].as_bool().unwrap_or(false);
-        Some(Self { child, input, output, has_scores })
+        Ok(Self { child, input, output })
     }
     fn alive(&mut self) -> bool {
         self.child.try_wait().ok().flatten().is_none()
     }
-    fn ask(&mut self, query: &str, timeout: Duration) -> Option<Value> {
-        self.input.write_all(query.as_bytes()).ok()?;
-        self.input.write_all(b"\n").ok()?;
-        self.input.flush().ok()?;
-        let reply = read_line_timeout(&mut self.output, timeout)?;
-        if reply["query"].as_str() != Some(query) || reply.get("error").is_some() {
-            return None;
-        }
-        Some(reply)
+    fn ask(&mut self, query: &str, timeout: Duration) -> std::result::Result<Value, String> {
+        let written = self.input.write_all(format!("{query}\n").as_bytes()).and_then(|()| self.input.flush());
+        written.map_err(|e| format!("Lastbook stopped: {e}"))?;
+        let reply = read_line_timeout(&mut self.output, timeout).ok_or("Lastbook stopped or took too long to answer")?;
+        checked(reply, query)
     }
 }
 impl Drop for ServeChild {
@@ -318,6 +312,17 @@ impl Drop for ServeChild {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The reply to `query`, or the reason Lastbook gives for having none.
+fn checked(reply: Value, query: &str) -> std::result::Result<Value, String> {
+    if let Some(error) = reply.get("error") {
+        return Err(format!("Lastbook: {}", error.as_str().unwrap_or("search failed")));
+    }
+    if reply["query"].as_str() != Some(query) || !reply["results"].is_array() {
+        return Err("Lastbook gave an unreadable answer".into());
+    }
+    Ok(reply)
 }
 
 fn read_line_timeout(reader: &mut BufReader<ChildStdout>, timeout: Duration) -> Option<Value> {
@@ -350,19 +355,12 @@ fn oneshot_search(
     prog: &OsString,
     query: &str,
     limit: usize,
-    lb_kind: Option<&str>,
+    lb_kind: &str,
     keyword_only: bool,
-    with_scores: bool,
     timeout: Duration,
-) -> Option<Value> {
+) -> std::result::Result<Value, String> {
     let mut cmd = Command::new(prog);
-    cmd.args(["search", "--limit", &limit.clamp(1, MAX_RESULTS).to_string()]);
-    if let Some(kind) = lb_kind {
-        cmd.args(["--kind", kind]);
-    }
-    if with_scores {
-        cmd.arg("--scores");
-    }
+    cmd.args(["search", "--scores", "--limit", &limit.clamp(1, MAX_RESULTS).to_string(), "--kind", lb_kind]);
     if keyword_only {
         cmd.arg("--keyword-only");
     }
@@ -384,159 +382,65 @@ fn oneshot_search(
             Ok(())
         });
     }
-    let mut child = cmd.spawn().ok()?;
-    let mut output = BufReader::new(child.stdout.take()?);
+    let mut child = cmd.spawn().map_err(|e| format!("Lastbook could not be started: {e}"))?;
+    let mut output = BufReader::new(child.stdout.take().unwrap());
     let reply = read_line_timeout(&mut output, timeout);
     if reply.is_none() {
         let _ = child.kill();
     }
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
+    let failed = || "Lastbook stopped or took too long to answer".to_string();
+    if !child.wait().map_err(|e| e.to_string())?.success() {
+        return Err(failed());
     }
-    reply
+    checked(reply.ok_or_else(failed)?, query)
 }
 
+#[derive(Default)]
 struct Owner {
     serve: Option<ServeChild>,
     keyword_serve: Option<ServeChild>,
-    scores_supported: Option<bool>,
-    keyword_serve_supported: Option<bool>,
-    down_until: Option<Instant>,
+    /// After a failed start: when to try again, and why it failed.
+    down: Option<(Instant, String)>,
 }
 impl Owner {
-    fn new() -> Self {
-        Self {
-            serve: None,
-            keyword_serve: None,
-            scores_supported: None,
-            keyword_serve_supported: None,
-            down_until: None,
+    fn ensure_serve(&mut self, idle_seconds: u64, keyword_only: bool, force: bool) -> std::result::Result<&mut ServeChild, String> {
+        let slot = if keyword_only { &mut self.keyword_serve } else { &mut self.serve };
+        if slot.as_mut().is_some_and(|s| !s.alive()) {
+            *slot = None;
         }
-    }
-    fn ensure_serve(&mut self, idle_seconds: u64, force: bool) -> Option<&mut ServeChild> {
-        if self.serve.as_mut().is_some_and(|s| !s.alive()) {
-            self.serve = None;
-        }
-        if self.serve.is_some() {
-            return self.serve.as_mut();
-        }
-        if !force && self.down_until.is_some_and(|until| Instant::now() < until) {
-            return None;
-        }
-        if !available() {
-            return None;
-        }
-        let prog = program()?;
-        let started = if self.scores_supported == Some(false) {
-            ServeChild::spawn(&prog, idle_seconds, false, false)
-        } else {
-            match ServeChild::spawn(&prog, idle_seconds, true, false) {
-                Some(child) => {
-                    self.scores_supported = Some(child.has_scores);
-                    Some(child)
-                }
-                None => {
-                    // Fallback for Lastbook <= 1.5.4 (before --scores existed).
-                    let fallback = ServeChild::spawn(&prog, idle_seconds, false, false);
-                    if fallback.is_some() {
-                        self.scores_supported = Some(false);
-                    }
-                    fallback
+        if slot.is_none() {
+            if let Some((until, why)) = &self.down {
+                if !force && Instant::now() < *until {
+                    return Err(why.clone());
                 }
             }
-        };
-        if let Some(child) = started {
-            self.down_until = None;
-            self.serve = Some(child);
-            self.serve.as_mut()
-        } else {
-            self.down_until = Some(Instant::now() + FAIL_COOLDOWN);
-            None
+            let started = program()
+                .ok_or_else(|| MISSING.to_string())
+                .and_then(|prog| ServeChild::spawn(&prog, idle_seconds, keyword_only));
+            self.down = started.as_ref().err().map(|why| (Instant::now() + FAIL_COOLDOWN, why.clone()));
+            *slot = Some(started?);
         }
+        Ok(slot.as_mut().unwrap())
     }
-    fn ensure_keyword_serve(&mut self, idle_seconds: u64) -> Option<&mut ServeChild> {
-        if self.keyword_serve_supported == Some(false) {
-            return None;
-        }
-        if self.keyword_serve.as_mut().is_some_and(|s| !s.alive()) {
-            self.keyword_serve = None;
-        }
-        if self.keyword_serve.is_some() {
-            return self.keyword_serve.as_mut();
-        }
-        if !available() {
-            return None;
-        }
-        let prog = program()?;
-        let try_scores = self.scores_supported != Some(false);
-        let child = ServeChild::spawn(&prog, idle_seconds, try_scores, true);
-        if let Some(child) = child {
-            self.keyword_serve_supported = Some(true);
-            self.keyword_serve = Some(child);
-            self.keyword_serve.as_mut()
-        } else {
-            self.keyword_serve_supported = Some(false);
-            None
-        }
-    }
-    fn handle_search(&mut self, req: &Query) -> Option<RawReply> {
+    fn handle_search(&mut self, req: &Query) -> std::result::Result<RawReply, String> {
         let clean = plain_line(&req.query, MAX_QUERY);
         if clean.is_empty() {
-            return Some(RawReply { results: Vec::new(), has_meaning: false, has_scores: false });
-        }
-        if !available() {
-            return None;
+            return Ok(RawReply { results: Vec::new(), has_meaning: false });
         }
         let only_video = req.kinds.as_deref().is_some_and(|k| k.len() == 1 && k[0] == "video");
-        if !req.meaning && !only_video {
-            if let Some(child) = self.ensure_keyword_serve(req.idle_seconds) {
-                let has_scores = child.has_scores;
-                let reply = match child.ask(&clean, req.timeout) {
-                    Some(reply) => reply,
-                    None => {
-                        self.keyword_serve = None;
-                        return None;
-                    }
-                };
-                let results = reply["results"].as_array()?.clone();
-                return Some(RawReply { results, has_meaning: false, has_scores });
-            }
-        }
-        let use_oneshot = !req.meaning || only_video;
-        if use_oneshot {
-            let prog = program()?;
-            let lb_kind = if only_video { Some("video") } else { None };
-            let try_scores = self.scores_supported != Some(false);
-            let reply = oneshot_search(&prog, &clean, req.limit, lb_kind, !req.meaning, try_scores, req.timeout)
-                .or_else(|| {
-                    if try_scores {
-                        oneshot_search(&prog, &clean, req.limit, lb_kind, false, false, req.timeout)
-                    } else {
-                        None
-                    }
-                })?;
-            let results = reply["results"].as_array()?.clone();
-            let has_scores = reply.get("meaning").is_some();
-            let has_meaning = reply["meaning"].as_bool().unwrap_or(false) && req.meaning;
-            return Some(RawReply { results, has_meaning, has_scores });
-        }
-        let child = self.ensure_serve(req.idle_seconds, req.explicit)?;
-        let has_scores = child.has_scores;
-        let reply = match child.ask(&clean, req.timeout) {
-            Some(reply) => reply,
-            None => {
-                self.serve = None;
-                return None;
-            }
-        };
-        let results = reply["results"].as_array()?.clone();
-        let has_meaning = if has_scores {
-            reply["meaning"].as_bool().unwrap_or(false)
+        let keyword_only = !req.meaning;
+        let reply = if only_video {
+            let prog = program().ok_or(MISSING)?;
+            oneshot_search(&prog, &clean, req.limit, "video", keyword_only, req.timeout)?
         } else {
-            reply.get("note").and_then(Value::as_str).is_none_or(str::is_empty)
+            let reply = self.ensure_serve(req.idle_seconds, keyword_only, req.explicit)?.ask(&clean, req.timeout);
+            if reply.is_err() {
+                *(if keyword_only { &mut self.keyword_serve } else { &mut self.serve }) = None;
+            }
+            reply?
         };
-        Some(RawReply { results, has_meaning, has_scores })
+        let results = reply["results"].as_array().cloned().unwrap_or_default();
+        Ok(RawReply { results, has_meaning: req.meaning && reply["meaning"] == true })
     }
 }
 
@@ -549,12 +453,12 @@ impl Client {
         let queue = Arc::new(Queue::new());
         let worker_queue = Arc::clone(&queue);
         thread::spawn(move || {
-            let mut owner = Owner::new();
+            let mut owner = Owner::default();
             loop {
                 let (job, overtaken) = worker_queue.pop();
                 match job {
                     Job::Prewarm { idle_seconds } if !overtaken => {
-                        let _ = owner.ensure_serve(idle_seconds, false);
+                        let _ = owner.ensure_serve(idle_seconds, false, false);
                     }
                     Job::Prewarm { .. } => (),
                     Job::Release => {
@@ -562,10 +466,10 @@ impl Client {
                         owner.keyword_serve = None;
                     }
                     Job::Search { reply, .. } if overtaken => {
-                        let _ = reply.send(None);
+                        let _ = reply.send(Ok(None));
                     }
                     Job::Search { req, reply } => {
-                        let _ = reply.send(owner.handle_search(&req));
+                        let _ = reply.send(owner.handle_search(&req).map(Some));
                     }
                 }
             }
@@ -580,18 +484,24 @@ impl Client {
     pub(super) fn release(&self) {
         let _ = self.queue.push(Job::Release);
     }
-    pub(super) fn start_search(&self, req: Query) -> Option<mpsc::Receiver<Option<RawReply>>> {
-        if !available() || !kinds_compatible(req.kinds.as_deref()) {
-            return None;
-        }
+    pub(super) fn start_search(&self, req: Query) -> mpsc::Receiver<Answer> {
         let (tx, rx) = mpsc::channel();
-        self.queue.push(Job::Search { req, reply: tx }).then_some(rx)
+        if !self.queue.push(Job::Search { req, reply: tx.clone() }) {
+            let _ = tx.send(Err("Lastbook is busy".into()));
+        }
+        rx
     }
-    pub(super) fn search(&self, req: Query) -> Option<RawReply> {
-        let timeout = req.timeout;
-        let rx = self.start_search(req)?;
-        rx.recv_timeout(timeout + Duration::from_millis(500)).ok().flatten()
+    pub(super) fn search(&self, req: Query) -> Answer {
+        if !available() {
+            return Err(MISSING.into());
+        }
+        let timeout = req.timeout + Duration::from_millis(500);
+        answer(&self.start_search(req), timeout)
     }
+}
+
+pub(super) fn answer(rx: &mpsc::Receiver<Answer>, timeout: Duration) -> Answer {
+    rx.recv_timeout(timeout).unwrap_or_else(|_| Err("Lastbook took too long to answer".into()))
 }
 
 /// Convert raw Lastbook results into Recall hit objects, applying relevance gating and unified scoring in blended mode.
@@ -691,7 +601,7 @@ pub(super) fn format_hits(
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or_else(|| (MAX_RESULTS - idx.min(MAX_RESULTS - 1)) as f64);
             (s, lb_z)
-        } else if meaning && raw.has_meaning && raw.has_scores {
+        } else if meaning && raw.has_meaning {
             if let Some(cos) = cosine {
                 let z = match recall_text_scale {
                     Some((offset, std)) if std > 0.0 => (cos - offset) / std,
@@ -716,7 +626,7 @@ pub(super) fn format_hits(
                 (words_w * word_coverage.powf(1.5), None)
             }
         } else {
-            // Keyword-only search or older Lastbook without `--scores`: require all query terms to match.
+            // Keyword-only search: require all query terms to match.
             if terms.is_empty() || word_coverage < 1.0 {
                 continue;
             }
@@ -788,7 +698,6 @@ mod tests {
     fn blended_mode_admits_strong_semantic_hits_and_drops_keyword_noise() {
         let raw = RawReply {
             has_meaning: true,
-            has_scores: true,
             results: vec![
                 // Strong survival match on Recall's text scale (offset 0.53, std 0.03 -> z = 9.4)
                 json!({
@@ -846,7 +755,6 @@ mod tests {
     fn explicit_lastbook_prefix_preserves_all_hits_in_order() {
         let raw = RawReply {
             has_meaning: false,
-            has_scores: true,
             results: vec![
                 json!({"doc_id": "a", "title": "First", "publisher": "CDC", "kind": "pdf", "page": 3, "excerpt": "water", "score": 25.0, "word_coverage": 0.5}),
                 json!({"doc_id": "zim:mdwiki.zim/Burn", "title": "Thermal burn", "encyclopedia": "MDWiki", "section": "Treatment", "kind": "article", "excerpt": "cool water", "score": 21.0, "word_coverage": 0.5}),
