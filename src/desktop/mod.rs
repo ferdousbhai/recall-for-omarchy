@@ -1235,7 +1235,7 @@ fn run_client() -> Result<i32> {
                             conn = None;
                             let retryable = matches!(
                                 value["op"].as_str(),
-                                Some("status" | "config" | "search" | "text" | "segments" | "files" | "prewarm" | "release" | "capabilities")
+                                Some("status" | "config" | "search" | "prewarm" | "release" | "capabilities")
                             );
                             if retryable {
                                 ClientConnection::send_fresh(&mut conn, &value)

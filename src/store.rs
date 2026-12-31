@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::bail;
 use crate::error::Result;
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::crawler::Candidate;
@@ -55,16 +55,6 @@ END;";
 
 const MAX_VECTOR_CHANGES: i64 = 8_192;
 const KEEP_VECTOR_CHANGES: i64 = 2_048;
-
-/// Outcome of opening an index database in read-only WAL mode without creating or migrating it.
-pub enum ReadOpen {
-    /// Database exists at `SCHEMA_VERSION` and is ready for concurrent read-only queries.
-    Ready(Store),
-    /// Database file does not exist yet (index is empty).
-    Missing,
-    /// Database exists at an older schema version and must be migrated by a read-write opener first.
-    NeedsMigration,
-}
 
 /// Keyword search's tokenizer. Marks (M*) count as letters, so Bengali vowel signs and Arabic harakat stay inside
 /// their words: by default SQLite splits on them ("কলকাতায়" became "কলক", "ত", "য").
@@ -196,40 +186,6 @@ impl Store {
         }
         store.db.busy_timeout(Duration::from_secs(5))?;
         Ok(store)
-    }
-
-    /// Opens an existing index database strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`)
-    /// so metadata/file-listing RPCs run concurrently against WAL snapshots without blocking behind indexer writes.
-    pub fn open_readonly(directory: &Path, name: &str) -> Result<ReadOpen> {
-        let file = directory.join(name);
-        if !file.is_file() {
-            return Ok(ReadOpen::Missing);
-        }
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let db = match Connection::open_with_flags(&file, flags) {
-            Ok(db) => db,
-            Err(rusqlite::Error::SqliteFailure(err, _))
-                if err.code == rusqlite::ErrorCode::CannotOpen && !file.is_file() =>
-            {
-                return Ok(ReadOpen::Missing);
-            }
-            Err(err) => return Err(err.into()),
-        };
-        db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA query_only = ON;")?;
-        let version: i64 = retry_busy(|| db.query_row("PRAGMA user_version", [], |row| row.get(0)))?;
-        if version > SCHEMA_VERSION {
-            bail!("this index was made by a newer Recall (schema {version})");
-        }
-        if version < SCHEMA_VERSION {
-            return Ok(ReadOpen::NeedsMigration);
-        }
-        Ok(ReadOpen::Ready(Self {
-            directory: directory.to_path_buf(),
-            file,
-            db,
-            scope: None,
-        }))
     }
 
     pub fn is_code(&self) -> bool {

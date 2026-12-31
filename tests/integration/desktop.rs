@@ -338,7 +338,7 @@ fn replacing_the_cli_binary_does_not_break_a_running_coordinator() {
 }
 
 #[test]
-fn empty_selections_and_exclusions_hide_retained_hits_and_passages() {
+fn empty_selections_and_exclusions_hide_retained_hits() {
     use recall::{
         crawler::Candidate,
         model::{FileKind, Modality, SegmentKind},
@@ -372,14 +372,6 @@ fn empty_selections_and_exclusions_hide_retained_hits_and_passages() {
             None,
         )
         .unwrap();
-    let segment: i64 = store
-        .db
-        .query_row(
-            "SELECT id FROM segments WHERE file=? AND kind='chunk'",
-            [id],
-            |r| r.get(0),
-        )
-        .unwrap();
     fixture.start();
     assert!(
         fixture.rpc(json!({"op":"search","query":"retained","meaning":false}))["hits"]
@@ -387,7 +379,6 @@ fn empty_selections_and_exclusions_hide_retained_hits_and_passages() {
             .unwrap()
             .is_empty()
     );
-    assert!(fixture.rpc(json!({"op":"text","segment":segment}))["text"].is_null());
     assert_eq!(
         fixture
             .rpc(json!({"op":"configure","config":{"roots":[fixture.dir.path()],"excluded_folders":[folder]}}))
@@ -405,13 +396,12 @@ fn empty_selections_and_exclusions_hide_retained_hits_and_passages() {
     }
     let reply = fixture.rpc(json!({"op":"search","query":"retained","meaning":false}));
     assert!(reply["hits"].as_array().unwrap_or_else(|| panic!("{reply}")).is_empty());
-    assert!(fixture.rpc(json!({"op":"text","segment":segment}))["text"].is_null());
 }
 
-/// Where `GHOST_SOURCES` names a file, a search says the files it listed and `text` the file it read, a line each,
-/// and both print what they print without it.
+/// Where `GHOST_SOURCES` names a file, a search says the files it listed, a line each, and prints what it prints
+/// without it.
 #[test]
-fn a_search_and_a_passage_say_their_files_to_a_harness_that_asked() {
+fn a_search_says_its_files_to_a_harness_that_asked() {
     use recall::{
         crawler::Candidate,
         model::{FileKind, Modality, SegmentKind},
@@ -441,10 +431,6 @@ fn a_search_and_a_passage_say_their_files_to_a_harness_that_asked() {
             .add_segment(id, SegmentKind::Chunk, Modality::Text, Some(part), None, None, Some(passage), None)
             .unwrap();
     }
-    let segment: i64 = store
-        .db
-        .query_row("SELECT min(id) FROM segments WHERE file=? AND kind='chunk'", [id], |r| r.get(0))
-        .unwrap();
     drop(store);
     fixture.start();
     assert_eq!(fixture.rpc(json!({"op":"configure","config":{"roots":[folder]}}))["ok"], true);
@@ -469,8 +455,6 @@ fn a_search_and_a_passage_say_their_files_to_a_harness_that_asked() {
     }
     assert!(!said.exists());
     assert_eq!(run(&search, true)["hits"], found["hits"]);
-    let passage = fixture.rpc(json!({"op":"text","segment":segment}));
-    assert_eq!(passage["text"], "two tickets for the ferry");
     let lines: Vec<Value> =
         fs::read_to_string(&said).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -1566,7 +1550,7 @@ sys.exit(1)
 }
 
 #[test]
-fn closed_loop_cli_filters_fts_segments_files_and_scope_isolation() {
+fn cli_filters_fts_direct_sql_and_scope_isolation() {
     use std::os::unix::fs::MetadataExt;
     use std::time::UNIX_EPOCH;
 
@@ -1657,10 +1641,6 @@ fn closed_loop_cli_filters_fts_segments_files_and_scope_isolation() {
     store
         .add_segment(secret_id, recall::model::SegmentKind::Chunk, recall::model::Modality::Text, Some(1.0), None, None, Some("early termination indemnity top secret"), None)
         .unwrap();
-    let secret_seg: i64 = store
-        .db
-        .query_row("SELECT id FROM segments WHERE file = ? AND kind != 'name'", [secret_id], |r| r.get(0))
-        .unwrap();
     store.finish(secret_id, "done", None, &recall::store::Info::new()).unwrap();
     drop(store);
 
@@ -1677,22 +1657,8 @@ fn closed_loop_cli_filters_fts_segments_files_and_scope_isolation() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
-    // 1. Daemon `files` RPC scopes to folder/date and never leaks out-of-scope files.
     let sources_file = f.dir.path().join("sources.jsonl");
-    let files = f.rpc(json!({
-        "op": "files",
-        "folder": tax.to_str().unwrap(),
-        "after": "2026-02-01",
-        "sort": "recent",
-        "limit": 20,
-    }));
-    assert_eq!(files["total"], 1, "{files}");
-    assert_eq!(files["files"][0]["name"], "contract.pdf");
-    let all_files = f.rpc(json!({"op": "files", "limit": 20}));
-    assert_eq!(all_files["total"], 3, "{all_files}");
-    assert!(all_files["files"].as_array().unwrap().iter().all(|v| v["name"] != "secret.txt"));
-
-    // 2. `recall search --fts --folder --per-file` returns exact multi-page matches inside scope only and records GHOST_SOURCES.
+    // `recall search --fts --folder --per-file` returns exact multi-page matches inside scope only and records GHOST_SOURCES.
     let fts = run(
         &[
             "search", "\"early termination\"", "--fts",
@@ -1706,22 +1672,9 @@ fn closed_loop_cli_filters_fts_segments_files_and_scope_isolation() {
     assert_eq!(fts["meaning"], false);
     assert!(hits.iter().all(|h| h["name"] == "contract.pdf"));
 
-    // 3. Daemon `text` RPC + direct read-only SQLite queries return target + surrounding pages; out-of-scope returns null.
-    let ctx = f.rpc(json!({"op": "text", "segment": p2, "context": 1}));
-    assert_eq!(ctx["segment_id"], p2);
-    assert_eq!(ctx["before"][0]["segment_id"], p1);
-    assert_eq!(ctx["after"][0]["segment_id"], p3);
-    assert!(ctx["after"][0]["text"].as_str().unwrap().contains("appendix"));
-    let leaked_text = f.rpc(json!({"op": "text", "segment": secret_seg, "context": 1}));
-    assert!(leaked_text["text"].is_null(), "{leaked_text}");
-    assert!(leaked_text["before"].as_array().unwrap().is_empty());
-
     // Direct read-only SQLite query (as documented in SKILL.md) reads full text + neighbors.
-    let ro = match recall::store::Store::open_readonly(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap() {
-        recall::store::ReadOpen::Ready(s) => s,
-        _ => panic!("expected ready store"),
-    };
-    let sql_texts: Vec<(i64, String)> = ro
+    let sql_texts: Vec<(i64, String)> = recall::store::Store::open(&f.dir.path().join("index"), recall::store::MAIN_FILE)
+        .unwrap()
         .db
         .prepare(
             "SELECT s.id, coalesce(fts.original, fts.body) FROM segments s \
@@ -1741,177 +1694,9 @@ fn closed_loop_cli_filters_fts_segments_files_and_scope_isolation() {
     assert_eq!(sql_texts[2].0, p3);
     assert!(sql_texts[2].1.contains("appendix"));
 
-    // 4. Daemon `segments` RPC reads page slice; out-of-scope returns found: false.
-    let segs = f.rpc(json!({
-        "op": "segments",
-        "path": contract.to_str().unwrap(),
-        "from": 2.0,
-        "to": 3.0,
-        "limit": 10,
-        "include_text": true,
-    }));
-    assert_eq!(segs["found"], true, "{segs}");
-    assert_eq!(segs["total"], 3);
-    assert_eq!(segs["segments"].as_array().unwrap().len(), 2);
-    assert!(segs["segments"][0]["text"].as_str().unwrap().contains("indemnity"));
-    let leaked_segs = f.rpc(json!({
-        "op": "segments",
-        "path": secret.to_str().unwrap(),
-        "limit": 10,
-        "include_text": true,
-    }));
-    assert_eq!(leaked_segs["found"], false, "{leaked_segs}");
-    assert!(leaked_segs["segments"].as_array().unwrap().is_empty());
-
-    // 5. GHOST_SOURCES recorded listed search hits.
+    // GHOST_SOURCES recorded listed search hits.
     let logged = fs::read_to_string(&sources_file).unwrap();
     assert!(logged.contains("\"how\":\"listed\""), "{logged}");
-}
-
-#[test]
-fn files_pagination_excludes_symlink_escapes_and_text_context_exceeds_10() {
-    use std::os::unix::fs::MetadataExt;
-
-    let mut f = Fixture::new();
-    let root = fs::canonicalize(f.dir.path()).unwrap().join("docs");
-    let outside = fs::canonicalize(f.dir.path()).unwrap().join("outside");
-    fs::create_dir_all(&root).unwrap();
-    fs::create_dir_all(&outside).unwrap();
-
-    let mut valid_paths = Vec::new();
-    for i in 0..5 {
-        let p = root.join(format!("doc_{i:02}.txt"));
-        fs::write(&p, format!("valid document {i}")).unwrap();
-        valid_paths.push(p);
-    }
-    let outside_secret = outside.join("secret.txt");
-    fs::write(&outside_secret, "escaped secret").unwrap();
-    // Place symlink alphabetically first so post-truncation filtering would steal a slot on page 1.
-    let escape_link = root.join("aaa_escape.txt");
-    std::os::unix::fs::symlink(&outside_secret, &escape_link).unwrap();
-
-    let mut config: Value = serde_json::from_slice(
-        &fs::read(f.dir.path().join("config/recall/settings.json")).unwrap(),
-    )
-    .unwrap();
-    config["roots"] = json!([root]);
-    fs::write(f.dir.path().join("config/recall/settings.json"), config.to_string()).unwrap();
-
-    let candidate = |path: &std::path::Path| {
-        let meta = fs::metadata(path).unwrap();
-        recall::crawler::Candidate {
-            path: path.to_string_lossy().into_owned(),
-            kind: recall::model::FileKind::Doc,
-            size: meta.len() as i64,
-            mtime: meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9,
-            inode: meta.ino(),
-            device: meta.dev(),
-        }
-    };
-    let store = recall::store::Store::open(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap();
-    // Seed the symlink escape row and the 5 valid files; add 25 pages to doc_00 for --context > 10.
-    let esc_id = store.insert(&candidate(&escape_link)).unwrap();
-    store.finish(esc_id, "done", None, &recall::store::Info::new()).unwrap();
-    let mut doc0_id = 0i64;
-    for (i, path) in valid_paths.iter().enumerate() {
-        let id = store.insert(&candidate(path)).unwrap();
-        if i == 0 {
-            doc0_id = id;
-            for page in 1..=25 {
-                store
-                    .add_segment(
-                        id,
-                        recall::model::SegmentKind::Page,
-                        recall::model::Modality::Text,
-                        Some(page as f64),
-                        None,
-                        None,
-                        Some(&format!("chapter page {page}")),
-                        None,
-                    )
-                    .unwrap();
-            }
-        }
-        store.finish(id, "done", None, &recall::store::Info::new()).unwrap();
-    }
-    let page_ids: Vec<i64> = store
-        .db
-        .prepare("SELECT id FROM segments WHERE file = ? AND kind != 'name' ORDER BY loc")
-        .unwrap()
-        .query_map([doc0_id], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    drop(store);
-
-    f.start();
-
-    // Paginate 5 in-scope files in pages of 2; symlink escape must be excluded BEFORE total & slicing.
-    let p0 = f.rpc(json!({"op": "files", "sort": "path", "limit": 2, "offset": 0}));
-    let p1 = f.rpc(json!({"op": "files", "sort": "path", "limit": 2, "offset": 2}));
-    let p2 = f.rpc(json!({"op": "files", "sort": "path", "limit": 2, "offset": 4}));
-    assert_eq!(p0["total"], 5, "{p0}");
-    assert_eq!(p0["offset"], 0);
-    assert_eq!(p0["files"].as_array().unwrap().len(), 2, "symlink escape must not steal a page slot: {p0}");
-    assert_eq!(p1["total"], 5);
-    assert_eq!(p1["offset"], 2);
-    assert_eq!(p1["files"].as_array().unwrap().len(), 2);
-    assert_eq!(p2["total"], 5);
-    assert_eq!(p2["offset"], 4);
-    assert_eq!(p2["files"].as_array().unwrap().len(), 1);
-
-    let names: Vec<String> = [p0, p1, p2]
-        .iter()
-        .flat_map(|page| page["files"].as_array().unwrap().iter())
-        .map(|row| row["name"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(names, ["doc_00.txt", "doc_01.txt", "doc_02.txt", "doc_03.txt", "doc_04.txt"]);
-
-    // `text` context=12 works past the old arbitrary ceiling of 10.
-    let mid = page_ids[12];
-    let ctx = f.rpc(json!({"op": "text", "segment": mid, "context": 12}));
-    assert_eq!(ctx["before"].as_array().unwrap().len(), 12);
-    assert_eq!(ctx["after"].as_array().unwrap().len(), 12);
-
-    // Daemon read-only WAL pool serves `files`, `segments`, and `text` concurrently while an indexer write
-    // transaction (`BEGIN IMMEDIATE`) holds the SQLite write lock.
-    {
-        let writer = recall::store::Store::open(&f.dir.path().join("index"), recall::store::MAIN_FILE).unwrap();
-        writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let locked_files = f.rpc(json!({"op": "files", "sort": "path", "limit": 5}));
-        assert_eq!(locked_files["total"], 5, "{locked_files}");
-        let locked_segs = f.rpc(json!({"op": "segments", "path": valid_paths[0].to_str().unwrap(), "limit": 5}));
-        assert_eq!(locked_segs["found"], true, "{locked_segs}");
-        assert_eq!(locked_segs["total"], 25);
-        let locked_text = f.rpc(json!({"op": "text", "segment": mid}));
-        assert_eq!(locked_text["text"], "chapter page 13");
-        writer.db.execute_batch("ROLLBACK").unwrap();
-    }
-
-    // `recall-engine serve` rejects invalid `files` limit instead of silently clamping.
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_recall-engine"))
-        .args(["serve", "--index"])
-        .arg(f.dir.path().join("index"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut stdin = serve.stdin.take().unwrap();
-    let mut stdout = BufReader::new(serve.stdout.take().unwrap());
-    writeln!(stdin, "{}", json!({"id": 1, "op": "files", "limit": 201})).unwrap();
-    writeln!(stdin, "{}", json!({"id": 2, "op": "text", "segment": mid, "context": "bad"})).unwrap();
-    writeln!(stdin, "{}", json!({"id": 3, "op": "quit"})).unwrap();
-    stdin.flush().unwrap();
-    let mut r1 = String::new();
-    let mut r2 = String::new();
-    stdout.read_line(&mut r1).unwrap();
-    stdout.read_line(&mut r2).unwrap();
-    let v1: Value = serde_json::from_str(&r1).unwrap();
-    let v2: Value = serde_json::from_str(&r2).unwrap();
-    assert!(v1["error"].is_string(), "serve must reject limit > 200 instead of clamping: {v1}");
-    assert!(v2["error"].is_string(), "serve must reject invalid context instead of clamping: {v2}");
-    let _ = serve.wait();
 }
 
 #[test]

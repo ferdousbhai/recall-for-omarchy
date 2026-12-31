@@ -10,7 +10,6 @@
 //!    "kinds": ["video"], "limit": 40}                "code: …" searches the code index
 //!      → {"id": 3, "hits": [...], "strong": 5, "meaning": true, "code": false}
 //!        or {"id": 3, "skipped": true} when a newer search was already waiting
-//!   {"id": 4, "op": "text", "segment": 812, "code": false}   → {"id": 4, "text": "…"}   (a hit's passage)
 //!   {"id": 5, "op": "roots", "code": false}         → {"id": 5, "roots": [{path, files, indexed, pending, …}]}
 //!   {"id": 9, "op": "rank", "query": "…", "texts": ["…", …]}   → {"id": 9, "scores": [0.41, …]}  (a preview's
 //!                                                    sentences against the query, to mark the one that matched)
@@ -36,8 +35,7 @@ use recall::embed::Embedder;
 use recall::folders;
 use recall::llama::LlamaModels;
 use recall::model::{code_query, prompts, FileKind};
-use recall::searcher::{self, FileSort, SearchFilter, Searcher};
-use recall::shared;
+use recall::searcher::{self, SearchFilter, Searcher};
 use recall::store::{self, Store};
 
 use super::{emit, hit_row, make_embedder, Arguments};
@@ -212,9 +210,6 @@ impl Service {
                 Ok(json!({"ok": true}))
             }
             Some("search") => self.search(request),
-            Some("text") => self.text(request),
-            Some("segments") => self.segments(request),
-            Some("files") => self.files(request),
             Some("roots") => Ok(json!({"roots": self.root_summaries(request["code"].as_bool().unwrap_or(false))?})),
             Some("rank") => self.rank(request),
             Some("reload") => {
@@ -304,148 +299,6 @@ impl Service {
             reply["text_scale"] = json!([offset, std]);
         }
         Ok(reply)
-    }
-
-    fn text(&mut self, request: &Value) -> Result<Value> {
-        let code = request["code"].as_bool().unwrap_or(false);
-        let segment = request["segment"].as_i64().ok_or_else(|| format_err!("which segment?"))?;
-        let context = match request.get("context").filter(|v| !v.is_null()) {
-            None => 0usize,
-            Some(v) => {
-                let n = v.as_u64().ok_or_else(|| format_err!("Invalid context"))?;
-                usize::try_from(n).map_err(|_| format_err!("Invalid context"))?
-            }
-        };
-        let searcher = if code { self.code_searcher_if_any()? } else { self.main_searcher()? };
-        if context == 0 {
-            let (text, path) = match searcher {
-                Some(searcher) => (searcher.text_of_segment(segment)?, searcher.path_of_segment(segment)?),
-                None => (None, None),
-            };
-            return Ok(json!({"text": text, "path": path}));
-        }
-        let Some(ctx) = searcher.and_then(|s| s.text_with_context(segment, context).transpose()).transpose()? else {
-            return Ok(json!({"text": null, "path": null, "before": [], "after": []}));
-        };
-        let mut reply = json!({
-            "segment_id": ctx.segment_id,
-            "path": ctx.path,
-            "kind": ctx.kind.as_str(),
-            "location": searcher::segment_location(ctx.kind, ctx.loc, ctx.loc_end),
-            "text": ctx.text,
-            "before": ctx.before.iter().map(|seg| searcher::segment_row(seg, true)).collect::<Vec<_>>(),
-            "after": ctx.after.iter().map(|seg| searcher::segment_row(seg, true)).collect::<Vec<_>>(),
-        });
-        if let Some(loc) = ctx.loc {
-            reply["loc"] = loc.into();
-        }
-        if let Some(end) = ctx.loc_end {
-            reply["loc_end"] = end.into();
-        }
-        if serde_json::to_vec(&reply)?.len() + 1 > shared::MAX_RESPONSE_BYTES {
-            bail!(
-                "Response exceeds {} byte limit; use a smaller --context or `recall segments`",
-                shared::MAX_RESPONSE_BYTES
-            );
-        }
-        Ok(reply)
-    }
-
-    fn segments(&mut self, request: &Value) -> Result<Value> {
-        let code = request["code"].as_bool().unwrap_or(false);
-        let path = request["path"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| format_err!("which path?"))?;
-        let from = request["from"].as_f64();
-        let to = request["to"].as_f64();
-        let limit = request["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
-        let include_text = request["include_text"].as_bool().unwrap_or(false);
-        let searcher = if code { self.code_searcher_if_any()? } else { self.main_searcher()? };
-        let Some(found) = searcher
-            .and_then(|s| s.file_segments(path, from, to, limit, include_text).transpose())
-            .transpose()?
-        else {
-            return Ok(json!({"found": false, "path": path, "code": code, "total": 0, "segments": []}));
-        };
-        let p = Path::new(&found.path);
-        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let folder = p.parent().unwrap_or(Path::new("")).to_string_lossy().to_string();
-        let mut reply = json!({
-            "found": true,
-            "path": found.path,
-            "name": name,
-            "folder": folder,
-            "kind": found.kind.as_str(),
-            "modified": found.modified,
-            "size": found.size,
-            "info": found.info,
-            "code": code,
-            "total": found.total,
-            "segments": found.segments.iter().map(|seg| searcher::segment_row(seg, include_text)).collect::<Vec<_>>(),
-        });
-        if found.truncated {
-            reply["truncated"] = json!(true);
-        }
-        if serde_json::to_vec(&reply)?.len() + 1 > shared::MAX_RESPONSE_BYTES {
-            bail!(
-                "Response exceeds {} byte limit; use a smaller --limit or --from/--to range",
-                shared::MAX_RESPONSE_BYTES
-            );
-        }
-        Ok(reply)
-    }
-
-    fn files(&mut self, request: &Value) -> Result<Value> {
-        let code = request["code"].as_bool().unwrap_or(false);
-        let folder = request["folder"].as_str().filter(|s| !s.is_empty());
-        let kinds: Option<HashSet<FileKind>> = request["kinds"]
-            .as_array()
-            .map(|kinds| kinds.iter().filter_map(|kind| kind.as_str().and_then(FileKind::parse)).collect());
-        let after = request["after"].as_f64();
-        let before = request["before"].as_f64();
-        let sort = request["sort"]
-            .as_str()
-            .and_then(FileSort::parse)
-            .unwrap_or(FileSort::Recent);
-        let limit = match request.get("limit").filter(|v| !v.is_null()) {
-            None => searcher::FILES_DEFAULT_LIMIT,
-            Some(v) => {
-                let n = v.as_u64().ok_or_else(|| format_err!("Invalid limit"))?;
-                if !(1..=searcher::FILES_MAX_LIMIT as u64).contains(&n) {
-                    bail!("limit must be between 1 and {}", searcher::FILES_MAX_LIMIT);
-                }
-                n as usize
-            }
-        };
-        let offset = match request.get("offset").filter(|v| !v.is_null()) {
-            None => 0usize,
-            Some(v) => {
-                let n = v.as_u64().ok_or_else(|| format_err!("Invalid offset"))?;
-                usize::try_from(n).map_err(|_| format_err!("Invalid offset"))?
-            }
-        };
-        let available = if code { self.code_searcher_if_any()?.is_some() } else { self.main_searcher()?.is_some() };
-        if !available {
-            return Ok(json!({"total": 0, "offset": offset, "code": code, "files": []}));
-        }
-        let folders = if code { self.code_roots.clone() } else { self.roots.clone() };
-        let skips = if code { self.code_skipped.clone() } else { self.skipped.clone() };
-        let types_set = self.types.clone();
-        let searcher = self.searcher_for(code);
-        let (total, files) = searcher::list_files_in_scope(
-            &searcher.store.db,
-            &folders,
-            &skips,
-            &types_set,
-            code,
-            folder,
-            kinds.as_ref(),
-            after,
-            before,
-            sort,
-            limit,
-            offset,
-        )?;
-        let rows: Vec<Value> = files.into_iter().map(searcher::indexed_file_row).collect();
-        Ok(json!({"total": total, "offset": offset, "code": code, "files": rows}))
     }
 
     /// How well each of `texts` (a page's sentences, a screenshot's lines) matches the query: the preview marks the
