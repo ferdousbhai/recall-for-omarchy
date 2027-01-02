@@ -227,16 +227,18 @@ fi
 # Recall's agent skill is opt-in (--with-skill), written for and as the desktop
 # user in their home. Not having it stops nothing: it is said at the end.
 skill=opt_out
+skill_user="${SUDO_USER:-${USER:-$(id -un)}}"
+skill_uid="$(id -u -- "$skill_user" 2>/dev/null)" || skill_uid=''
+skill_home="$(getent passwd -- "$skill_user" | cut -d: -f6)" || skill_home=''
+skill_as_user=()
+if (( EUID == 0 )) && [[ -n $skill_uid && $skill_uid != 0 && -n $skill_home ]]; then
+  skill_as_user=(runuser -u "$skill_user" --)
+fi
 agent_skill() {
-  local user uid home as_user=()
   skill=none
-  user="${SUDO_USER:-${USER:-$(id -un)}}"
-  uid="$(id -u -- "$user" 2>/dev/null)" || uid=''
-  home="$(getent passwd -- "$user" | cut -d: -f6)" || home=''
-  [[ -n $uid && $uid != 0 && -n $home ]] || return 0
-  (( EUID != 0 )) || as_user=(runuser -u "$user" --)
-  if "${as_user[@]}" env HOME="$home" PATH="$PATH:/usr/bin" recall skill install >/dev/null 2>&1; then
-    skill="$home/.agents/skills/recall"
+  [[ -n $skill_uid && $skill_uid != 0 && -n $skill_home ]] || return 0
+  if "${skill_as_user[@]}" env HOME="$skill_home" PATH="$PATH:/usr/bin" recall skill install >/dev/null 2>&1; then
+    skill="$skill_home/.agents/skills/recall"
   else
     skill=refused
   fi
@@ -279,7 +281,10 @@ Done. Open search with Super+Ctrl+Shift+F; Settings chooses the folders to
 index. The embedding models (about 865 MB) download once there are folders.
 EOT
 case $skill in
-  opt_out) echo 'Optional coding-agent skill: recall skill install' ;;
+  opt_out)
+    if [[ -z $skill_uid || $skill_uid == 0 || -z $skill_home ]] || ! "${skill_as_user[@]}" test -f "$skill_home/.agents/skills/recall/SKILL.md" 2>/dev/null; then
+      echo 'Optional coding-agent skill: recall skill install'
+    fi ;;
   none) echo 'Agent skill, as your desktop user: recall skill install' ;;
   refused) echo 'The agent skill was not installed. To see why: recall skill install' ;;
   *) echo "Coding agents have Recall's skill: $skill" ;;

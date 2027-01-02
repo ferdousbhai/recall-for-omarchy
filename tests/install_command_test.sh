@@ -17,7 +17,7 @@ source packaging/PKGBUILD # url
 
 # verify <folder> [version]: the pages in that folder, against the install.sh in it and this repository's tags.
 verify() {
-  local folder=$1 releasing=${2:-} page version sum pinned=0
+  local folder=$1 releasing=${2:-} page version sum expected_sum expected_src pinned=0
   sum=$(sha256sum "$folder/install.sh" | cut -d' ' -f1)
   for page in README.md omarchy/README.md docs/*.md omarchy/skills/recall/SKILL.md packaging/release-notes.md; do
     [[ -f $folder/$page ]] || continue
@@ -29,27 +29,36 @@ verify() {
       echo "$page downloads install.sh some other way than root's own checked file" >&2
       return 1
     fi
-    # Each download is the middle of one root command: its file before, the check of this tree's file and that file
-    # run after (indented alike, as in a list of the release notes).
-    if ! before="sudo bash -c 'f=\$(mktemp) && trap \"rm -f \$f\" EXIT &&" check="echo \"$sum  \$f\" | sha256sum -c && bash \"\$f\"" \
-      awk '
-        { line = $0; sub(/^ +/, "", line) }
-        wanted { if (index(line, ENVIRON["check"]) != 1 || line !~ /\x27$/) bad = 1; wanted = 0 }
-        line ~ /^curl -fsSLo "\$f" / { wanted = 1; if (last != ENVIRON["before"]) bad = 1 }
-        { last = line }
-        END { exit bad || wanted }' "$folder/$page"; then
-      echo "$page downloads install.sh without root checking it against this tree's SHA-256 ($sum) and running that same file" >&2
-      return 1
-    fi
+    local page_versions=()
     while read -r version; do
+      page_versions+=("$version")
+      expected_sum=$sum
+      expected_src="this tree's"
       if [[ $version != "$releasing" ]]; then
         if git -C "$root" rev-parse -q --verify "refs/tags/v$version" >/dev/null 2>&1; then
-          git -C "$root" show "v$version:install.sh" | cmp -s - "$folder/install.sh" \
-            || { echo "$page installs from v$version, whose install.sh is not this one: point it at the next version (and this SHA-256)" >&2; return 1; }
+          if [[ -n $releasing ]]; then
+            git -C "$root" show "v$version:install.sh" | cmp -s - "$folder/install.sh" \
+              || { echo "$page installs from v$version, whose install.sh is not this one: point it at the next version (and this SHA-256)" >&2; return 1; }
+          else
+            expected_sum=$(git -C "$root" show "v$version:install.sh" | sha256sum | cut -d' ' -f1)
+            expected_src="v$version's"
+          fi
         elif [[ -n $releasing ]]; then
           echo "$page installs from v$version, which is neither v$releasing nor a release: point it at v$releasing" >&2
           return 1
         fi
+      fi
+      # Each download is the middle of one root command: its file before, the check of expected SHA-256 and that file
+      # run after (indented alike, as in a list of the release notes).
+      if ! before="sudo bash -c 'f=\$(mktemp) && trap \"rm -f \$f\" EXIT &&" check="echo \"$expected_sum  \$f\" | sha256sum -c && bash \"\$f\"" \
+        awk '
+          { line = $0; sub(/^ +/, "", line) }
+          wanted { if (index(line, ENVIRON["check"]) != 1 || line !~ /\x27$/) bad = 1; wanted = 0 }
+          line ~ /^curl -fsSLo "\$f" / { wanted = 1; if (last != ENVIRON["before"]) bad = 1 }
+          { last = line }
+          END { exit bad || wanted }' "$folder/$page"; then
+        echo "$page downloads install.sh without root checking it against $expected_src SHA-256 ($expected_sum) and running that same file" >&2
+        return 1
       fi
       pinned=$((pinned + 1))
     done < <(sed -n "s|^ *curl -fsSLo \"\\\$f\" $url/releases/download/v\([0-9.]*\)/install.sh \&\&\$|\1|p" "$folder/$page")
@@ -89,8 +98,10 @@ copy; echo "curl -fsSL https://example.invalid/install.sh | sudo RECALL_NO_KEYBI
 refuses 'pipes into a shell' "a page piping into bash behind a variable is refused"
 copy; echo "curl https://example.invalid/x |sh" >> "$work/copy/packaging/release-notes.md"
 refuses 'pipes into a shell' "release notes piping into sh are refused"
-copy; echo '# changed' >> "$work/copy/install.sh"
-refuses "without root checking it against this tree's SHA-256" "a changed install.sh under the old SHA-256 is refused"
+copy
+sed -i "s|/releases/download/v$pinned/install.sh|/releases/download/v9.9.9/install.sh|" "$work/copy/README.md"
+echo '# changed' >> "$work/copy/install.sh"
+refuses "without root checking it against this tree's SHA-256" "a changed install.sh under an untagged pin's old SHA-256 is refused"
 copy; sed -i 's|^  curl -fsSLo "\$f" \(.*\) &&$|curl -fsSLO \1|' "$work/copy/README.md"
 refuses "some other way than root's own checked file" "the README's download into the user's own folder is refused"
 copy; sed -i 's|bash "\$f"'"'"'$|bash ~/install.sh'"'"'|' "$work/copy/packaging/release-notes.md"
@@ -101,12 +112,20 @@ copy; sed -i "s|/releases/download/v$pinned/install.sh|/releases/download/v0.0.1
 refuses 'neither v9.9.9 nor a release' "a release whose README names a version never released is refused" 9.9.9
 if git rev-parse -q --verify "refs/tags/v$pinned" >/dev/null 2>&1; then
   copy; echo '# changed' >> "$work/copy/install.sh"
-  sed -i "s/$(sha256sum install.sh | cut -d' ' -f1)/$(sha256sum "$work/copy/install.sh" | cut -d' ' -f1)/" \
-    "$work/copy/README.md" "$work/copy/packaging/release-notes.md"
-  refuses "whose install.sh is not this one" "a changed install.sh still installed from the release before it is refused"
-  refuses "whose install.sh is not this one" "and a release of it is refused" 9.9.9
-  sed -i "s|/releases/download/v$pinned/install.sh|/releases/download/v9.9.9/install.sh|" \
-    "$work/copy/README.md" "$work/copy/packaging/release-notes.md"
+  tagged_sum=$(git -C "$root" show "v$pinned:install.sh" | sha256sum | cut -d' ' -f1)
+  tree_sum=$(sha256sum install.sh | cut -d' ' -f1)
+  sed -i "s/$tree_sum/$tagged_sum/g" "$work/copy/README.md" "$work/copy/omarchy/README.md" "$work/copy/docs/"*.md \
+    "$work/copy/omarchy/skills/recall/SKILL.md" "$work/copy/packaging/release-notes.md"
+  if verify "$work/copy" 2>/dev/null; then
+    echo "ok a tagged pin checks against its tag while unreleased main moves on"
+  else
+    echo "FAIL a tagged pin checks against its tag while unreleased main moves on"; fail=1
+  fi
+  refuses "whose install.sh is not this one" "a release with an outdated tagged pin is refused" 9.9.9
+  new_sum=$(sha256sum "$work/copy/install.sh" | cut -d' ' -f1)
+  sed -i "s/$tagged_sum/$new_sum/g; s|/releases/download/v$pinned/install.sh|/releases/download/v9.9.9/install.sh|g" \
+    "$work/copy/README.md" "$work/copy/omarchy/README.md" "$work/copy/docs/"*.md \
+    "$work/copy/omarchy/skills/recall/SKILL.md" "$work/copy/packaging/release-notes.md"
   if verify "$work/copy" 2>/dev/null && verify "$work/copy" 9.9.9 2>/dev/null; then
     echo "ok pointed at the next version, it passes, and so does that release"
   else

@@ -232,6 +232,11 @@ check "the installer says it is done" grep -q '^Done' "$work/out"
 check "without --with-skill, the agent skill is not installed" not grep -q 'recall skill install' "$SETUP_LOG"
 check "without --with-skill, the installer prints the opt-in hint" grep -qx 'Optional coding-agent skill: recall skill install' "$work/out"
 setup
+mkdir -p "$alice_home/.agents/skills/recall"
+printf '# recall skill\n' >"$alice_home/.agents/skills/recall/SKILL.md"
+SUDO_USER=alice bash install.sh >"$work/out" 2>&1
+check "without --with-skill, an existing skill omits the opt-in hint" not grep -qx 'Optional coding-agent skill: recall skill install' "$work/out"
+setup
 session
 SUDO_USER=alice bash install.sh --with-skill >"$work/out" 2>&1
 check "with --with-skill, the agent skill is installed as the desktop user, in their home" grep -qx "runuser -u alice -- env HOME=$alice_home PATH=$PATH:/usr/bin recall skill install" "$SETUP_LOG"
